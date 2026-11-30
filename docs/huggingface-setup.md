@@ -256,7 +256,7 @@ These are declared in `pyproject.toml` and included in the wheel install.
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| `AuthenticationError` on HF Hub push | Missing or invalid HF token | Run `huggingface-cli login` with a write token, or set the Databricks secret: `databricks secrets put-secret hf token` |  <!-- pragma: allowlist secret -->
+| `AuthenticationError` on HF Hub push | Missing or invalid HF token | Run `hf auth login` with a write token, or set the Databricks secret: `databricks secrets put-secret hf token` |  <!-- pragma: allowlist secret -->
 | `WAREHOUSE_NOT_RUNNING` or timeout on SQL queries | SQL warehouse auto-stopped after 10 min idle | Run `python scripts/ensure_warehouse.py` before any Databricks operation |
 | `FileNotFoundError` on UC Volume path | Model weights not yet written to the Volume | Run the training notebook first (`notebooks/train_football2vec.py`), or download from HF Hub with `snapshot_download` |
 | `ModuleNotFoundError: gensim` | gensim not installed in current environment | Run `uv sync` from the repo root to install all dependencies |

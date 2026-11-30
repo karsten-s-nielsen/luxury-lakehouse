@@ -12,7 +12,7 @@ Usage:
     python scripts/manage_space.py teardown staging [--force]
 
 Requires:
-    - ``HF_TOKEN`` environment variable or ``huggingface-cli login``
+    - ``HF_TOKEN`` environment variable or ``hf auth login``
 """
 
 from __future__ import annotations
@@ -455,7 +455,7 @@ def _preflight(folder: Path, repo_id: str, api: HfApi, *, skip_grants_check: boo
         raise SpaceError(msg)
 
     if not get_token():
-        msg = "No HuggingFace token. Set HF_TOKEN or run `huggingface-cli login`"
+        msg = "No HuggingFace token. Set HF_TOKEN or run `hf auth login`"
         raise SpaceError(msg)
 
     try:

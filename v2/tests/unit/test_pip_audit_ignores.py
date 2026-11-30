@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from packaging.version import InvalidVersion, Version
 from sourcekit import load_script
 
 V2_ROOT = Path(__file__).resolve().parents[2]
@@ -12,6 +13,49 @@ IGNORES_FILE = V2_ROOT / "pip-audit-ignores.toml"
 
 
 pip_audit = load_script("pip_audit")
+cve_blockers = load_script("cve_blockers")
+
+#: The entries that the weekly probe re-tests (ADR-020): each names a fixed release. Pinned as a set, so that a new
+#: entry, or one that moves to the no-fix side, is a visible and reviewed change.
+_EXPECTED_CHECKABLE_IDS = {
+    "PYSEC-2026-327",  # deepdiff — taipy-common caps <=7.0.1
+    "PYSEC-2026-2445",  # deepdiff — taipy-common caps <=7.0.1
+    "PYSEC-2026-1383",  # flask-cors — taipy-gui caps <5.1
+    "PYSEC-2026-1384",  # flask-cors — taipy-gui caps <5.1
+    "PYSEC-2026-1385",  # flask-cors — taipy-gui caps <5.1
+    "PYSEC-2026-89",  # markdown — taipy-gui caps <=3.6
+    "PYSEC-2026-160",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-83813",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-115774",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-115775",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-115776",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-115778",  # twisted — taipy-gui caps <24.8.0
+    "CVE-2026-115877",  # twisted — taipy-gui caps <24.8.0
+    "GHSA-vpp8-g58w-m8mp",  # twisted — taipy-gui caps <24.8.0
+}
+#: The entries with no patched release (`fix_in = "NONE"`): the probe cannot test them.
+_EXPECTED_UNFIXABLE_IDS = {"PYSEC-2026-4304"}  # twisted IMAP ReDoS: no release fixes it
+
+
+def test_each_fix_in_is_a_version_or_the_no_fix_sentinel() -> None:
+    """A free-text `fix_in` ("none listed") would be floored as a version and fail the weekly probe as UNKNOWN."""
+    malformed: list[str] = []
+    for entry in pip_audit.load_ignores(IGNORES_FILE):
+        if entry.fix_in == cve_blockers.NO_FIX:
+            continue
+        try:
+            Version(entry.fix_in)
+        except InvalidVersion:
+            malformed.append(f"{entry.id}: {entry.fix_in!r}")
+    assert malformed == []
+
+
+def test_the_probed_and_the_unfixable_ids_are_pinned() -> None:
+    ignores = pip_audit.load_ignores(IGNORES_FILE)
+    checkable = {entry.id for entry in ignores if cve_blockers.is_checkable(entry)}
+    unfixable = {entry.id for entry in ignores if entry.fix_in == cve_blockers.NO_FIX}
+    assert checkable == _EXPECTED_CHECKABLE_IDS
+    assert unfixable == _EXPECTED_UNFIXABLE_IDS
 
 
 def test_ignore_file_schema() -> None:

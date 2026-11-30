@@ -63,7 +63,7 @@ def _parse_args() -> argparse.Namespace:
 def _preflight_hf() -> None:
     """Verify HuggingFace token is available."""
     if not get_token():
-        logger.error("No HuggingFace token. Set HF_TOKEN or run `huggingface-cli login`")
+        logger.error("No HuggingFace token. Set HF_TOKEN or run `hf auth login`")
         sys.exit(1)
     logger.info("HuggingFace token: present")
 

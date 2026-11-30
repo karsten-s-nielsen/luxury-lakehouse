@@ -95,7 +95,7 @@ workspace "Luxury Lakehouse" "Serverless soccer analytics platform on Databricks
             semgrepCi = container "Semgrep SAST" "OWASP-aligned static analysis on every push" ".github/workflows/"
             lakebaseGrantsWorkflow = container "Lakebase Maintenance" "Self-healing SELECT grants (ADR-005) + checkpoint-broken synced-table recreate (heal before grants/indexes; concurrency-guarded — ADR-041)" ".github/workflows/"
             dataQualityCi = container "Data Quality CI" "Bronze schema parity, Kimball contracts, xref invariants, ADR-013 compliance" ".github/workflows/"
-            cveReviewCi = container "CVE Review" "Weekly: re-proves every ignore's blocker, and audits all four uv.lock resolutions. Not per-PR — Dependabot alerts at merge; this is the enforcement half (ADR-075)." ".github/workflows/"
+            cveReviewCi = container "CVE Review" "Weekly: re-proves each v1 and v2 ignore's blocker (v2: own job, v2 ADR-020) and audits every uv.lock resolution and deployed Space. Enforcement half (ADR-075)." ".github/workflows/"
         }
 
         # Relationships - users
