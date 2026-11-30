@@ -4,6 +4,15 @@ A reader reads `CURRENT`, then attaches that version read-only. It keeps one att
 again only when `CURRENT` names a new version. Each session uses exactly one version, so a page never mixes two
 versions; a session that is still open keeps its version after `CURRENT` moves on. DuckLake-written files resolve
 under the reader's own root through `override_data_path`.
+
+A process can keep one reader for all its reads (telemetry spec O15). For that:
+
+- A session that raises a DuckDB error releases its attachment, and the next session attaches again. So a damaged
+  attachment (a fatal error made the instance invalid; a file of the version is gone) is not kept.
+- The reader does not go back to an older version. A session whose pointer is not that of the active attachment
+  reads `CURRENT` again inside the reader and uses what it then names. The checks of the roots and of the encryption
+  run on the pointer that the session uses.
+- The wait for the lock of the reader is a try and a short sleep, never a blocking wait (`_held`).
 """
 
 from __future__ import annotations
@@ -13,9 +22,11 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from typing import Final
 
 import duckdb
 
@@ -34,6 +45,29 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import resolve_encryption_key
 
 __all__ = ["CatalogReader"]
+
+_LOCK_WAIT_S: Final = 0.005
+
+
+@contextmanager
+def _held(lock: threading.Lock) -> Generator[None, None, None]:
+    """Hold `lock` for the length of the block. The wait is a try and a short sleep, never a blocking wait.
+
+    The web process serves its requests as greenlets on one thread, and Taipy makes `time.sleep` cooperative there.
+    So a request can start while another one sleeps inside the lock (a retry of a storage call sleeps). A blocking
+    wait would then stop the one thread: the holder never wakes, and the process hangs (measured 2026-11-28 with
+    gevent 24.11.1; `tests/unit/test_reader.py` holds the case). The sleep of this wait lets the holder go on. For
+    threads it is a real sleep, so a waiting thread wakes at most that much late."""
+    while not lock.acquire(blocking=False):
+        time.sleep(_LOCK_WAIT_S)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _version(pointer: CurrentPointer) -> tuple[int, str | None]:
+    return (pointer.seq, pointer.tag)
 
 
 class _Attachment:
@@ -65,23 +99,31 @@ class CatalogReader:
 
     @contextmanager
     def session(self) -> Generator[duckdb.DuckDBPyConnection, None, None]:
-        """A connection on which `lake` is one published version, for the length of the `with` block."""
-        pointer = read_current(self._storage)
-        check_roots(self._storage.roots, pointer.storage_roots)
-        key = resolve_encryption_key(self._storage.roots, self._env)
-        check_encryption(recorded=pointer.encrypted, key_present=key is not None)
-        attachment = self._acquire(pointer)
-        cursor = attachment.conn.cursor()
+        """A connection on which `lake` is one published version, for the length of the `with` block. A block that
+        raises a DuckDB error releases the attachment of its session: the next session attaches again."""
+        attachment = self._acquire(read_current(self._storage))
         try:
-            yield cursor
+            cursor = attachment.conn.cursor()
+            try:
+                yield cursor
+            finally:
+                cursor.close()
+        except duckdb.Error:
+            self._retire(attachment)
+            raise
         finally:
-            cursor.close()
             self._release(attachment)
 
     def _acquire(self, pointer: CurrentPointer) -> _Attachment:
-        with self._lock:
+        """The attachment of the version that the session uses, with the session as one more user of it."""
+        with _held(self._lock):
             active = self._active
-            if active is not None and (active.pointer.seq, active.pointer.tag) == (pointer.seq, pointer.tag):
+            if active is not None and _version(active.pointer) != _version(pointer):
+                # Another session attached another version after this one read `CURRENT`. The reader does not go
+                # back to an older version: it uses what `CURRENT` names now.
+                pointer = read_current(self._storage)
+            self._check(pointer)
+            if active is not None and _version(active.pointer) == _version(pointer):
                 active.users += 1
                 return active
             fresh = self._attach(pointer)
@@ -93,8 +135,21 @@ class CatalogReader:
             fresh.users += 1
             return fresh
 
+    def _check(self, pointer: CurrentPointer) -> None:
+        """The checks of a pointer before a session uses it: the roots and the encryption."""
+        check_roots(self._storage.roots, pointer.storage_roots)
+        key = resolve_encryption_key(self._storage.roots, self._env)
+        check_encryption(recorded=pointer.encrypted, key_present=key is not None)
+
+    def _retire(self, attachment: _Attachment) -> None:
+        """Take `attachment` out of use for new sessions. It closes when its last session ends (`_release`)."""
+        with _held(self._lock):
+            attachment.retired = True
+            if self._active is attachment:
+                self._active = None
+
     def _release(self, attachment: _Attachment) -> None:
-        with self._lock:
+        with _held(self._lock):
             attachment.users -= 1
             if attachment.retired and attachment.users == 0:
                 attachment.close()
@@ -158,7 +213,7 @@ class CatalogReader:
         return target.as_posix()
 
     def close(self) -> None:
-        with self._lock:
+        with _held(self._lock):
             if self._active is not None:
                 self._active.retired = True
                 if self._active.users == 0:

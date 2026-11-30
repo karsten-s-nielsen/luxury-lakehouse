@@ -22,11 +22,12 @@ import hashlib
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import Any, Final
 
 import duckdb
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import Settings
 from lakehouse.ids.keys import team_key
 from lakehouse.ids.native import Provider
@@ -77,10 +78,6 @@ class _Link:
     decided_by: str | None
     run_id: str
     linked_at: datetime
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def _ref(row: Mapping[str, Any], side: str) -> RecordRef:
@@ -256,7 +253,7 @@ def resolve_all(
     bands: Mapping[Entity, Bands | None],
     settings: Settings,
     run_id: str,
-    now: Callable[[], datetime] = _utc_now,
+    now: Callable[[], datetime] = utc_now,
 ) -> ResolutionResult:
     """One resolution pass over every entity type (see the module docstring)."""
     at = now()
@@ -427,7 +424,7 @@ def run_resolution(
     storage: Storage,
     settings: Settings,
     run_id: str,
-    now: Callable[[], datetime] = _utc_now,
+    now: Callable[[], datetime] = utc_now,
 ) -> ResolutionResult:
     """The resolution step of a run (§15.3): the decisions and requests read once from the config side, the measured
     bands of every entity type from the catalog, then `resolve_all`."""

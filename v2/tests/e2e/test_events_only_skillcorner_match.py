@@ -14,47 +14,20 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
-from computekit import PARSERS, fixture_adapters
-from lakekit import LakeKit, lake_roots
-from runkit import NOW, active, save_settings
+from computekit import lake_with_one_run
+from lakekit import LakeKit
 
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.compute import input_key as ik
-from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
 from lakehouse.compute.tracking_steps import LINE_BREAKING
 from lakehouse.config.model import ResourceCaps
 from lakehouse.runs.dbt import run_dbt
-from lakehouse.runs.run import run_ingestion
-from lakehouse.storage.local import LocalStorage
-from lakehouse.storage.roots import ResolvedRoots, init_lake
 
-_MODULE = "skillcorner_public"
+_MODULE: Final = "skillcorner_public"
 CAPS = ResourceCaps(threads=1, memory_limit="1GB", arrow_cpus=1)
-
-
-@pytest.fixture(scope="module")
-def lake(tmp_path_factory: pytest.TempPathFactory) -> LakeKit:
-    root: Path = tmp_path_factory.mktemp("events-only")
-    roots = lake_roots(root)
-    init_lake(ResolvedRoots(roots=roots, source="cli"), bootstrap_file=root / "boot.json")
-    kit = LakeKit(base=root, roots=roots, storage=LocalStorage(roots))
-    save_settings(kit.storage, [active(_MODULE)])  # type: ignore[arg-type]
-    adapters = fixture_adapters()
-    result = run_ingestion(
-        storage=kit.storage,
-        trigger="cli",
-        adapters={_MODULE: adapters[_MODULE]},  # type: ignore[index]
-        parsers=PARSERS,
-        now=lambda: NOW,
-        work_dir=kit.base / "work",
-        compute=DEFAULT_COMPUTE_STEPS,
-    )
-    assert result.status == "ok", [f"{e.kind}: {e.message}" for e in result.errors]
-    return kit
 
 
 @pytest.fixture
@@ -71,6 +44,11 @@ def events_only(lake: LakeKit) -> Iterator[WorkingCatalog]:
         yield cat
     finally:
         cat.close()
+
+
+@pytest.fixture(scope="module")
+def lake(tmp_path_factory: pytest.TempPathFactory) -> LakeKit:
+    return lake_with_one_run(tmp_path_factory, (_MODULE,))
 
 
 def test_an_events_only_match_has_no_converter_parameters(events_only: WorkingCatalog) -> None:

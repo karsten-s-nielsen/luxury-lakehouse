@@ -23,6 +23,7 @@ from lakehouse.bronze.arrow import column_types, sort_table, write_parquet
 from lakehouse.bronze.evolve import reconcile_columns, relation_columns
 from lakehouse.bronze.schemas import AUDIT_COLUMNS, BronzeTable, bronze_table
 from lakehouse.bronze.tracking import check_tracking_schema, encoding_options, sort_keys, tracking_kind
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.errors import GuardStopError, IntegrityError
 from lakehouse.storage.base import Storage
@@ -243,14 +244,6 @@ def table_of(key: CanonicalKey) -> BronzeTable:
     return bronze_table(parts[2])
 
 
-def _table_exists(cat: WorkingCatalog, table: BronzeTable) -> bool:
-    exists = cat.conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [table],
-    ).fetchone()
-    return exists is not None and bool(exists[0])
-
-
 def _require_stored(cat: WorkingCatalog, keys_by_table: Mapping[BronzeTable, Sequence[CanonicalKey]]) -> None:
     """A file is stored before it is registered (§10.3); checked before any file is read."""
     for table, keys in keys_by_table.items():
@@ -264,7 +257,7 @@ def _require_stored(cat: WorkingCatalog, keys_by_table: Mapping[BronzeTable, Seq
 def _ensure_table(cat: WorkingCatalog, table: BronzeTable, first: CanonicalKey) -> bool:
     """Create the table from `first`'s schema, outside any transaction: DuckLake refuses `set_option` on a table made
     inside one. Returns whether the table existed already (so the write reconciles it)."""
-    if _table_exists(cat, table):
+    if table_exists(cat.conn, table):
         return True
     cat.conn.execute(
         f'CREATE TABLE lake.main."{table}" AS SELECT * FROM read_parquet(?) LIMIT 0',  # noqa: S608 - name checked by bronze_table
@@ -328,7 +321,7 @@ def swap_files(
         for table, keys in keys_by_table.items():
             if existed.get(table):
                 _reconcile(cat, table, keys[0], copies=copies)
-            if _table_exists(cat, table):
+            if table_exists(cat.conn, table):
                 delete = f'DELETE FROM lake.main."{table}" WHERE {key_column} = ?'  # noqa: S608 - names checked
                 cat.conn.execute(delete, [key])
             _add_keys(cat, table, keys, copies=copies)

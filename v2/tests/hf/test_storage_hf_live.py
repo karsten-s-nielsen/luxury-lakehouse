@@ -24,13 +24,16 @@ pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
 
 @pytest.mark.parametrize("root", ROOTS)
 def test_roundtrip_both_buckets(job: HfStorage, root: Root) -> None:
-    gateway_key, api_key = f"data/_live/{RUN}/{root}.bin", f"runs/_live-{RUN}/{root}.json"
+    # The test lists a subfolder of its own: other tests of the session write under `data/_live/{RUN}/` too (the
+    # reader of many files leaves `many-files/` there until the session purge), so the run prefix is not this test's.
+    folder = f"data/_live/{RUN}/roundtrip/"
+    gateway_key, api_key = f"{folder}{root}.bin", f"runs/_live-{RUN}/{root}.json"
     job.put(root, gateway_key, b"gateway")
     job.put(root, api_key, b"{}")
     assert job.get(root, gateway_key) == b"gateway"
     assert job.get(root, api_key) == b"{}"
     assert job.stat(root, gateway_key).size == 7
-    assert [i.key for i in job.list(root, f"data/_live/{RUN}/")] == [gateway_key]
+    assert [i.key for i in job.list(root, folder)] == [gateway_key]
     job.delete(root, gateway_key)
     assert not job.exists(root, gateway_key)
 

@@ -12,7 +12,7 @@ import pytest
 import lakehouse.ui.shell as shell
 from lakehouse.ui.shell import Services, anon_viewable, render_for
 
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule")
+_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
 
 
 class _EmptyRuns:

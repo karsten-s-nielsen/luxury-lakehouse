@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from lakekit import LakeKit
+from pagekit import built_app
 from runkit import active, save_settings
 
 from lakehouse.services.account import AccountService
@@ -37,9 +38,7 @@ def _live(kit: LakeKit) -> tuple[Any, Any]:
     """The real Flask app + live Taipy Gui, built but not served."""
     save_settings(kit.storage, [active("idsse_public")])
     AccountService(kit.storage).create("ops", PASSWORD)
-    from lakehouse.web import main
-
-    app, gui = main.serve(_env(kit), run=False)
+    app, gui = built_app(kit, _env(kit))
     app.testing = True
     return app, gui
 
@@ -117,7 +116,8 @@ def test_taipy_endpoints_require_login(kit: LakeKit) -> None:
 
 def _module_active(kit: LakeKit, module_id: str) -> bool:
     """Read one module's active flag back from the lake (a fresh service over the same storage)."""
-    services = build_services(kit.storage, ResolvedRoots(roots=kit.roots, source="bootstrap"), env={})
+    resolved = ResolvedRoots(roots=kit.roots, source="bootstrap")
+    services = build_services(kit.storage, resolved, env={}, catalog=kit.reads)
     return next(m.active for m in services.modules.list_modules() if m.module_id == module_id)
 
 

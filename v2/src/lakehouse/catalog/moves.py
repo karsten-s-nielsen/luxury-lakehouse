@@ -29,6 +29,7 @@ from lakehouse.bronze.schemas import BronzeTable
 from lakehouse.bronze.writer import BRONZE_COMMENT, parse_file_name, swap_match_files, table_of
 from lakehouse.catalog.manifest import read_manifest
 from lakehouse.catalog.publish import listed_sequences
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.errors import GuardStopError
 from lakehouse.lineage.model import public_contents, read_lineage
@@ -95,14 +96,6 @@ class MatchObjects:
     stray: frozenset[CanonicalKey]
 
 
-def _table_exists(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
-    row = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [table],
-    ).fetchone()
-    return row is not None and row[0] > 0
-
-
 def write_moves(conn: duckdb.DuckDBPyConnection, records: Sequence[MoveRecord], *, replace: bool = False) -> None:
     """Insert move records into `lake.ops_move_records`; with `replace`, the table holds exactly `records` after."""
     conn.execute(_CREATE)
@@ -129,7 +122,7 @@ def record_move(cat: WorkingCatalog, rec: MoveRecord) -> None:
 
 def read_moves(conn: duckdb.DuckDBPyConnection) -> list[MoveRecord]:
     """Every move record of catalog `lake`, oldest first."""
-    if not _table_exists(conn, MOVES_TABLE):
+    if not table_exists(conn, MOVES_TABLE):
         return []
     rows = conn.execute(
         f"SELECT match_key, direction, old_key, new_key, moved_at, run_id FROM lake.main.{MOVES_TABLE} "  # noqa: S608

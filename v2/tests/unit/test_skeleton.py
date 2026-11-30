@@ -190,10 +190,31 @@ def test_mask_wrapper_forwards_sigterm(tmp_path: Path) -> None:
 
 
 TELEMETRY = SRC_ROOT / "telemetry.py"
+#: The seam functions that take a span name as their first argument (ADR-009; telemetry spec B6).
+_SPAN_FUNCTIONS = frozenset({"step_span", "unit_span", "record_span", "record_skipped"})
+#: The method of the object that a span function gives; it takes an event name as its first argument.
+_EVENT_METHOD = "event"
+#: The OpenTelemetry calls that make a span, a span event or an instrument. Only the seam may make them.
+_SDK_CALLS = frozenset(
+    {
+        "start_as_current_span",
+        "start_span",
+        "add_event",
+        "create_counter",
+        "create_up_down_counter",
+        "create_histogram",
+        "create_gauge",
+        "create_observable_counter",
+        "create_observable_gauge",
+        "create_observable_up_down_counter",
+    }
+)
+_WATCHED = _SPAN_FUNCTIONS | _SDK_CALLS | {_EVENT_METHOD, "count_items"}
 
 
 def _calls(root: Path) -> list[tuple[Path, str, object]]:
-    """Every call of a span function under `root`: (file, function name, first argument)."""
+    """Every call of a watched function under `root`: (file, function name, first argument). The first argument is
+    its value when it is a literal, else the AST node."""
     found: list[tuple[Path, str, object]] = []
     for path in root.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -202,7 +223,7 @@ def _calls(root: Path) -> list[tuple[Path, str, object]]:
                 continue
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-            if name in {"start_as_current_span", "start_span", "step_span"}:
+            if name in _WATCHED:
                 first = node.args[0] if node.args else None
                 found.append((path, name, first.value if isinstance(first, ast.Constant) else first))
     return found
@@ -219,20 +240,90 @@ def _string_constants(root: Path) -> set[str]:
     return found
 
 
-def test_span_names_registered() -> None:
-    for path, function, name in _calls(SRC_ROOT):
-        if function != "step_span":
-            assert path == TELEMETRY, f"{path}: open spans with telemetry.step_span, not {function}"
+def _name_problems(root: Path, *, seam: Path) -> list[str]:
+    """Every call under `root` that breaks a name rule of ADR-009: a span, a span event or an instrument that the
+    seam module `seam` did not make, and a span or event name that is not a registered string literal."""
+    problems: list[str] = []
+    for path, function, name in _calls(root):
+        if path == seam or function == "count_items":
+            continue  # the seam makes them; `count_items` holds its one metric name itself
+        if function in _SDK_CALLS:
+            problems.append(f"{path.name}: {function} outside lakehouse.telemetry")
             continue
-        assert isinstance(name, str), f"{path}: span name must be a string literal"
-        assert name in telemetry.SPAN_NAMES, f"{path}: span {name!r} is not in SPAN_NAMES"
+        registry, label = (
+            (telemetry.EVENT_NAMES, "EVENT_NAMES")
+            if function == _EVENT_METHOD
+            else (telemetry.SPAN_NAMES, "SPAN_NAMES")
+        )
+        if not isinstance(name, str):
+            problems.append(f"{path.name}: the name of {function} must be a string literal")
+        elif name not in registry:
+            problems.append(f"{path.name}: {name!r} is not in {label}")
+    return problems
+
+
+def test_span_names_registered() -> None:
+    """A literal registered name at every call site, and no span, event or instrument outside the seam."""
+    assert _name_problems(SRC_ROOT, seam=TELEMETRY) == []
+
+
+_USES_THE_SEAM = "from lakehouse.telemetry import record_span, unit_span\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "problem"),
+    [
+        ('NAME = "lakehouse.compute.match"\nwith unit_span(NAME):\n    pass\n', "must be a string literal"),
+        ('with unit_span("lakehouse.nope"):\n    pass\n', "is not in SPAN_NAMES"),
+        ('record_span("lakehouse.nope", {}, start=None, end=None, log=None)\n', "is not in SPAN_NAMES"),
+        ('def f(step):\n    name = "lakehouse.compute.result"\n    step.event(name, {})\n', "must be a string literal"),
+        ('def f(step):\n    step.event("lakehouse.compute.nope", {})\n', "is not in EVENT_NAMES"),
+        ('def f(meter):\n    return meter.create_counter("lakehouse.compute.items")\n', "create_counter outside"),
+        ('def f(span):\n    span.add_event("lakehouse.compute.result")\n', "add_event outside"),
+        ('def f(tracer):\n    return tracer.start_span("lakehouse.run")\n', "start_span outside"),
+    ],
+)
+def test_the_name_guard_finds_each_kind_of_problem(tmp_path: Path, code: str, problem: str) -> None:
+    # The guard above is green on the source tree, so this shows that it can fail: one scratch module per rule.
+    (tmp_path / "scratch.py").write_text(_USES_THE_SEAM + code, encoding="utf-8")
+    problems = _name_problems(tmp_path, seam=tmp_path / "telemetry.py")
+    assert len(problems) == 1, problems
+    assert problem in problems[0]
+
+
+def test_the_name_guard_passes_registered_literals(tmp_path: Path) -> None:
+    code = (
+        'with unit_span("lakehouse.compute.match") as visit:\n'
+        '    visit.event("lakehouse.compute.result", {})\n'
+        'count_items("pitch_control", "input", "", 1)\n'
+    )
+    (tmp_path / "scratch.py").write_text(_USES_THE_SEAM + code, encoding="utf-8")
+    assert _name_problems(tmp_path, seam=tmp_path / "telemetry.py") == []
+
+
+def _unused_names(root: Path) -> dict[str, set[str]]:
+    """The registered names that nothing under `root` uses, by registry. A span name is used when a span function
+    opens it, an event name when an `event` call adds it, an attribute or resource attribute name when it is a string
+    in a module other than the seam, and the one metric when a module other than the seam calls `count_items`."""
+    calls = _calls(root)
+    constants = _string_constants(root)
+    opened = {name for _, function, name in calls if function in _SPAN_FUNCTIONS and isinstance(name, str)}
+    added = {name for _, function, name in calls if function == _EVENT_METHOD and isinstance(name, str)}
+    counted = any(function == "count_items" and path != TELEMETRY for path, function, _ in calls)
+    unused: dict[str, set[str]] = {
+        "SPAN_NAMES": set(telemetry.SPAN_NAMES - opened),
+        "EVENT_NAMES": set(telemetry.EVENT_NAMES - added),
+        "ATTRIBUTE_NAMES": set(telemetry.ATTRIBUTE_NAMES - constants),
+        "RESOURCE_ATTRIBUTE_NAMES": set(telemetry.RESOURCE_ATTRIBUTE_NAMES - constants),
+        "METRIC_NAMES": set() if counted else set(telemetry.METRIC_NAMES),
+    }
+    return {registry: names for registry, names in unused.items() if names}
 
 
 def test_every_registered_name_is_used() -> None:
-    """The name lists hold no dead names: each span name opens a step and each attribute name is set somewhere."""
-    used = {name for _, function, name in _calls(SRC_ROOT) if function == "step_span"}
-    assert used == telemetry.SPAN_NAMES
-    assert telemetry.ATTRIBUTE_NAMES <= _string_constants(SRC_ROOT)
+    """The name lists hold no dead names: each span name opens a span, each event name is added, each attribute name
+    is set somewhere, and the metric is counted."""
+    assert _unused_names(SRC_ROOT) == {}
 
 
 def test_step_span_logs_source_rows_and_timing(capsys: pytest.CaptureFixture[str]) -> None:
@@ -269,10 +360,18 @@ def test_step_span_refuses_unregistered_names() -> None:
         step.set("lakehouse.nope", 1)  # type: ignore[arg-type]
 
 
+#: The resource attribute names that are standard OpenTelemetry names; every other registered name is `lakehouse.*`.
+_STANDARD_RESOURCE_NAMES = frozenset({"service.name", "service.version", "host.arch", "host.cpu.model.name", "os.type"})
+
+
 def test_telemetry_names_are_namespaced() -> None:
     assert telemetry.SPAN_NAMES
     assert telemetry.ATTRIBUTE_NAMES
-    for name in telemetry.SPAN_NAMES | telemetry.ATTRIBUTE_NAMES:
+    assert telemetry.EVENT_NAMES
+    assert telemetry.METRIC_NAMES
+    assert _STANDARD_RESOURCE_NAMES < telemetry.RESOURCE_ATTRIBUTE_NAMES
+    own = telemetry.SPAN_NAMES | telemetry.ATTRIBUTE_NAMES | telemetry.EVENT_NAMES | telemetry.METRIC_NAMES
+    for name in own | (telemetry.RESOURCE_ATTRIBUTE_NAMES - _STANDARD_RESOURCE_NAMES):
         assert name.startswith("lakehouse.")
 
 

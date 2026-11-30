@@ -20,7 +20,7 @@ from lakehouse.config.model import Clause, ModuleConfig, ModuleId
 from lakehouse.config.store import ConfigStore
 from lakehouse.entries import SourceEntry
 from lakehouse.runs.history import read_table
-from lakehouse.services.catalog import read_catalog
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.sources.base import ChannelAdapter, PreviewResult, selected_match_ids, tournament_selected
 from lakehouse.storage.base import Storage
 
@@ -49,8 +49,9 @@ def _selected(module: ModuleConfig, entries: Sequence[SourceEntry]) -> set[str]:
 
 
 class FilterService:
-    def __init__(self, storage: Storage, adapters: AdapterFactory) -> None:
+    def __init__(self, storage: Storage, adapters: AdapterFactory, *, catalog: CatalogReads) -> None:
         self._storage = storage
+        self._reads = catalog
         self._adapters = adapters
 
     def _module(self, module_id: ModuleId) -> ModuleConfig:
@@ -75,7 +76,7 @@ class FilterService:
             keys = {row["match_key"] for row in read_table(conn, "ops_match_sources") if row["module_id"] == module_id}
             return {str(row["native_match_id"]) for row in read_table(conn, "ops_matches") if row["match_key"] in keys}
 
-        return read_catalog(self._storage, read, empty=set[str]())
+        return self._reads.read(read, empty=set[str]())
 
     def diff(self, module_id: ModuleId, draft: list[Clause], *, statsbomb_360_only: bool | None = None) -> FilterDiff:
         """What saving `draft` (and the 360-only option, when given) would change for the module."""

@@ -11,9 +11,10 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import HttpStatusError, IntegrityError
@@ -44,10 +45,6 @@ def _git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()  # noqa: S324 - git's own object hash
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _path(artifact: str, match_id: str) -> str:
     if artifact not in _ARTIFACT_FOLDERS:
         raise ValueError(f"unknown StatsBomb artifact {artifact!r}")
@@ -63,7 +60,7 @@ class StatsBombPublicAdapter:
         module: ModuleConfig,
         cache: ListingCache,
         *,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         ref: str = REF,
     ) -> None:
         if module.module_id != "statsbomb_public":

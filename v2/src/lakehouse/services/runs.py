@@ -22,10 +22,10 @@ from lakehouse.runs.history import read_table
 from lakehouse.runs.progress import PROGRESS_PREFIX, read_progress
 from lakehouse.runs.progress import Progress as RunProgress
 from lakehouse.runs.run import RunCounts, Trigger
-from lakehouse.services.catalog import read_catalog
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.settings import TIMELINE_LIMIT
 from lakehouse.storage.base import Storage
-from lakehouse.storage.lease import SKIP_PREFIX, SkipRecord
+from lakehouse.storage.lease import SKIP_PREFIX, SkipRecord, unended_run_states
 
 __all__ = [
     "HfRunTrigger",
@@ -45,7 +45,9 @@ _REFUSED: Final = "not started: a run is already active"
 class RunSummary:
     run_id: str
     trigger: Trigger
-    status: Literal["ok", "failed", "skipped", "running"]
+    #: `interrupted`: the run has no history row and holds no live lease. Its job was killed, or it crashed,
+    #: before it ended the run. The next run redoes what it did not publish.
+    status: Literal["ok", "failed", "skipped", "running", "interrupted"]
     started_at: datetime
     ended_at: datetime | None
     counts: RunCounts
@@ -140,8 +142,9 @@ def run_counts(row: dict[str, Any]) -> RunCounts:
 
 
 class RunService:
-    def __init__(self, storage: Storage, *, trigger: RunTrigger) -> None:
+    def __init__(self, storage: Storage, *, trigger: RunTrigger, catalog: CatalogReads) -> None:
         self._storage = storage
+        self._reads = catalog
         self._trigger = trigger
 
     def _history_rows(self) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -152,7 +155,7 @@ class RunService:
                     errors[row["run_id"]] = errors.get(row["run_id"], 0) + 1
             return read_table(conn, "ops_runs"), errors
 
-        return read_catalog(self._storage, read, empty=([], {}))
+        return self._reads.read(read, empty=([], {}))
 
     def history(self, limit: int = 500) -> list[RunSummary]:
         """The runs, newest first, at most `limit` (a timeline: at most 2000)."""
@@ -179,13 +182,27 @@ class RunService:
                 summaries.append(
                     RunSummary(record.run_id, "schedule", "skipped", record.at, record.at, RunCounts(skipped=1), 0)
                 )
+        unended: list[RunProgress] = []
         for info in self._storage.list("lake", PROGRESS_PREFIX):
             progress = RunProgress.model_validate_json(self._storage.get("lake", info.key))
             if progress.status == "running" and progress.run_id not in known:
-                trigger: Trigger = progress.trigger if progress.trigger in ("schedule", "button", "cli") else "schedule"  # type: ignore[assignment]
-                summaries.append(
-                    RunSummary(progress.run_id, trigger, "running", progress.started_at, None, RunCounts(), 0)
+                unended.append(progress)
+        # A killed job leaves its progress object at `running` for ever. The lease tells what the progress cannot
+        # (telemetry spec B10): `unended_run_states` is the one home of that rule.
+        states = unended_run_states(self._storage, [progress.run_id for progress in unended])
+        for progress in unended:
+            trigger: Trigger = progress.trigger if progress.trigger in ("schedule", "button", "cli") else "schedule"  # type: ignore[assignment]
+            summaries.append(
+                RunSummary(
+                    progress.run_id,
+                    trigger,
+                    states[progress.run_id],
+                    progress.started_at,
+                    None,
+                    RunCounts(),
+                    0,
                 )
+            )
         summaries.sort(key=lambda s: (s.started_at, s.run_id), reverse=True)
         return summaries[:limit]
 

@@ -63,6 +63,8 @@ sources:
       description: SPADL action result id.
     - name: bodypart_id
       description: SPADL bodypart id.
+    - name: cross_native
+      description: The provider's own crossed label (silly-kicks 4.144.0); null where the provider has none.
     - name: _ingested_at
       description: When the compute wrote the row (UTC).
     - name: _run_id

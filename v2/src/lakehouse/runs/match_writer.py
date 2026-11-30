@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from lakehouse.bronze.schemas import BronzeTable
 from lakehouse.bronze.writers import Put, WrittenRow, select_writer
 from lakehouse.catalog.duck import insert_rows
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.entries import SourceEntry
 from lakehouse.ids.native import Channel, Provider
@@ -167,10 +168,7 @@ class MatchWriter:
         return choose_copy(this if channel == "public" else other, this if channel == "pining" else other)
 
     def _has_copy_fields(self) -> bool:
-        found = self.cat.conn.execute(
-            "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = 'ops_copy_fields'"
-        ).fetchone()
-        return bool(found and found[0])
+        return table_exists(self.cat.conn, "ops_copy_fields")
 
     def _copy_fields(self, key: int, channel: Channel, parsed: ParsedMatch) -> None:
         self.cat.conn.execute(

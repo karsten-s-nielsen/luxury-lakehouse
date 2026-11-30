@@ -90,3 +90,16 @@ def test_taipy_internal_shape_pinned() -> None:
     assert "server_config" in run_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in run_params.values())
     assert "host" in inspect.signature(_Server.run).parameters  # _Server.run serves the built server
     assert callable(gui._manage_message)  # the wrapped message handler forwards here
+
+
+def test_the_server_runs_in_gevent_mode() -> None:
+    """Telemetry spec O15 rule 5 and `docs/ops/deploy.md` rest on the serving mode: the requests are greenlets on one
+    thread. In that mode Taipy makes `time.sleep` cooperative and leaves `threading` as it is, so the catalog reader
+    waits for its lock with a try and a sleep (`catalog/reader.py`, `_held`), and the stop on SIGTERM is the
+    `KeyboardInterrupt` that the server ends on (`web/main.py`). Another mode needs a new look at both."""
+    from gevent import monkey  # pyright: ignore[reportMissingImports, reportMissingModuleSource]
+
+    assert _built_gui()._server._ws.async_mode == "gevent"
+    assert monkey.is_module_patched("time") and not monkey.is_module_patched("threading")
+    # the server call ends on a `KeyboardInterrupt` in the normal way
+    assert "except KeyboardInterrupt" in inspect.getsource(_Server.run)

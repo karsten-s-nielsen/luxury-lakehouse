@@ -32,6 +32,8 @@ from lakehouse.services.review import ReviewService
 from lakehouse.services.runs import RunService
 from lakehouse.services.schedule import ScheduleService
 from lakehouse.services.settings import SettingsService
+from lakehouse.services.workflows import WorkflowService
+from lakehouse.ui.cells import cell_class
 
 # The shared sidebar filter state is imported into THIS module (the Taipy default module) so the shared sidebar in
 # the root page binds it; see lakehouse.ui.filter_state. shell itself does not use these names — they are re-exported
@@ -52,6 +54,14 @@ from lakehouse.ui.filter_state import (
     on_pick_tournaments,
     runs_run_lov,
     runs_selected,
+    workflows_card_lov,
+    workflows_freshness,
+    workflows_freshness_lov,
+    workflows_selected,
+    workflows_status,
+    workflows_status_lov,
+    workflows_type,
+    workflows_type_lov,
 )
 from lakehouse.ui.palette import palette_stylekit
 from lakehouse.ui.template import (
@@ -75,6 +85,7 @@ from lakehouse.ui.template import (
     build_nav,
     build_sidebar_section,
     iter_controls,
+    iter_elements,
 )
 
 if TYPE_CHECKING:
@@ -100,6 +111,9 @@ __all__ = [
     "filter_tournament_lov",
     "filter_tournament_map",
     "filter_tournaments",
+    "ll_cell_freshness",
+    "ll_cell_state",
+    "ll_cell_type",
     "ll_on_control_change",
     "nav_markdown",
     "on_pick_360",
@@ -108,6 +122,14 @@ __all__ = [
     "render_for",
     "runs_run_lov",
     "runs_selected",
+    "workflows_card_lov",
+    "workflows_freshness",
+    "workflows_freshness_lov",
+    "workflows_selected",
+    "workflows_status",
+    "workflows_status_lov",
+    "workflows_type",
+    "workflows_type_lov",
 ]
 
 # styles.css sits next to this module. Taipy serves `css_file` over http, relative to the Gui's root dir, which is
@@ -174,6 +196,7 @@ class Services:
     runs: RunService
     review: ReviewService
     schedule: ScheduleService
+    workflows: WorkflowService
 
 
 # `render_for` runs per request, so its per-call scans are memoized (audit O1). Both inputs are build-time constant:
@@ -330,30 +353,35 @@ def _resolved_text(cfg: PageConfig, state: _RecordingState) -> str:
     """The resolved page content as text, for the per-caller scope proof: the header, the fixed prose, the filled
     text and table cells, the control labels and values, and the button labels — everything a reader would see."""
     out: list[str] = [build_header_from_config(cfg)]
+    for card in cfg.stats:  # the stats bar: the label, the value and the detail line of each card
+        out.append(card.label)
+        out.append(str(getattr(state, card.var, "")))
+        if card.detail_var:
+            out.append(str(getattr(state, card.detail_var, "")))
 
-    def walk(elements: tuple[Any, ...]) -> None:
-        for element in elements:
-            if isinstance(element, Prose):
-                out.append(element.markdown)
-            elif isinstance(element, Text):
-                out.append(str(getattr(state, element.var, "")))
-            elif isinstance(element, Table):
-                columns = getattr(state, element.var, {})
-                if isinstance(columns, dict):
-                    for cells in cast("dict[str, list[str]]", columns).values():
-                        out.extend(str(cell) for cell in cells)
-            elif isinstance(element, Content):
-                pass  # a content provider (an iframe): non-identity structure (the static DAG); no text to proof (§6.2)
-            elif isinstance(element, Button):
-                out.append(element.label)
-            elif isinstance(element, Control):
-                out.append(element.label)
-                out.append(str(getattr(state, element.var, "")))
-            elif isinstance(element, Section):
-                out.append(str(getattr(state, element.subtitle_var, "")) if element.subtitle_var else element.subtitle)
-                walk(element.items)
-
-    walk(cfg.body)
+    # The walker gives a section and a panel before the elements inside them, so the text keeps the order of the
+    # page.
+    for element in iter_elements(cfg.body):
+        if isinstance(element, Prose):
+            out.append(element.markdown)
+        elif isinstance(element, Text):
+            out.append(str(getattr(state, element.var, "")))
+        elif isinstance(element, Table):
+            columns = getattr(state, element.var, {})
+            if isinstance(columns, dict):
+                for cells in cast("dict[str, list[str]]", columns).values():
+                    out.extend(str(cell) for cell in cells)
+        elif isinstance(element, Content):
+            pass  # a content provider (an iframe): non-identity structure (the static DAG); no text to proof (§6.2)
+        elif isinstance(element, Button):
+            out.append(element.label)
+        elif isinstance(element, Control):
+            out.append(element.label)
+            out.append(str(getattr(state, element.var, "")))
+        elif isinstance(element, Section):
+            out.append(str(getattr(state, element.subtitle_var, "")) if element.subtitle_var else element.subtitle)
+        else:  # the last kind of element, an `Expandable`: a new kind is a type error here
+            out.append(element.title)
     return "\n".join(out)
 
 
@@ -423,6 +451,26 @@ def ll_on_control_change(state: Any, var_name: str, value: Any) -> None:
         _log.warning("no change dispatcher on this Gui; the change is not handled", extra={"var": var_name})
         return
     dispatcher(state, var_name, value)
+
+
+# The cell callbacks of a marked table column (telemetry spec C9.4). The template names them in the markup
+# (`cell_class_name[Status]=ll_cell_state`, `template.CELL_CALLBACKS`), and Taipy finds a callback BY NAME in the
+# default module, THIS module, as it does for `ll_on_control_change`. Taipy calls one for each cell of the column as
+# (state, value, index, row, column name) and puts the name that it returns on the cell as a class. The class comes
+# from `ui/cells.py`; `ui/styles.css` has the rule that puts a mark before the word.
+def ll_cell_type(state: Any, value: Any, index: int, row: int, column_name: str) -> str:
+    """The class of a cell that holds the type of a card."""
+    return cell_class("type", "" if value is None else str(value))
+
+
+def ll_cell_state(state: Any, value: Any, index: int, row: int, column_name: str) -> str:
+    """The class of a cell that holds the state of a card run, of a run or of a step."""
+    return cell_class("state", "" if value is None else str(value))
+
+
+def ll_cell_freshness(state: Any, value: Any, index: int, row: int, column_name: str) -> str:
+    """The class of a cell that holds the freshness of a card."""
+    return cell_class("freshness", "" if value is None else str(value))
 
 
 def _change_handlers(services: Services) -> dict[str, Callable[[Any, Services, Any], None]]:

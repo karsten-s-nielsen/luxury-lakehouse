@@ -13,116 +13,185 @@ behaviour on real GS type tokens is exercised by the seeded e2e (Task 11).
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import datetime as dt
 import warnings
-from typing import Any
+from collections.abc import Mapping
+from decimal import Decimal
+from functools import cache
+from typing import Any, Final
 
 import numpy as np
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
+import pyarrow as pa
 import pytest
+from idssekit import FIXTURES, bronze_frames, fixture_bytes, parse_with
+from silly_kicks.providers.sportec import (  # pyright: ignore[reportMissingTypeStubs]
+    DflPeriodReport,
+    MatchInfo,
+    complete_dfl_event_bronze,
+    dfl_actor_columns,
+    dfl_event_column,
+    parse_dfl_events,
+    parse_dfl_match_info,
+)
+from silly_kicks.spadl import ConversionReport  # pyright: ignore[reportMissingTypeStubs]
+from silly_kicks.spadl import config as spadlconfig  # pyright: ignore[reportMissingTypeStubs]
 from silly_kicks.spadl.gradientsports import EXPECTED_INPUT_COLUMNS  # pyright: ignore[reportMissingTypeStubs]
 from silly_kicks.spadl.statsbomb import EXPECTED_INPUT_COLUMNS as _SB_EXPECTED  # pyright: ignore[reportMissingTypeStubs]
 from silly_kicks.spadl.wyscout import EXPECTED_INPUT_COLUMNS as _WS_EXPECTED  # pyright: ignore[reportMissingTypeStubs]
 
+from lakehouse.compute import spadl_actions
+from lakehouse.compute.recorder import ItemCount, Visit
 from lakehouse.compute.registry import STEP_OUTPUTS
 from lakehouse.compute.spadl_actions import (
     _GS_DIRECT,
     _GS_POSSESSION_QUALIFIERS,
+    _IDSSE_EVENT_LEVEL,
+    SPADL_ACTIONS_IDSSE,
+    SPADL_ACTIONS_SCHEMA,
     Pointers,
     _canonicalize_gradientsports,
+    _canonicalize_idsse,
     _canonicalize_statsbomb,
     _canonicalize_wyscout,
+    _count_period_report,
+    _count_report,
+    _count_skillcorner_report,
+    _gradientsports_actions_df,
     _gradientsports_spadl_input,
-    _idsse_spadl_input,
+    _idsse_actions_df,
+    _idsse_columns_by_level,
+    _idsse_completed_events,
+    _idsse_contract_events,
+    _idsse_match_info,
+    _idsse_team_ids,
     _skillcorner_spadl_input,
+    _statsbomb_actions_df,
     _statsbomb_home_team_id,
     _statsbomb_spadl_input,
+    _timestamp_text,
     _wyscout_spadl_input,
     gradientsports_spadl_actions,
-    idsse_spadl_actions,
     statsbomb_spadl_actions,
     wyscout_spadl_actions,
 )
+from lakehouse.errors import UnexpectedPayloadError
+from lakehouse.ids.keys import player_key, team_key
 from lakehouse.ids.native import PROVIDERS
 
 HOME, AWAY = 100, 200
 
 
+#: The kickoff game event of period 1 (silly-kicks `spadl/gradientsports.py` `_KICKOFF_GAME_EVENT`). Its `start_time`
+#: is the anchor of the period's clock (ADR-133).
+GS_KICKOFF_TYPE = "FIRSTKICKOFF"
+GS_PERIOD_1_KICKOFF_START_TIME = 100.0
+GS_FIRST_EVENT_TIME = 112.5
+
+
 def _events() -> pd.DataFrame:
-    """One gradientsports_events row carrying every v2 source column the adapter reads (values mostly null)."""
+    """Two gradientsports_events rows with every v2 source column that the adapter reads (values mostly null): the
+    kickoff game event of period 1, and one pass 12.5 s after it."""
     source_cols = [
         *_GS_DIRECT.values(),
         *(f"possession_events_{q}" for q in _GS_POSSESSION_QUALIFIERS),
         "possession_events_non_event",
         "event_index",
     ]
-    row: dict[str, Any] = dict.fromkeys(source_cols)
-    row.update(
+    kickoff: dict[str, Any] = dict.fromkeys(source_cols)
+    kickoff.update(
         {
             "event_index": 0,
+            "game_id": 1,
+            "game_event_id": 9,
+            "game_events_period": 1,
+            "event_time": GS_PERIOD_1_KICKOFF_START_TIME,
+            "start_time": GS_PERIOD_1_KICKOFF_START_TIME,
+            "game_events_game_event_type": GS_KICKOFF_TYPE,
+        }
+    )
+    play: dict[str, Any] = dict.fromkeys(source_cols)
+    play.update(
+        {
+            "event_index": 1,
             "game_id": 1,
             "game_event_id": 10,
             "possession_event_id": 100,
             "game_events_period": 1,
-            "game_events_start_game_clock": 12.0,
-            "start_time": 12.0,
+            "event_time": GS_FIRST_EVENT_TIME,
+            "start_time": 112.0,
             "game_events_team_id": HOME,
             "game_events_player_id": 7,
             "game_events_game_event_type": "OTB",
             "possession_events_possession_event_type": "PA",
         }
     )
-    return pd.DataFrame([row])
+    return pd.DataFrame([kickoff, play])
 
 
 def _ball_objects() -> pd.DataFrame:
-    return pd.DataFrame([{"event_index": 0, "object_kind": "ball", "x_mm": 1_000, "y_mm": -2_000}])
+    return pd.DataFrame([{"event_index": 1, "object_kind": "ball", "x_mm": 1_000, "y_mm": -2_000}])
 
 
 def test_adapter_covers_the_converter_input_contract() -> None:
     shaped = _gradientsports_spadl_input(_events(), _ball_objects())
     assert set(EXPECTED_INPUT_COLUMNS) <= set(shaped.columns)  # every required column is produced
-    assert shaped["ball_x"].iloc[0] == 1.0  # x_mm 1000 -> centred metres
-    assert shaped["period_id"].iloc[0] == 1
+    assert shaped["ball_x"].iloc[1] == 1.0  # x_mm 1000 -> centred metres
+    assert shaped["period_id"].iloc[1] == 1
 
 
-def test_gradientsports_time_is_period_relative() -> None:
-    """GS `startGameClock` is a NOMINAL absolute clock (nominal period start + period elapsed); the adapter subtracts
-    the nominal start (v1 ADR-040), so GS actions share the per-period base of the GS frames and of every other
-    provider's actions. The 2026-11-06 Mac lake held GS period-2 actions at 2700 s+ and line_breaking linked 23 %."""
-    events = pd.concat([_events()] * 5, ignore_index=True)
-    events["event_index"] = range(5)
-    events["game_events_period"] = [1, 2, 3, 4, 5]
-    events["game_events_start_game_clock"] = [120.0, 2820.0, 5460.0, 6360.0, 7201.0]
-    events["possession_events_game_clock"] = [999.0] * 5  # the possession clock is NOT the time source
-    shaped = _gradientsports_spadl_input(events, _ball_objects())
-    assert list(shaped["time_seconds"]) == [120.0, 120.0, 60.0, 60.0, 1.0]
-
-
-def test_gradientsports_unknown_period_with_a_clock_fails() -> None:
+def test_the_gs_input_has_the_two_times_and_keeps_the_kickoff_game_events() -> None:
     events = _events()
-    events["game_events_period"] = [6]
-    with pytest.raises(ValueError, match="no nominal start for gradientsports period 6"):
-        _gradientsports_spadl_input(events, _ball_objects())
-
-
-def test_gradientsports_pre_match_period_zero_starts_at_zero() -> None:
-    # The real lake (2026-11-08, match 59944652302746553): one period-0 event of type `G`, no team, no player,
-    # startGameClock 0, before FIRSTKICKOFF. Period 0 is the pre-match marker, nominal start 0 s (v1: offset 0).
-    events = _events()
-    events["game_events_period"] = [0]
-    events["game_events_game_event_type"] = ["G"]
-    events["game_events_start_game_clock"] = [0.0]
     shaped = _gradientsports_spadl_input(events, _ball_objects())
-    assert list(shaped["time_seconds"]) == [0.0]
+    assert {"event_time", "start_time"} <= set(shaped.columns)
+    assert "time_seconds" not in shaped.columns  # the converter derives it (ADR-133)
+    kickoffs = shaped[shaped["game_event_type"] == GS_KICKOFF_TYPE]
+    assert len(kickoffs) == events["game_events_period"].nunique()  # one kickoff anchor for each period
 
 
-def test_gradientsports_clockless_row_of_an_unknown_period_passes() -> None:
-    # A row with no clock has no time to re-base, so an unknown period does not matter for it.
+def test_the_old_clock_helpers_are_gone() -> None:
+    for name in ("_gs_period_relative", "_gs_nominal_start", "_GS_NOMINAL_PERIOD_START_SECONDS"):
+        assert not hasattr(spadl_actions, name)
+
+
+def test_gs_time_is_event_time_minus_the_kickoff_start_time() -> None:
+    # ADR-133: GS time is event_time minus the period kickoff start_time; `startGameClock` is not read.
+    actions, _report = _gradientsports_actions_df(
+        _events(), _ball_objects(), home_team_id=HOME, home_team_start_left=True
+    )
+    first: Any = actions.sort_values(["period_id", "time_seconds"]).iloc[0]
+    assert first["time_seconds"] == pytest.approx(GS_FIRST_EVENT_TIME - GS_PERIOD_1_KICKOFF_START_TIME, abs=1e-6)
+
+
+def test_a_period_without_its_kickoff_event_fails_loud() -> None:
     events = _events()
-    events["game_events_period"] = [6]
-    events["game_events_start_game_clock"] = [None]
-    shaped = _gradientsports_spadl_input(events, _ball_objects())
-    assert bool(shaped["time_seconds"].isna().all())
+    without: Any = events[events["game_events_game_event_type"] != GS_KICKOFF_TYPE].reset_index(drop=True)
+    with pytest.raises(ValueError, match="no kickoff event for period 1"):
+        _gradientsports_actions_df(without, _ball_objects(), home_team_id=HOME, home_team_start_left=True)
+
+
+def test_a_pre_match_period_zero_marker_does_not_break_the_conversion() -> None:
+    # The real lake (2026-11-08, match 59944652302746553): one period-0 event of type `G`, no team, no player, before
+    # FIRSTKICKOFF. The converter excludes that game marker; period 0 needs no kickoff anchor.
+    events = _events()
+    marker: dict[str, Any] = dict.fromkeys(events.columns)
+    marker.update(
+        {
+            "event_index": 2,
+            "game_id": 1,
+            "game_event_id": 8,
+            "game_events_period": 0,
+            "event_time": 0.0,
+            "start_time": 0.0,
+            "game_events_game_event_type": "G",
+        }
+    )
+    with_marker = pd.DataFrame([*events.to_dict("records"), marker])
+    actions, report = _gradientsports_actions_df(
+        with_marker, _ball_objects(), home_team_id=HOME, home_team_start_left=True
+    )
+    assert len(actions) == 1
+    assert report.total_events == 3
 
 
 def test_non_event_supplied_so_the_converter_excludes_voided_plays() -> None:
@@ -177,75 +246,289 @@ def _one_action() -> pd.DataFrame:
                 "type_id": 0,
                 "result_id": 1,
                 "bodypart_id": 0,
+                "cross_native": None,  # the provider has no "crossed" label for this action
             }
         ]
     )
 
 
-def _idsse_events() -> pd.DataFrame:
-    """Two DFL events — a Play (pass) and a ShotAtGoal — in the flattened v2 `idsse_events` shape (only each type's own
-    actor columns are populated; the rest are null, as the XML flattening gives)."""
-    base: dict[str, Any] = dict.fromkeys(
-        ["play_player", "play_team", "shot_at_goal_player", "shot_at_goal_team", "foul_committing_player"]
+# --- idsse: the DFL event contract of silly-kicks 4.145.0 (telemetry plan Task 8; telemetry spec A4) ------------------
+
+#: The v2 columns that the rename map holds (the plan's Step 1 inventory): the 382 keys of EVENTS_ATTRIBUTES less 13
+#: event-level keys, 5 keys of the file header and 29 deeper paths that the silly-kicks parser never reads.
+IDSSE_MAPPED_COLUMNS = 335
+#: A parser-bronze column that v2 does not give, with the reason (the plan's Step 1). No later stage reads it.
+EXEMPT_PARSER_COLUMNS: Final[Mapping[str, str]] = {
+    "shot_outcome_assist_fouled_player": (
+        "EVENTS_ATTRIBUTES has no depth-2 key ShotAtGoal/<outcome>@AssistFouledPlayer: the attribute does not occur "
+        "there in the ingested data. silly-kicks 4.145.0 only lists the column (providers/sportec/parse.py:1563) and "
+        "recognizes it (spadl/sportec.py:237); no stage reads its value."
+    ),
+}
+IDSSE_CARD = "spadl_actions:idsse"
+
+
+@cache
+def _idsse_bronze() -> dict[str, pd.DataFrame]:
+    """The v2 bronze of the J03WPY fixture, by table name, with the pandas types that a step reads from the lake."""
+    return bronze_frames("lake")
+
+
+@cache
+def _parser_bronze() -> pd.DataFrame:
+    """The event bronze that the silly-kicks parser makes from the same fixture files, by event id."""
+    info = parse_dfl_match_info(str(FIXTURES / "matchinformation_J03WPY.xml"))
+    bronze: Any = parse_dfl_events(str(FIXTURES / "events_J03WPY_slice.xml"), match_info=info, match_id="J03WPY")
+    return bronze.set_index("event_id")
+
+
+def _idsse_info() -> MatchInfo:
+    bronze = _idsse_bronze()
+    return _idsse_match_info(bronze["idsse_match_information"], bronze["idsse_teams"], bronze["idsse_persons"])
+
+
+def _idsse_fixture_actions() -> tuple[pd.DataFrame, ConversionReport]:
+    bronze = _idsse_bronze()
+    return _idsse_actions_df(
+        bronze["idsse_events"],
+        bronze["idsse_match_information"],
+        bronze["idsse_teams"],
+        bronze["idsse_persons"],
+        home_team_start_left=True,
+        home_team_start_left_extratime=None,
     )
-    return pd.DataFrame(
-        [
-            {
-                **base,
-                "match_id": "DFL-MAT-1",
-                "event_id": 1,
-                "event_type": "Play",
-                "calculated_frame": 10,
-                "x_position_mm": 0,
-                "y_position_mm": 0,
-                "play_player": "DFL-OBJ-1",
-                "play_team": "DFL-CLU-A",
-            },
-            {
-                **base,
-                "match_id": "DFL-MAT-1",
-                "event_id": 2,
-                "event_type": "ShotAtGoal",
-                "calculated_frame": 20,
-                "x_position_mm": 40_000,
-                "y_position_mm": 0,
-                "shot_at_goal_player": "DFL-OBJ-2",
-                "shot_at_goal_team": "DFL-CLU-A",
-            },
-        ]
-    )
 
 
-# Period 1 spans frames 10..30; the two events (calculated_frame 10, 20) fall inside it. frame_rate 25 Hz.
-_IDSSE_PERIOD_BOUNDS = [(1, 10, 30)]
-_IDSSE_FRAME_RATE = 25.0
+def test_the_map_follows_the_parsers_bronze_rule() -> None:
+    type_level, nested_level = _idsse_columns_by_level()
+    assert "tackling_game_winner" in {c.source for c in type_level}
+    assert "kick_off_play_height" in {c.source for c in nested_level}
+    columns = {c.source: c.contract for c in (*type_level, *nested_level)}
+    assert columns["tackling_game_winner"] == dfl_event_column("TacklingGame", "Winner") == "tackle_winner"
+    assert columns["kick_off_play_height"] == dfl_event_column("KickOff", "Height", nested="Play") == "play_height"
+    assert "free_kick_play_cross_side" not in columns  # a deeper path: the parser never reads it
+    assert len(columns) == IDSSE_MAPPED_COLUMNS
 
 
-def test_idsse_spadl_input_coalesces_the_per_type_actor() -> None:
-    shaped = _idsse_spadl_input(_idsse_events(), _IDSSE_PERIOD_BOUNDS, _IDSSE_FRAME_RATE)
-    assert set(shaped.columns) == {
-        "match_id",
+def test_a_mapped_column_has_one_of_the_five_value_forms() -> None:
+    # A new kind in the field table (for example a coordinate) must get a value form here before a run meets it.
+    forms = {c.form for level in _idsse_columns_by_level() for c in level}
+    assert forms == {"as_is", "bool_text", "int_text", "float_text", "ts_text"}
+
+
+def test_a_timestamp_column_has_the_offset_column_of_the_v2_parser() -> None:
+    stamps = [c for level in _idsse_columns_by_level() for c in level if c.form == "ts_text"]
+    assert len(stamps) == 7
+    for column in stamps:
+        assert column.offset == f"{column.source}_utc_offset_min"
+        assert column.offset in _idsse_bronze()["idsse_events"].columns
+
+
+def test_the_event_level_columns_are_the_thirteen_of_the_parser() -> None:
+    assert {contract for contract, _form in _IDSSE_EVENT_LEVEL.values()} == {
+        "match_id_raw",
         "event_id",
-        "event_type",
-        "period",
-        "timestamp_seconds",
-        "player_id",
-        "team",
+        "event_time",
+        "start_frame",
+        "end_frame",
+        "calculated_frame",
+        "calculated_timestamp",
         "x",
         "y",
+        "x_source_position",
+        "y_source_position",
+        "x_position_from_tracking",
+        "y_position_from_tracking",
     }
-    assert shaped["player_id"].tolist() == ["DFL-OBJ-1", "DFL-OBJ-2"]  # the right per-type actor per event
-    assert shaped["team"].tolist() == ["DFL-CLU-A", "DFL-CLU-A"]
-    # calculated_frame 10 -> (10-10)/25 = 0.0; calculated_frame 20 -> (20-10)/25 = 0.4; both in period 1
-    assert shaped["period"].tolist() == [1, 1] and shaped["timestamp_seconds"].tolist() == [0.0, 0.4]
 
 
-def test_idsse_event_outside_every_period_range_is_dropped() -> None:
-    # An event whose calculated_frame is in no period range is unlocatable (no period for the coord flip) -> dropped.
-    events = _idsse_events()
-    events.loc[1, "calculated_frame"] = 9999  # outside [10, 30]
-    shaped = _idsse_spadl_input(events, _IDSSE_PERIOD_BOUNDS, _IDSSE_FRAME_RATE)
-    assert shaped["event_id"].tolist() == [1]  # only the in-range event survives
+def test_the_match_info_is_what_the_silly_kicks_parser_reads() -> None:
+    reference = parse_dfl_match_info(str(FIXTURES / "matchinformation_J03WPY.xml"))
+    assert _idsse_info() == reference
+
+
+def test_a_position_goes_back_to_metres() -> None:
+    events = _idsse_bronze()["idsse_events"]
+    contract = _idsse_contract_events(events)
+    first = int(events["x_position_mm"].first_valid_index())  # type: ignore[arg-type]
+    assert contract["x"].iloc[first] == events["x_position_mm"].iloc[first] / 1000.0
+
+
+def _same_number(ours: str, theirs: str) -> bool:
+    return Decimal(ours) == Decimal(theirs)
+
+
+def test_the_contract_values_are_the_values_of_the_parser_bronze() -> None:
+    # The silly-kicks parser passes each attribute through as the text of the XML, and the later stages are written
+    # for that form. v2 keeps typed values. So each mapped column goes back to its text: exactly for a string, a
+    # boolean and a timestamp; as the plain decimal text of the same number for an integer and a decimal number.
+    reference = _parser_bronze()
+    contract: Any = _idsse_contract_events(_idsse_bronze()["idsse_events"]).set_index("event_id")
+    assert list(contract.index) == list(reference.index)
+    numbers = {c.contract for level in _idsse_columns_by_level() for c in level if c.form in ("int_text", "float_text")}
+    typed_by_the_parser = {"x", "y", "x_source_position", "y_source_position", "x_position_from_tracking"}
+    typed_by_the_parser |= {"y_position_from_tracking", "start_frame", "end_frame", "calculated_frame"}
+    compared = 0
+    for column in sorted(set(reference.columns) & set(contract.columns) - {"event_time", "match_id"}):
+        for ours, theirs in zip(contract[column].tolist(), reference[column].tolist(), strict=True):
+            if pd.isna(theirs):
+                assert pd.isna(ours), (column, ours)
+                continue
+            compared += 1
+            if column in typed_by_the_parser:
+                assert float(ours) == float(theirs), (column, ours, theirs)
+            elif column in numbers:
+                assert isinstance(ours, str) and _same_number(ours, theirs), (column, ours, theirs)
+            else:
+                assert isinstance(ours, str) and ours == theirs, (column, ours, theirs)
+    assert compared > 1000  # 69 events with their qualifiers: the comparison is not empty
+
+
+def test_the_event_time_is_the_instant_of_the_parser_text() -> None:
+    reference = _parser_bronze()
+    contract: Any = _idsse_contract_events(_idsse_bronze()["idsse_events"]).set_index("event_id")
+    ours = contract["event_time"]
+    theirs = pd.to_datetime(reference["event_time"], utc=True)
+    assert str(ours.dt.tz) == "UTC"
+    assert (ours.to_numpy() == theirs.to_numpy()).all()
+
+
+@pytest.mark.parametrize(
+    ("instant", "offset", "text"),
+    [
+        ("2022-10-15T11:01:28.310+00:00", 120, "2022-10-15T13:01:28.310+02:00"),
+        ("2022-10-15T23:30:00.007+00:00", 120, "2022-10-16T01:30:00.007+02:00"),  # the local day is the next one
+        ("2022-10-15T11:01:28.000+00:00", -210, "2022-10-15T07:31:28.000-03:30"),
+        ("2022-10-15T11:01:28.999+00:00", 0, "2022-10-15T11:01:28.999+00:00"),
+    ],
+)
+def test_a_timestamp_goes_back_to_the_text_of_the_source(instant: str, offset: int, text: str) -> None:
+    # The v2 parser keeps the instant and the UTC offset of the source, so the text can be made again (xmlmap).
+    instants = pd.Series(pd.to_datetime([instant, None], utc=True))
+    offsets = pd.Series([offset, None], dtype="Int16")
+    assert _timestamp_text(instants, offsets).tolist() == [text, None]
+    # the lake read gives the instant in the session's time zone: the text does not depend on it
+    assert _timestamp_text(instants.dt.tz_convert("America/New_York"), offsets).tolist() == [text, None]
+
+
+def test_an_instant_without_its_offset_fails_loud() -> None:
+    instants = pd.Series(pd.to_datetime(["2022-10-15T11:01:28.310+00:00"], utc=True))
+    with pytest.raises(ValueError, match="UTC offset"):
+        _timestamp_text(instants, pd.Series([None], dtype="Int16"))
+
+
+def test_the_event_id_is_the_text_of_the_stored_integer() -> None:
+    # The silly-kicks parser passes the EventId attribute through as text, and the converter joins a suffix to it for
+    # a synthesized action. An integer column would give `original_event_id` two types in one column.
+    events: Any = _idsse_bronze()["idsse_events"]
+    contract = _idsse_contract_events(events)
+    assert contract["event_id"].tolist() == [str(v) for v in events.sort_values("event_index")["event_id"]]
+
+
+def test_a_missing_event_id_does_not_turn_the_others_into_decimal_text() -> None:
+    # DuckDB gives a nullable integer column as float64: the text of an id must not gain ".0".
+    events: Any = _idsse_bronze()["idsse_events"].sort_values("event_index").reset_index(drop=True)
+    expected = str(events["event_id"].iloc[1])
+    ids = events["event_id"].astype("float64")
+    ids.iloc[0] = float("nan")
+    events["event_id"] = ids
+    contract = _idsse_contract_events(events)
+    assert contract["event_id"].iloc[0] is None
+    assert contract["event_id"].iloc[1] == expected
+
+
+@pytest.mark.parametrize("column", ["tackling_game_winner", "has_shot_at_goal_saved_shot", "kick_off_play_player"])
+def test_a_bronze_table_without_a_column_of_the_field_table_fails_loud(column: str) -> None:
+    # The v2 parser writes every column of its field table for every match. A table that lacks one was written by
+    # another field table: a null made here would hide that, so the match fails and names the column.
+    events: Any = _idsse_bronze()["idsse_events"].drop(columns=[column])
+    with pytest.raises(ValueError, match=f"idsse_events has no column .*{column}"):
+        _idsse_contract_events(events)
+
+
+def test_a_nested_value_wins_over_a_type_value_on_one_contract_name() -> None:
+    events: Any = _idsse_bronze()["idsse_events"].head(1).copy()
+    events["play_height"] = "flat"  # the event type Play
+    events["kick_off_play_height"] = "high"  # the nested Play of a KickOff: the parser writes it last
+    assert _idsse_contract_events(events)["play_height"].tolist() == ["high"]
+
+
+def _events_with_two_plays_in_the_kickoff() -> bytes:
+    raw = fixture_bytes("events")
+    start = raw.index(b"<Play", raw.index(b"<KickOff"))
+    end = raw.index(b"</Play>", start) + len(b"</Play>")
+    return raw[:end] + raw[start:end] + raw[end:]
+
+
+def test_the_v2_parser_refuses_a_repeated_nested_tag() -> None:
+    # So a match in the lake has at most one of each nested tag, and the parser's rule "a later one overwrites an
+    # earlier one" cannot differ on a lake match.
+    with pytest.raises(UnexpectedPayloadError, match="more than one"):
+        parse_with(events=_events_with_two_plays_in_the_kickoff())
+
+
+def test_the_completed_events_hold_every_column_of_the_parser_bronze() -> None:
+    info = parse_dfl_match_info(str(FIXTURES / "matchinformation_J03WPY.xml"))
+    reference = parse_dfl_events(str(FIXTURES / "events_J03WPY_slice.xml"), match_info=info, match_id="J03WPY")
+    completed, _report = complete_dfl_event_bronze(_idsse_contract_events(_idsse_bronze()["idsse_events"]), info)
+    assert set(reference.columns) - set(EXEMPT_PARSER_COLUMNS) <= set(completed.columns)
+
+
+def test_the_contract_events_keep_document_order_and_a_utc_event_time() -> None:
+    shuffled: Any = _idsse_bronze()["idsse_events"].sample(frac=1.0, random_state=7)
+    contract = _idsse_contract_events(shuffled)
+    assert contract["event_index"].is_monotonic_increasing
+    assert str(contract["event_time"].dtype).endswith("UTC]")
+    assert set(dfl_actor_columns("KickOff")) <= set(contract.columns)
+    assert contract["match_id"].unique().tolist() == ["J03WPY"]  # the bare id that the converter requires
+
+
+def test_rows_without_a_period_are_dropped_and_counted() -> None:
+    events: Any = _idsse_bronze()["idsse_events"].copy()
+    kickoff = events.loc[events["event_type"] == "KickOff", "event_time"].iloc[0].to_pydatetime()
+    target = events.index[events["event_type"] == "Play"][0]
+    # one event 30 s before the kickoff of the first half: the contract gives it no period (the rule is by time)
+    early = kickoff - dt.timedelta(seconds=30)
+    events["event_time"] = [
+        early if index == target else time.to_pydatetime()
+        for index, time in zip(events.index, events["event_time"], strict=True)
+    ]
+    completed, periods = _idsse_completed_events(events, _idsse_info())
+    assert periods.n_pre_kickoff == 1
+    assert len(completed) == len(events) - 1
+    assert bool(completed["period"].notna().all())
+
+
+def test_the_period_report_becomes_item_counts() -> None:
+    visit = Visit((IDSSE_CARD,))
+    _count_period_report(visit, IDSSE_CARD, DflPeriodReport({}, 3, 1, 2, (), ()))
+    assert visit.counts() == (
+        ItemCount(IDSSE_CARD, "excluded", "pre_kickoff", 3),
+        ItemCount(IDSSE_CARD, "rejected", "incomparable_time", 2),
+        ItemCount(IDSSE_CARD, "rejected", "unparseable_time", 1),
+    )
+
+
+def test_the_team_side_becomes_the_club_id() -> None:
+    actions = pd.DataFrame({"team_id": ["home", "away", "unknown", None]})
+    mapped = _idsse_team_ids(actions, _idsse_info())
+    info = _idsse_info()
+    assert mapped["team_id"].tolist()[:2] == [info.home_team_id, info.away_team_id]
+    assert bool(mapped["team_id"].iloc[2:].isna().all())  # a side that is not known gives no club
+
+
+def test_the_old_idsse_helpers_and_the_frame_read_are_gone() -> None:
+    for name in (
+        "_IDSSE_PLAYER_COLS",
+        "_IDSSE_TEAM_COLS",
+        "_coalesce_first",
+        "_idsse_spadl_input",
+        "PeriodBounds",
+    ):
+        assert not hasattr(spadl_actions, name)
+    assert "idsse_period_bounds" not in {read.name for read in SPADL_ACTIONS_IDSSE.reads}
+    assert all("idsse_tracking_frames" not in read.sql for read in SPADL_ACTIONS_IDSSE.reads)
+    assert all("frame_rate" not in read.sql for read in SPADL_ACTIONS_IDSSE.reads)
 
 
 def test_skillcorner_input_formats_time_start_ms() -> None:
@@ -272,14 +555,62 @@ def test_skillcorner_input_formats_time_start_ms() -> None:
     assert out["x_start"].iloc[0] == 10.0  # x_start_mm 10000 -> centred metres (the *_mm reshaping still holds)
 
 
-def test_idsse_events_convert_to_spadl() -> None:
-    # The idsse adapter -> sportec.convert_to_actions -> validate_spadl plumbing holds on DFL Play + ShotAtGoal events.
-    table = idsse_spadl_actions(
-        _idsse_events(), _IDSSE_PERIOD_BOUNDS, _IDSSE_FRAME_RATE, home_team_id="DFL-CLU-A", home_team_start_left=True
+def _skillcorner_events() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "event_type": ["pass"],
+            "player_id": [1],
+            "team_id": [10],
+            "period": [1],
+            "time_start_ms": [83_500],  # 83.5 s -> "1:23.500"
+            "time_end_ms": [85_250],  # 85.25 s -> "1:25.250"
+            "x_start_mm": [10_000],
+            "y_start_mm": [20_000],
+            "x_end_mm": [30_000],
+            "y_end_mm": [40_000],
+        }
     )
-    cols = set(table.column_names)
-    assert {"game_id", "period_id", "time_seconds", "type_id", "start_x", "start_y"} <= cols
-    assert table.num_rows > 0
+
+
+def test_the_skillcorner_input_has_time_end_in_the_clock_format() -> None:
+    # ADR-133: SkillCorner rows move from the reception to the kick, so the converter needs `time_end`, `x_end` and
+    # `y_end`.
+    out = _skillcorner_spadl_input(_skillcorner_events())
+    assert {"time_end", "x_end", "y_end"} <= set(out.columns)
+    assert out["time_end"].iloc[0] == "1:25.250"  # int ms -> M:SS.sss, as `time_start`
+    assert (out["x_end"].iloc[0], out["y_end"].iloc[0]) == (30.0, 40.0)
+
+
+def test_a_null_time_end_stays_null() -> None:
+    events = _skillcorner_events()
+    events["time_end_ms"] = pd.array([None], dtype="Int64")
+    assert _skillcorner_spadl_input(events)["time_end"].iloc[0] is None
+
+
+def test_time_start_and_time_end_use_one_format() -> None:
+    events = _skillcorner_events()
+    events["time_end_ms"] = events["time_start_ms"]
+    out = _skillcorner_spadl_input(events)
+    assert out["time_end"].iloc[0] == out["time_start"].iloc[0] == "1:23.500"
+
+
+def test_idsse_events_convert_to_spadl() -> None:
+    # The idsse chain -> sportec.convert_to_actions -> validate_spadl plumbing holds on the J03WPY fixture.
+    actions, report = _idsse_fixture_actions()
+    cols = set(actions.columns)
+    assert {"game_id", "period_id", "time_seconds", "type_id", "start_x", "start_y", "cross_native"} <= cols
+    assert len(actions) == 49
+    assert report.total_events == 69
+    assert sum(report.excluded_counts.values()) == 12
+    assert sum(report.unrecognized_counts.values()) == 8
+    # One type in the id column. The fixture has a synthesized keeper pass, whose id is the event's id and a suffix.
+    # A dribble that the converter adds between two actions has no source event, so it has no id.
+    with_id: Any = actions[actions["original_event_id"].notna()]
+    ids = with_id["original_event_id"].tolist()
+    assert all(isinstance(value, str) for value in ids)
+    assert sum(value.endswith("_synth_pass") for value in ids) >= 1
+    without_id: Any = actions[actions["original_event_id"].isna()]
+    assert set(without_id["type_id"]) == {spadlconfig.actiontype_id["dribble"]}
 
 
 def test_native_id_validate_suppresses_the_expected_id_dtype_warning() -> None:
@@ -288,13 +619,7 @@ def test_native_id_validate_suppresses_the_expected_id_dtype_warning() -> None:
     validate_spadl warning (review A-IMPL-03 / B-CALC-IMPL-03)."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        idsse_spadl_actions(
-            _idsse_events(),
-            _IDSSE_PERIOD_BOUNDS,
-            _IDSSE_FRAME_RATE,
-            home_team_id="DFL-CLU-A",
-            home_team_start_left=True,
-        )
+        _idsse_fixture_actions()
     assert not any("expected 'int64'" in str(w.message) for w in caught)  # the known id-dtype warning is suppressed
 
 
@@ -341,6 +666,33 @@ def test_a_native_id_with_no_canonical_key_fails_the_match() -> None:
     events = pd.DataFrame([{"game_events_player_id": 41, "player_key": 50, "game_events_team_id": 84, "team_key": 60}])
     with pytest.raises(ValueError, match=r"no canonical player key for native id\(s\) \[42\]"):
         _canonicalize_gradientsports(_one_action(), events, _big_key_pointers(), match_key=5)
+
+
+def test_an_idsse_action_with_no_player_gets_a_null_player_key() -> None:
+    # A DFL set piece can have no player. Seen on the Mac lake on 2026-11-25: seven ThrowIn and FreeKick events, in
+    # four of the seven idsse matches. silly-kicks gives such an action the empty string as its player id, and its own
+    # parser path gives the same on the raw files. The empty string is not a DFL id, so the key rule refused it and
+    # the whole match failed ("invalid IDSSE player id: ''"). Such an action is written with a null player key, as a
+    # Gradient Sports action with no actor is. Its team is known: the set piece names it.
+    club = "DFL-CLU-000008"
+    actions = pd.concat(
+        [
+            _one_action().assign(player_id="DFL-OBJ-00008K", team_id=club),
+            _one_action().assign(action_id=1, player_id="", team_id=club),
+            _one_action().assign(action_id=2, player_id="  ", team_id=club),
+        ],
+        ignore_index=True,
+    )
+    rows: Any = _canonicalize_idsse(actions, _pointers(), match_key=5).to_pylist()
+    assert [row["action_id"] for row in rows] == [0, 1, 2]  # no action is dropped
+    assert rows[0]["canonical_player_key"] == player_key("idsse", "DFL-OBJ-00008K")
+    assert [row["canonical_player_key"] for row in rows[1:]] == [None, None]
+    assert {row["canonical_team_key"] for row in rows} == {team_key("idsse", club)}
+    assert {row["canonical_match_key"] for row in rows} == {999}
+    # Only "no player" is accepted. A text that is not empty and is not a DFL id still fails the match.
+    unknown = _one_action().assign(player_id="unknown", team_id=club)
+    with pytest.raises(ValueError, match="invalid IDSSE player id: 'unknown'"):
+        _canonicalize_idsse(unknown, _pointers(), match_key=5)
 
 
 # --- statsbomb (spec D9 amendment, 2026-11-05: SPADL for every ingested provider) ---------------------------------
@@ -581,3 +933,86 @@ def test_every_ingested_provider_has_a_spadl_step() -> None:
     # provider must get a SPADL adapter + its DEFAULT_COMPUTE_STEPS entry, or this guard fails (it was RED at 3/5).
     spadl_providers = {name.split(":", 1)[1] for name, _table in STEP_OUTPUTS if name.startswith("spadl_actions:")}
     assert spadl_providers == set(PROVIDERS), spadl_providers.symmetric_difference(PROVIDERS)
+
+
+# --- telemetry plan Task 5: cross_native, the kept reports and the item counts (telemetry spec A4, B4) ---------------
+
+
+def test_the_schema_ends_with_cross_native() -> None:
+    assert SPADL_ACTIONS_SCHEMA.names[-1] == "cross_native"
+    assert len(SPADL_ACTIONS_SCHEMA.names) == 15
+    assert SPADL_ACTIONS_SCHEMA.field("cross_native").type == pa.bool_()
+
+
+def test_the_converter_gives_cross_native_and_its_report() -> None:
+    # silly-kicks 4.144.0 (ADR-133): every converter emits `cross_native`, and `validate_spadl` raises without it.
+    # `_statsbomb_actions_df` runs `validate_spadl`, so a missing column fails here.
+    actions, report = _statsbomb_actions_df(_statsbomb_events(), home_team_id=HOME)
+    assert "cross_native" in actions.columns
+    assert isinstance(report, ConversionReport)
+    assert report.total_events == len(_statsbomb_events())
+
+
+@pytest.mark.parametrize("label", [True, False, None])
+def test_cross_native_reaches_the_canonical_table_as_the_converter_gave_it(label: bool | None) -> None:
+    events = pd.DataFrame([{"player_id": 42, "player_key": 50, "team_id": 84, "team_key": 60}])
+    actions = _one_action().assign(cross_native=pd.array([label], dtype="boolean"))
+    arrow = _canonicalize_statsbomb(actions, events, _pointers(), match_key=5)
+    assert arrow.schema.names[-1] == "cross_native"
+    assert arrow.column("cross_native").to_pylist() == [label]  # v2 derives no value
+
+
+def test_the_conversion_report_becomes_item_counts() -> None:
+    visit = Visit(("spadl_actions:wyscout",))
+    report = ConversionReport(
+        provider="Wyscout",
+        total_events=10,
+        total_actions=7,
+        mapped_counts={"1": 7},
+        excluded_counts={"2": 2},
+        unrecognized_counts={"99": 1},
+    )
+    _count_report(visit, "spadl_actions:wyscout", report)
+    assert visit.counts() == (
+        ItemCount("spadl_actions:wyscout", "excluded", "excluded_event", 2),
+        ItemCount("spadl_actions:wyscout", "input", "", 10),
+        ItemCount("spadl_actions:wyscout", "rejected", "unrecognized_event", 1),
+    )
+
+
+def test_the_skillcorner_card_counts_every_event_row_as_its_input() -> None:
+    # The skillcorner converter reports only the player-possession rows as its events (silly-kicks 4.145.0,
+    # `spadl/skillcorner.py`: `total_events=total_pp`), and the rows of every other event type as excluded. Seen on
+    # the Mac lake on 2026-11-25 (98 matches): 106 346 "events" and 424 344 excluded rows, of 530 690 event rows. With
+    # the converter's number as the input, the excluded share was 399 %. The card read every event row, so its input
+    # is the sum of the two, and a share cannot pass 100 %.
+    card = "spadl_actions:skillcorner"
+    report = ConversionReport(
+        provider="skillcorner",
+        total_events=1494,
+        total_actions=2226,
+        mapped_counts={"pass": 1494},
+        excluded_counts={"passing_option": 4000, "off_ball_run": 1000, "on_ball_engagement": 1312},
+        unrecognized_counts={},
+    )
+    visit = Visit((card,))
+    _count_skillcorner_report(visit, report)
+    assert visit.counts() == (ItemCount(card, "excluded", "excluded_event", 6312), ItemCount(card, "input", "", 7806))
+    # a match with player possessions only: the input is the converter's number
+    alone = Visit((card,))
+    _count_skillcorner_report(alone, ConversionReport("skillcorner", 5, 5, {"pass": 5}, {}, {}))
+    assert alone.counts() == (ItemCount(card, "input", "", 5),)
+
+
+def test_a_report_with_nothing_left_out_records_the_input_only() -> None:
+    visit = Visit(("spadl_actions:statsbomb",))
+    report = ConversionReport(
+        provider="StatsBomb",
+        total_events=3,
+        total_actions=3,
+        mapped_counts={"Pass": 3},
+        excluded_counts={},
+        unrecognized_counts={},
+    )
+    _count_report(visit, "spadl_actions:statsbomb", report)
+    assert visit.counts() == (ItemCount("spadl_actions:statsbomb", "input", "", 3),)

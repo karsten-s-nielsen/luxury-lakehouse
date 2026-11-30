@@ -30,12 +30,15 @@ from typing import Any, Final, Literal, Protocol, cast
 
 from lakehouse.bronze.listings import listing_key
 from lakehouse.bronze.writers import select_listing_writer
+from lakehouse.card_rows import CardRowBuffer
+from lakehouse.cards import card_limits
 from lakehouse.catalog.cleanup import run_cleanup
 from lakehouse.catalog.maintenance import MaintenanceReport, maintain_tables
 from lakehouse.catalog.manifest import read_manifest
 from lakehouse.catalog.moves import delete_moved_leftovers, prune_settled_raw_records, read_moves
 from lakehouse.catalog.working import WorkingCatalog
-from lakehouse.compute.backend import numba_active
+from lakehouse.clock import utc_now
+from lakehouse.compute.backend import backend_report, numba_active
 from lakehouse.compute.base import (
     COMPUTE_L1_SELECT,
     COMPUTE_MART_SELECT,
@@ -54,6 +57,7 @@ from lakehouse.lineage.model import LineageRow, public_contents, read_lineage
 from lakehouse.logging import get_logger
 from lakehouse.parsers.base import ListingParser, ProviderParser
 from lakehouse.parsers.pining import PiningListingParser
+from lakehouse.platform_info import execution_context_of, resolve_platform
 from lakehouse.raw.archive import Delivery, RawArchive
 from lakehouse.resolve.links import run_resolution
 from lakehouse.runs._common import (
@@ -68,14 +72,16 @@ from lakehouse.runs._common import (
 from lakehouse.runs._common import (
     Tally as _Tally,
 )
+from lakehouse.runs.budget import JOB_LIMIT_ENV, fit_budget
 from lakehouse.runs.checkpoint import CheckpointPolicy
-from lakehouse.runs.dbt import DbtResult, run_dbt
+from lakehouse.runs.dbt import DbtResult, record_model_spans, run_dbt
 from lakehouse.runs.history import (
     ErrorRow,
     MatchStep,
     ModuleRun,
     Outcome,
     RunRow,
+    create_card_tables,
     error_message,
     read_table,
     replace_listing,
@@ -84,6 +90,7 @@ from lakehouse.runs.history import (
     write_run,
     write_steps,
 )
+from lakehouse.runs.limits import breach_message, check_limits
 from lakehouse.runs.match_files import MatchFiles
 from lakehouse.runs.match_writer import MatchWriter
 from lakehouse.runs.memory import peak_footprint_mb, peak_rss_mb
@@ -100,13 +107,24 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
 from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.lease import Lease, SkipRecord, fold_skip_records
-from lakehouse.telemetry import AttributeName, AttributeValue, step_span
+from lakehouse.telemetry import AttributeName, AttributeValue, step_span, tick, write_held_log_lines
 
-__all__ = ["RunCounts", "RunError", "RunResult", "Trigger", "exit_code", "new_run_id", "run_ingestion"]
+__all__ = [
+    "EXIT_CODES",
+    "RunCounts",
+    "RunError",
+    "RunResult",
+    "Trigger",
+    "exit_code",
+    "new_run_id",
+    "run_ingestion",
+]
 
 Trigger = Literal["schedule", "button", "cli"]
 Status = Literal["ok", "failed", "skipped"]
-_EXIT: Final[dict[Status, int]] = {"ok": 0, "failed": 1, "skipped": 3}
+#: The exit code of `lakehouse run` for each status of a run. A command that cannot run gives 2 (`cli.main`). The
+#: Settings page reads it to give the result of a scheduled start in words (`services/schedule.last_result_text`).
+EXIT_CODES: Final[dict[Status, int]] = {"ok": 0, "failed": 1, "skipped": 3}
 _log = get_logger(__name__)
 
 
@@ -147,7 +165,7 @@ class DbtStep(Protocol):
 
 def exit_code(result: RunResult) -> int:
     """0 for `ok`, 1 for `failed`, 3 for `skipped`."""
-    return _EXIT[result.status]
+    return EXIT_CODES[result.status]
 
 
 def new_run_id(now: datetime) -> str:
@@ -155,22 +173,20 @@ def new_run_id(now: datetime) -> str:
     return f"{now.astimezone(UTC):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _run_attrs(rid: str, trigger: str, env: Mapping[str, str] | None) -> dict[AttributeName, AttributeValue]:
-    """The `lakehouse.run` span's attributes, including the spend context read from the run environment (spec §7.3):
-    `execution_context` (default `local`) and the HF-Job `flavour`. The exporter prices the run from these."""
-    source = env or {}
+    """The `lakehouse.run` span's attributes, including the spend context of the run environment (spec §7.3;
+    telemetry spec B12): `execution_context` and the instance type as `flavour`, from the one platform resolver, and
+    `platform_source`, which says whether the platform was detected, came from a key, or is the default. The
+    exporter prices the run from the first two."""
+    where = resolve_platform(env or {})
     attrs: dict[AttributeName, AttributeValue] = {
         "lakehouse.run_id": rid,
         "lakehouse.trigger": trigger,
-        "lakehouse.execution_context": source.get("LAKEHOUSE_EXECUTION_CONTEXT", "local"),
+        "lakehouse.execution_context": execution_context_of(where.platform),
+        "lakehouse.platform_source": where.source,
     }
-    flavour = source.get("LAKEHOUSE_HF_FLAVOUR")
-    if flavour:
-        attrs["lakehouse.flavour"] = flavour
+    if where.instance_type is not None:
+        attrs["lakehouse.flavour"] = where.instance_type
     return attrs
 
 
@@ -201,6 +217,8 @@ class _Run:
         cat: WorkingCatalog,
         work_dir: Path,
         stop: Callable[[], bool],
+        card_rows: CardRowBuffer | None = None,
+        write_failures: Callable[[], Mapping[str, str]] | None = None,
     ) -> None:
         self.storage, self.trigger, self.adapters, self.parsers = storage, trigger, adapters, parsers
         self.now, self.run_id, self.lease, self.settings, self.cat = now, run_id, lease, settings, cat
@@ -231,6 +249,16 @@ class _Run:
             self._error,
             checkpoints=self.checkpoints,
         )
+        # Before each publish (an in-run checkpoint and the run end), after the writer's own flush: the held lines of
+        # the log object are written (telemetry spec B8), then the card rows of the finished spans go into the catalog
+        # (spec B7). So a published version holds the telemetry of the matches that it holds, and the log object
+        # holds their lines.
+        self._card_rows = card_rows
+        self._write_failures = write_failures
+        self._compute_config = settings.compute  # the budget in force; `fit_compute_budget` may make it smaller
+        self._told_objects: set[str] = set()  # the per-run objects whose failed write this run has recorded
+        self.checkpoints.on_publish(write_held_log_lines)
+        self.checkpoints.on_publish(self._store_card_rows)
         self.errors: list[RunError] = []
         self.failed_run = False
         self.maintenance: MaintenanceReport | None = None
@@ -258,6 +286,104 @@ class _Run:
     def _step(self, step: str, module_id: str | None = None) -> None:
         self.progress = self.progress.advance(at=self.now(), step=step, module_id=module_id, done=self.matches_done)
         write_progress(self.storage, self.progress)
+
+    def _store_card_rows(self) -> None:
+        """Drain the card rows of the spans that have finished into the three card tables (telemetry spec B7). A run
+        with no buffer (a library call, a test) stores none.
+
+        Telemetry never fails a run and is never silent (spec B9). A drain that fails is recorded and the run goes
+        on; the rows that it did not store stay in the buffer for the next drain. A card span that the buffer could
+        not turn into rows is recorded here too, one warning for the spans since the last drain. The same call
+        records each per-run object (the log object, the steps object) whose last write failed: once for an object
+        and a run, and on this thread, which is the run's own. So no other thread writes to the catalog."""
+        if self._card_rows is not None:
+            try:
+                self._card_rows.drain(self.cat.conn, run_id=self.run_id)
+            except _FATAL:
+                raise
+            except Exception as exc:  # noqa: BLE001 - telemetry never fails a run; the warning tells it (spec B9)
+                cause = f"{type(exc).__name__}: {exc}"
+                self._telemetry_failed("card rows", "the card rows of the run were not stored", cause)
+            refused = self._card_rows.take_refusals()
+            if refused:
+                spans = "a card span" if len(refused) == 1 else f"{len(refused)} card spans"
+                first = "" if len(refused) == 1 else "; the first"
+                self._telemetry_failed("card rows", f"{spans} of the run gave no card row{first}", refused[0])
+        if self._write_failures is not None:
+            for name, cause in self._write_failures().items():
+                if name not in self._told_objects:
+                    self._told_objects.add(name)
+                    self._telemetry_failed(name, f"the {name} object of the run was not written", cause)
+
+    def fit_compute_budget(self, env: Mapping[str, str] | None) -> None:
+        """Fit the compute budget to the job's own time limit at the start of the run (telemetry spec R4). A job
+        that passes its limit is killed, so a budget that does not fit is made smaller: the run then stops at its own
+        deadline. A budget that was made smaller, and a limit that the run cannot read, are one `compute_budget`
+        warning each. A run with no limit (a `local` run) checks nothing and records nothing."""
+        given = (env or {}).get(JOB_LIMIT_ENV)
+        if given is None:
+            return
+        configured = self.settings.compute
+        fit = fit_budget(configured, given)
+        self._compute_config = fit.config
+        _log.info(
+            "compute budget",
+            extra={
+                "run_id": self.run_id,
+                "limit_seconds": fit.limit_seconds,
+                "configured_budget_seconds": configured.budget_seconds,
+                "budget_seconds": fit.config.budget_seconds,
+                "problem": fit.problem,
+            },
+        )
+        if fit.problem == "reduced":
+            message = (
+                f"the compute budget of {configured.budget_seconds} s with the startup allowance of "
+                f"{configured.startup_allowance_seconds} s does not fit the job's limit of {fit.limit_seconds} s: "
+                f"the run uses a budget of {fit.config.budget_seconds} s"
+            )
+            self._error(kind="compute_budget", message=message, severity="warning")
+        elif fit.problem == "unreadable":
+            message = (
+                f"the job's limit {JOB_LIMIT_ENV}={given!r} is not a whole number of seconds: the run keeps its "
+                f"compute budget of {configured.budget_seconds} s and does not know whether it fits"
+            )
+            self._error(kind="compute_budget", message=message, severity="warning")
+
+    def _check_limits(self) -> None:
+        """Compare the run of each compute card with the limits that the card declares (telemetry spec B13). A breach
+        is one `quality_limit` warning and one log line; it never fails the run. The check is telemetry: when it
+        does not finish, the run records that and goes on (spec B9)."""
+        limits = card_limits()
+        if not limits:
+            return
+        try:
+            report = check_limits(self.cat.conn, run_id=self.run_id, limits=limits)
+        except _FATAL:
+            raise
+        except Exception as exc:  # noqa: BLE001 - telemetry never fails a run; the warning tells it (spec B9)
+            cause = f"{type(exc).__name__}: {exc}"
+            self._telemetry_failed("limit check", "the limit check of the run did not finish", cause)
+            return
+        for breach in report.breaches:
+            told = {"card": breach.card, "measure": breach.measure, "value": breach.value, "limit": breach.limit}
+            _log.warning("quality limit", extra={"run_id": self.run_id, **told})
+            self._error(kind="quality_limit", message=breach_message(breach), severity="warning")
+        _log.info(
+            "limit check",
+            extra={
+                "run_id": self.run_id,
+                "cards": len(limits),
+                "breaches": len(report.breaches),
+                "not_checked": len(report.notes),
+            },
+        )
+
+    def _telemetry_failed(self, name: str, what: str, cause: str) -> None:
+        """One log line and one `ops_errors` warning for a failure of the run's telemetry. A warning does not fail the
+        run, and its results are not withheld (telemetry spec B9)."""
+        _log.warning("telemetry failed", extra={"run_id": self.run_id, "object": name, "cause": cause})
+        self._error(kind="telemetry_failed", message=f"{what}: {cause}", severity="warning")
 
     def _error(
         self,
@@ -687,6 +813,9 @@ class _Run:
             # called and every later phase — dbt, compute, maintenance AND cleanup — is skipped, so the run goes
             # straight to its run row and run-end commit (perf spec §7.5; the cleanup skip is today's terminated path).
             if dbt is not None and not self._halt_if_stopped():
+                # The card tables exist before the first build, so the views over them always find their tables, also
+                # in a lake that no calc run has written to (telemetry spec B7).
+                create_card_tables(self.cat.conn)
                 # First build: the full graph (no selector), so dimensions and every non-compute model build; on a
                 # calc run the mart + layer-1 staging views build here too, empty until the compute writes (spec D2).
                 self._dbt_build(dbt, select=None)
@@ -695,7 +824,10 @@ class _Run:
                     # +fct_tracking_metrics build. The middle build materialises fct_actions off the layer-1 bronze, so
                     # line_breaking (layer 2) reads a populated view, never another compute's bronze directly. Each
                     # layer runs under its own deadline control (perf spec §7.5).
-                    _log.info("compute backend", extra={"run_id": self.run_id, "numba": numba_active()})
+                    _log.info(
+                        "compute backend",
+                        extra={"run_id": self.run_id, "numba": numba_active(), "backends": backend_report()},
+                    )
                     self._compute_layer(compute, layer=1)
                     if not self._halt_if_stopped():
                         # Middle build: `+fct_actions` materialises the one layer-1 output view layer 2 reads.
@@ -707,7 +839,13 @@ class _Run:
                         # the mart, now the bronze exists, so they pick up the compute's rows (spec D2/D9).
                         self._dbt_build(dbt, select=COMPUTE_MART_SELECT)
             if not self._halt_if_stopped():
-                self.lease.confirm()  # maintenance writes (T12 spec D3)
+                self.lease.confirm()  # the card rows and the maintenance write (T12 spec D3)
+                # The second drain point (telemetry plan decision 14): after the last build and before the
+                # maintenance, which then merges the files of the card tables with the others. A stopped run skips it
+                # with its other phases; its rows are stored at the run-end publish.
+                self._store_card_rows()
+                # the limit check reads the card rows of the whole run, so it comes after their drain (spec B13)
+                self._check_limits()
                 with step_span("lakehouse.run.merge", {"lakehouse.layer": "maintenance"}, log=_log) as step:
                     try:
                         self.maintenance = maintain_tables(
@@ -781,6 +919,7 @@ class _Run:
         with step_span("lakehouse.run.dbt", {"lakehouse.layer": "dbt"}, log=_log) as step:
             built = dbt(self.cat, run_id=self.run_id, caps=self.settings.caps, select=select)
             step.set("lakehouse.rows", len(built.results))
+            record_model_spans(built.results, log=_log)  # one span for each model that dbt timed (telemetry spec B2)
         if built.success:
             return
         failed = [r.unique_id for r in built.results if r.status in ("error", "fail", "runtime error")]
@@ -823,12 +962,18 @@ class _Run:
         def on_written() -> None:
             self.checkpoints.maybe("compute")
 
+        def stop() -> bool:
+            # The in-match tick of the log object: a scorer asks this between its waves and chunks, and the loop
+            # before each match. So no module on the scoring path changes for the ticks (telemetry spec B8).
+            tick()
+            return self.stop()
+
         return ComputeControl.for_layer(
-            self.settings.compute,
+            self._compute_config,
             started_at=self.started_at,
             layer=layer,
             now=self.now,
-            stop=self.stop,
+            stop=stop,
             on_written=on_written,
         )
 
@@ -989,7 +1134,7 @@ def reparse_matches(
     storage: Storage,
     parsers: Mapping[Provider, ProviderParser],
     target: ReparseTarget,
-    now: Callable[[], datetime] = _utc_now,
+    now: Callable[[], datetime] = utc_now,
     run_id: str | None = None,
     holder_id: str = "local",
     work_dir: Path | None = None,
@@ -997,60 +1142,40 @@ def reparse_matches(
     dbt: DbtStep | None = run_dbt,
     compute: Sequence[ComputeStep | ComputeStepGroup] = (),
     stop: Callable[[], bool] | None = None,
+    card_rows: CardRowBuffer | None = None,
+    write_failures: Callable[[], Mapping[str, str]] | None = None,
 ) -> RunResult:
     """The offline re-parse (§13.2): one run that re-parses, from the raw archive, every match whose parser version
     is older than its parser's (`"all"`), or the one match named, and then resolves, builds dbt and cleans up like
-    any run. No source is called. A match whose raw copy is missing fails visibly."""
-    _check_dbt_key(storage, env, dbt)
-    rid = run_id or new_run_id(now())
-    with step_span("lakehouse.run.lease", {"lakehouse.run_id": rid}, log=_log) as step:
-        lease = Lease.acquire(storage, holder_id=holder_id, run_id=rid, clock=now)
-        if lease is not None:
-            step.set("lakehouse.lease_generation", lease.generation)
-    if lease is None:
-        return RunResult(rid, "skipped", RunCounts(skipped=1), [])
-    lease.start_heartbeat()
-    folder = work_dir if work_dir is not None else Path.cwd() / ".lakehouse-work" / rid
-    try:
-        with (
-            _terminate_flag() as flag,
-            step_span("lakehouse.run", _run_attrs(rid, "cli", env), log=_log),
-        ):
-            with step_span("lakehouse.run.config", log=_log):
-                settings, _ = ConfigStore(storage).load()
-            cat = WorkingCatalog.open(storage, settings, lease, work_dir=folder / "catalog", env=env, clock=now)
-            try:
-                run = _Run(
-                    storage=storage,
-                    trigger="cli",
-                    adapters={},
-                    parsers=parsers,
-                    now=now,
-                    run_id=rid,
-                    lease=lease,
-                    settings=settings,
-                    cat=cat,
-                    work_dir=folder,
-                    stop=lambda: flag.is_set() or (stop is not None and stop()),
-                )
-                run.force_parse = True
-                run.fold_skips()
-                run.settle_moves()
-                targets, current, problems = _reparse_targets(run, target, run.archive)
-                run.totals.unchanged += current
-                for problem in problems:
-                    run.problem("reparse_target", problem)
-                try:
-                    run.reparse(targets)
-                except _Stop:
-                    run.stopped()
-                status = run.finish(dbt=dbt, compute=compute)
-                return RunResult(rid, status, run.counts(), run.errors)
-            finally:
-                cat.close()
-    finally:
-        lease.release()
-        shutil.rmtree(folder / "files", ignore_errors=True)
+    any run. No source is called. A match whose raw copy is missing fails visibly. `card_rows` and `write_failures`
+    are as in `run_ingestion`."""
+
+    def work(run: _Run) -> None:
+        run.force_parse = True
+        targets, current, problems = _reparse_targets(run, target, run.archive)
+        run.totals.unchanged += current
+        for problem in problems:
+            run.problem("reparse_target", problem)
+        run.reparse(targets)
+
+    return _one_run(
+        work=work,
+        storage=storage,
+        trigger="cli",
+        adapters={},
+        parsers=parsers,
+        now=now,
+        run_id=run_id,
+        holder_id=holder_id,
+        work_dir=work_dir,
+        env=env,
+        dbt=dbt,
+        compute=compute,
+        stop=stop,
+        settings=None,
+        card_rows=card_rows,
+        write_failures=write_failures,
+    )
 
 
 def _check_dbt_key(storage: Storage, env: Mapping[str, str] | None, dbt: DbtStep | None) -> None:
@@ -1091,7 +1216,7 @@ def run_ingestion(
     trigger: Trigger,
     adapters: Mapping[ModuleId, ChannelAdapter],
     parsers: Mapping[Provider, ProviderParser],
-    now: Callable[[], datetime] = _utc_now,
+    now: Callable[[], datetime] = utc_now,
     run_id: str | None = None,
     holder_id: str = "local",
     work_dir: Path | None = None,
@@ -1100,9 +1225,67 @@ def run_ingestion(
     compute: Sequence[ComputeStep | ComputeStepGroup] = (),
     stop: Callable[[], bool] | None = None,
     settings: Settings | None = None,
+    card_rows: CardRowBuffer | None = None,
+    write_failures: Callable[[], Mapping[str, str]] | None = None,
 ) -> RunResult:
     """One run (see the module docstring). A held lease gives `skipped` (exit code 3) after a skip record. `settings`
-    is the saved config the caller already read (the CLI builds the adapters from it), so the run reads it once."""
+    is the saved config the caller already read (the CLI builds the adapters from it), so the run reads it once.
+    `card_rows` is the buffer that the run's span exporter fills (telemetry spec B7): the run drains it into the
+    card tables before each catalog publish. With None the run stores no card row. `write_failures` gives the
+    per-run objects whose last write failed, each with its cause (spec B9): the run records one warning for each.
+    With None the run asks for none."""
+
+    def work(run: _Run) -> None:
+        listings = run.visibility_pass()
+        run.modules(listings)
+
+    return _one_run(
+        work=work,
+        storage=storage,
+        trigger=trigger,
+        adapters=adapters,
+        parsers=parsers,
+        now=now,
+        run_id=run_id,
+        holder_id=holder_id,
+        work_dir=work_dir,
+        env=env,
+        dbt=dbt,
+        compute=compute,
+        stop=stop,
+        settings=settings,
+        card_rows=card_rows,
+        write_failures=write_failures,
+    )
+
+
+def _one_run(
+    *,
+    work: Callable[[_Run], None],
+    storage: Storage,
+    trigger: Trigger,
+    adapters: Mapping[ModuleId, ChannelAdapter],
+    parsers: Mapping[Provider, ProviderParser],
+    now: Callable[[], datetime],
+    run_id: str | None,
+    holder_id: str,
+    work_dir: Path | None,
+    env: Mapping[str, str] | None,
+    dbt: DbtStep | None,
+    compute: Sequence[ComputeStep | ComputeStepGroup],
+    stop: Callable[[], bool] | None,
+    settings: Settings | None,
+    card_rows: CardRowBuffer | None,
+    write_failures: Callable[[], Mapping[str, str]] | None,
+) -> RunResult:
+    """What every run does around its own work (telemetry spec O13): the key check, the lease with its heartbeat,
+    the run span, the config, the working catalog, the run object with its card rows and its compute budget, the
+    folded skip records and the settled moves; then `work`; then the finish (resolve, dbt, compute, cleanup), and
+    the release of the lease. `run_ingestion` and `reparse_matches` give their `work` and nothing else, so a change
+    of the shared part is made one time.
+
+    A held lease gives `skipped`. `work` can stop at a safe point (`_Stop`): the run then finishes what it has.
+    `settings` is the config that the caller read already; with None the run reads it, once."""
     _check_dbt_key(storage, env, dbt)
     rid = run_id or new_run_id(now())
     with step_span("lakehouse.run.lease", {"lakehouse.run_id": rid}, log=_log) as step:
@@ -1135,12 +1318,14 @@ def run_ingestion(
                     cat=cat,
                     work_dir=folder,
                     stop=lambda: flag.is_set() or (stop is not None and stop()),
+                    card_rows=card_rows,
+                    write_failures=write_failures,
                 )
+                run.fit_compute_budget(env)
                 run.fold_skips()
                 run.settle_moves()
                 try:
-                    listings = run.visibility_pass()
-                    run.modules(listings)
+                    work(run)
                 except _Stop:
                     run.stopped()
                 status = run.finish(dbt=dbt, compute=compute)

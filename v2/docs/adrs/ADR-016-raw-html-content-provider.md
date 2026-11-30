@@ -60,3 +60,23 @@ into the audit-S2 defence-in-depth framing headers (`X-Frame-Options`, CSP `fram
   the endpoint. The anon-view gating, not the text proof, keeps private data off public pages for a `Content` element.
 - The DAG SVG is wider than its frame and scrolls horizontally inside the content iframe — the same behaviour as v1,
   owner-accepted (2026-11-05).
+
+## Amendment (2026-11-28, telemetry spec §20, C9.5)
+
+Decision 1 said that the height of a frame "is fixed to the content's own pixel height". That cut the last 20 px of
+the content and gave the frame a scroll bar: a frame takes 20 px of its own height (the default margin of its document
+above and below, 8 + 8, and its border, 2 + 2; measured in Chrome on 2026-11-26: a frame of 612 px with a content of
+612 px had a visible height of 608 px and a document of 628 px). The content provider serves the markup as it is, with
+no document of its own, so nothing in the app sets that margin.
+
+- The height of a frame is the height of its content plus `CONTENT_FRAME_CHROME` (20 px). One helper gives it:
+  `ui/template.frame_height(content_px)`. Every page takes the height of a frame from there.
+- A height that changes with the data is a variable: `Content(var, height_var=...)` binds it, and the page's
+  `refresh` fills it with `frame_height(...)` (the two charts of the Workflows page, and its graph).
+- The height of the content is the height of the SVG: `ui/pages/_workflows_charts.svg_height(markup)` reads it from
+  the markup. `dag_frame_height` and `chart_frame_height` are gone.
+- The tests: `test_the_frame_height_adds_the_frame_chrome`, `test_a_content_with_a_height_var_binds_the_height`
+  (`tests/unit/test_ui_template.py`), `test_the_height_of_the_graph_is_the_height_of_its_svg`,
+  `test_each_frame_takes_its_height_from_the_one_helper` (`tests/unit/test_workflows_page.py`) and
+  `test_the_height_of_a_chart_is_the_height_of_its_svg` (`tests/unit/test_workflows_charts.py`). The test that
+  Decision 4 names as `test_dag_frame_height_matches_the_svg_height` is replaced by them.

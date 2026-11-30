@@ -1,17 +1,17 @@
 """The default compute-step registry (spec D9; plan Task 7).
 
 `DEFAULT_COMPUTE_STEPS` is the list a calc run executes. The run's `finish` groups them by `step.layer`: it runs the
-layer-1 steps (the per-provider SPADL actions — statsbomb, wyscout, idsse, skillcorner, gradientsports; pitch_control
-and shape_graphs are layer 1 too, but excluded from the default, see below), builds `+fct_actions`, then runs the
-layer-2 step (line_breaking), then builds `+fct_tracking_metrics`. SPADL runs for every provider v2 ingests (spec D9
+layer-1 steps (the per-provider SPADL actions — statsbomb, wyscout, idsse, skillcorner, gradientsports — and the
+pitch_control and shape_graphs group), builds `+fct_actions`, then runs the layer-2 step (line_breaking), then builds
+`+fct_tracking_metrics`. SPADL runs for every provider v2 ingests (spec D9
 amendment, 2026-11-05); the tracking steps (pitch_control, shape_graphs, line_breaking) apply only to the tracking
 providers — statsbomb/wyscout are events-only, so they feed `fct_actions` but no frames. A step whose inputs are absent
 (a provider that was not ingested, or no tracking frames) iterates zero matches and is a no-op, so this default is safe
 on every run (spec D9).
 
 `REGISTERED_COMPUTE_STEPS` lists every step v2 builds. `DEFAULT_COMPUTE_STEPS` is that list minus
-`EXCLUDED_COMPUTE_STEPS`: since calc-layer spec D10 (owner 2026-11-23) the default run leaves out pitch_control and
-shape_graphs until the silly-kicks batch upgrade. Their code, bronze tables, staging views and mart columns stay.
+`EXCLUDED_COMPUTE_STEPS` (calc-layer spec D10). No step is excluded: pitch_control and shape_graphs came back into the
+default run with the silly-kicks 4.145.0 batch scorers (telemetry spec A8).
 """
 
 from __future__ import annotations
@@ -39,12 +39,19 @@ REGISTERED_COMPUTE_STEPS: tuple[ComputeStep | ComputeStepGroup, ...] = (
     LINE_BREAKING,  # layer 2 (reads fct_actions)
 )
 
-#: Registered steps that the default calc run leaves out (calc-layer spec D10, owner 2026-11-23): pitch_control and
-#: shape_graphs wait for the silly-kicks batch upgrade, which replaces their scorers. Their cards say so (`excluded`).
-EXCLUDED_COMPUTE_STEPS: tuple[ComputeStep | ComputeStepGroup, ...] = (TRACKING_FRAME_METRICS,)
+#: Registered steps that the default calc run leaves out (calc-layer spec D10). The card of such a step says so
+#: (`excluded`). The list is empty since the silly-kicks 4.145.0 batch scorers (telemetry spec A8).
+EXCLUDED_COMPUTE_STEPS: tuple[ComputeStep | ComputeStepGroup, ...] = ()
 
-DEFAULT_COMPUTE_STEPS: tuple[ComputeStep | ComputeStepGroup, ...] = tuple(
-    step for step in REGISTERED_COMPUTE_STEPS if step not in EXCLUDED_COMPUTE_STEPS
+
+def _without(
+    steps: tuple[ComputeStep | ComputeStepGroup, ...], excluded: tuple[ComputeStep | ComputeStepGroup, ...]
+) -> tuple[ComputeStep | ComputeStepGroup, ...]:
+    return tuple(step for step in steps if step not in excluded)
+
+
+DEFAULT_COMPUTE_STEPS: tuple[ComputeStep | ComputeStepGroup, ...] = _without(
+    REGISTERED_COMPUTE_STEPS, EXCLUDED_COMPUTE_STEPS
 )
 
 #: Every registered compute output as `(step name, bronze table)`, a group expanded to its members: the names the

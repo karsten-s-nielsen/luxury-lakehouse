@@ -9,49 +9,32 @@ the tally, the recorded failure, and that only the producing matches were writte
 
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import pyarrow as pa
+import pytest
+from driverkit import Writer, fake_catalog
 
-from lakehouse.compute.base import MatchBronze, SkipReason, run_per_match_bronze
+from lakehouse.compute.base import (
+    GroupMember,
+    GroupResult,
+    MatchBronze,
+    SkipReason,
+    run_per_match_bronze,
+    run_per_match_group,
+)
+from lakehouse.compute.recorder import Visit
+from lakehouse.errors import LeaseLostError
+from lakehouse.telemetry import set_log_holder
 
 if TYPE_CHECKING:
     from lakehouse.bronze.writers import BronzeWriter
 
 _CLOCK = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-class _Row:
-    def __init__(self, row: list[Any] | None) -> None:
-        self._row = row
-
-    def fetchone(self) -> list[Any] | None:
-        return self._row
-
-
-class _Conn:
-    def execute(self, sql: str, params: Any = None) -> _Row:
-        return _Row([False])  # the only query the loop runs is the ops_matches visibility lookup (bool_or: not private)
-
-
-class _Writer:
-    def __init__(self) -> None:
-        self.swaps: list[int] = []
-
-    def write_table(self, put: Any, *, match_key: int, **_: Any) -> tuple[str, int]:
-        # The writer contract (writer._check_rows): the data carries a match_key column, all equal to the arg.
-        assert "match_key" in put.data.column_names
-        assert set(put.data.column("match_key").to_pylist()) == {match_key}
-        return ("written", match_key)
-
-    def swap(self, match_key: int, parts: Any, tables: Any, *, also: Any) -> None:
-        also()
-        self.swaps.append(match_key)
-
-
-def _cat() -> Any:
-    return type("_Cat", (), {"conn": _Conn(), "storage": None})()
 
 
 def _bronze(n: int) -> MatchBronze:
@@ -60,10 +43,10 @@ def _bronze(n: int) -> MatchBronze:
 
 
 def test_loop_tallies_writes_empties_skips_and_failures() -> None:
-    writer = _Writer()
+    writer = Writer()
     errors: list[dict[str, Any]] = []
 
-    def produce(row: int, match_key: int) -> MatchBronze | SkipReason:
+    def produce(row: int, match_key: int, visit: Visit) -> MatchBronze | SkipReason:
         if match_key == 1:
             return _bronze(2)  # writes 2 rows
         if match_key == 2:
@@ -73,7 +56,7 @@ def test_loop_tallies_writes_empties_skips_and_failures() -> None:
         raise ValueError("boom")  # match 4: recorded, loop continues
 
     outcome = run_per_match_bronze(
-        _cat(),
+        fake_catalog(),
         step="demo",
         output_table="demo_table",
         schema=pa.schema([pa.field("canonical_match_key", pa.int64())]),
@@ -144,7 +127,7 @@ def _loop(produce: Any, control: Any, errors: list[dict[str, Any]], writer: Any,
         errors.append(kw)
 
     return run_per_match_bronze(
-        _cat(),
+        fake_catalog(),
         step="demo",
         output_table="demo_table",
         schema=_SCHEMA,
@@ -162,10 +145,10 @@ def _loop(produce: Any, control: Any, errors: list[dict[str, Any]], writer: Any,
 def test_a_write_calls_on_written() -> None:
     written: list[int] = []
 
-    def produce(row: int, mk: int) -> MatchBronze:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
         return _bronze(1)
 
-    outcome = _loop(produce, _control(written=written), [], _Writer(), [1, 2, 3])
+    outcome = _loop(produce, _control(written=written), [], Writer(), [1, 2, 3])
     assert outcome.rows == 3
     assert len(written) == 3  # the run's checkpoint policy sees one deferrable unit per written match
 
@@ -174,11 +157,11 @@ def test_past_soft_deadline_starts_no_match_and_counts_not_reached() -> None:
     errors: list[dict[str, Any]] = []
     produced: list[int] = []
 
-    def produce(row: int, mk: int) -> MatchBronze:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
         produced.append(mk)
         return _bronze(1)
 
-    outcome = _loop(produce, _control(soft_at=2), errors, _Writer(), [1, 2, 3, 4, 5])
+    outcome = _loop(produce, _control(soft_at=2), errors, Writer(), [1, 2, 3, 4, 5])
     assert produced == [1, 2]  # matches 3..5 are not started once the soft deadline has passed
     assert outcome.deferred_matches == 3
     assert outcome.failed_matches == 0
@@ -190,9 +173,9 @@ def test_past_soft_deadline_starts_no_match_and_counts_not_reached() -> None:
 def test_abandoned_match_writes_nothing_and_counts_not_reached() -> None:
     from lakehouse.compute.control import ComputeAbandoned
 
-    writer, errors = _Writer(), list[dict[str, Any]]()
+    writer, errors = Writer(), list[dict[str, Any]]()
 
-    def produce(row: int, mk: int) -> MatchBronze:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
         if mk == 2:
             raise ComputeAbandoned("hard deadline")
         return _bronze(1)
@@ -223,3 +206,131 @@ def test_spadl_step_honours_the_soft_deadline() -> None:
     )
     assert outcome.matches == 0 and outcome.deferred_matches == 2  # no SPADL match started past the soft deadline
     assert [e["kind"] for e in errors] == ["compute_deferred"]
+
+
+# --- telemetry plan Task 4: the visit recorder contract (telemetry spec B5) ------------------------------------------
+
+_TIME_FIELDS = {"check_ms", "build_ms", "score_ms", "write_ms"}
+
+
+def test_the_driver_gives_produce_a_visit_and_logs_the_time_split(caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[Visit] = []
+
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze | SkipReason:
+        seen.append(visit)
+        with visit.phase("check", "demo"):
+            pass
+        return SkipReason.DONE
+
+    with caplog.at_level(logging.INFO, logger="lakehouse.runs.run"):
+        _loop(produce, _control(), [], Writer(), [1, 2])
+
+    assert len(seen) == 2 and seen[0] is not seen[1]  # one visit for each match
+    lines = [r for r in caplog.records if r.getMessage() == "compute match"]
+    assert len(lines) == 2
+    assert all(_TIME_FIELDS <= set(vars(r)) for r in lines)
+    assert all(getattr(r, "outcome", None) == "done" for r in lines)
+
+
+class _SlowWriter(Writer):
+    def write_table(self, put: Any, *, match_key: int, **kw: Any) -> tuple[str, int]:
+        time.sleep(0.02)
+        return super().write_table(put, match_key=match_key, **kw)
+
+
+def test_a_written_member_has_its_write_time(caplog: pytest.LogCaptureFixture) -> None:
+    def produce(row: int, mk: int, visit: Visit) -> dict[str, GroupResult]:
+        return {"a": _bronze(1), "b": SkipReason.DONE}
+
+    with caplog.at_level(logging.INFO, logger="lakehouse.runs.run"):
+        run_per_match_group(
+            fake_catalog(),
+            step="a+b",
+            members=(GroupMember("a", "a_table", _SCHEMA), GroupMember("b", "b_table", _SCHEMA)),
+            matches=[1],
+            match_key_of=lambda r: int(r),
+            produce=produce,
+            run_id="r1",
+            now=lambda: _CLOCK,
+            error=lambda **kw: None,  # type: ignore[arg-type]
+            writer=cast("BronzeWriter", _SlowWriter()),
+        )
+
+    by_step = {getattr(r, "step", ""): r for r in caplog.records if r.getMessage() == "compute match"}
+    assert getattr(by_step["a"], "write_ms", -1) >= 10  # the write of member a, timed by the driver
+    assert getattr(by_step["b"], "write_ms", -1) == 0  # member b wrote nothing
+
+
+# --- the lines of the log object are held inside the match loop (telemetry spec B8) -----------------------------------
+
+
+class _Holder:
+    """A fake holder of the run's log lines: it keeps the calls that the loop makes."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def hold(self) -> None:
+        self.calls.append("hold")
+
+    def end_hold(self) -> None:
+        self.calls.append("end_hold")
+
+    def tick(self) -> None:
+        self.calls.append("tick")
+
+    def write_held(self) -> None:
+        self.calls.append("write_held")
+
+
+@pytest.fixture
+def holder() -> Iterator[_Holder]:
+    named = _Holder()
+    set_log_holder(named)
+    try:
+        yield named
+    finally:
+        set_log_holder(None)
+
+
+def test_the_match_loop_holds_ticks_and_releases(holder: _Holder) -> None:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
+        return _bronze(1)
+
+    _loop(produce, _control(), [], Writer(), [1, 2])
+    assert holder.calls == ["hold", "tick", "tick", "end_hold"]  # a tick after each of the two visits
+
+
+def test_the_match_loop_ends_its_hold_when_it_raises(holder: _Holder) -> None:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
+        raise LeaseLostError("another run holds the lease")
+
+    with pytest.raises(LeaseLostError):
+        _loop(produce, _control(), [], Writer(), [1, 2])
+    assert holder.calls == ["hold", "end_hold"]  # the held lines are written, also when the loop ends with an error
+
+
+def test_a_visit_gives_its_tick_however_it_ended(holder: _Holder) -> None:
+    from lakehouse.compute.control import ComputeAbandoned
+
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze | SkipReason:
+        if mk == 1:
+            raise ValueError("no frames")  # the visit failed
+        if mk == 2:
+            return SkipReason.EMPTY
+        if mk == 3:
+            raise ComputeAbandoned("hard deadline")
+        return SkipReason.DONE
+
+    outcome = _loop(produce, _control(), [], Writer(), [1, 2, 3, 4])
+    assert (outcome.failed_matches, outcome.empty_matches, outcome.deferred_matches) == (1, 1, 1)
+    assert holder.calls == ["hold", "tick", "tick", "tick", "tick", "end_hold"]
+
+
+def test_a_match_that_is_not_reached_gives_no_tick(holder: _Holder) -> None:
+    def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
+        return _bronze(1)
+
+    outcome = _loop(produce, _control(soft_at=1), [], Writer(), [1, 2, 3])
+    assert outcome.deferred_matches == 2
+    assert holder.calls == ["hold", "tick", "end_hold"]

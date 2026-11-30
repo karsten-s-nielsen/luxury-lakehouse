@@ -37,6 +37,7 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.roots import ResolvedRoots, default_bootstrap_file, open_storage, resolve_roots
 
 if TYPE_CHECKING:
+    from lakehouse.services.catalog import CatalogReads
     from lakehouse.ui.shell import Services
 
 __all__ = [
@@ -135,16 +136,20 @@ def open_lake(env: Mapping[str, str]) -> tuple[Storage, ResolvedRoots]:
     return open_storage(resolved, env), resolved
 
 
-def build_services(storage: Storage, resolved: ResolvedRoots, *, env: Mapping[str, str]) -> Services:
+def build_services(
+    storage: Storage, resolved: ResolvedRoots, *, env: Mapping[str, str], catalog: CatalogReads
+) -> Services:
     """The Ops services, one of each (plan Task 28/29). The composition root the web entrypoint uses: it reaches the
     lake packages so `lakehouse.web` need not. On an HF lake the run trigger and the schedule drive the owner-created
-    HF job; on a local lake they run a detached process and the native OS task."""
+    HF job; on a local lake they run a detached process and the native OS task. `catalog` is the one catalog reader
+    of the process (telemetry spec O15): each page service reads through it, and its builder closes it."""
     from lakehouse.services.filters import FilterService
     from lakehouse.services.modules import ModuleService
     from lakehouse.services.review import ReviewService
     from lakehouse.services.runs import HfRunTrigger, LocalRunTrigger, RunService
     from lakehouse.services.schedule import ScheduleService
     from lakehouse.services.settings import SettingsService
+    from lakehouse.services.workflows import WorkflowService
     from lakehouse.ui.shell import Services
 
     on_hf = resolved.roots.lake.hf_bucket is not None
@@ -158,18 +163,19 @@ def build_services(storage: Storage, resolved: ResolvedRoots, *, env: Mapping[st
         from lakehouse.schedule.hf_jobs import HfJobsSchedule
 
         hf_schedule = HfJobsSchedule.from_env(env)
-        runs = RunService(storage, trigger=HfRunTrigger(hf_schedule))
+        runs = RunService(storage, trigger=HfRunTrigger(hf_schedule), catalog=catalog)
         schedule = ScheduleService(settings, hf_schedule, env=env)
     else:
         from lakehouse.schedule.base import backend_for_host
 
-        runs = RunService(storage, trigger=LocalRunTrigger())
+        runs = RunService(storage, trigger=LocalRunTrigger(), catalog=catalog)
         schedule = ScheduleService(settings, backend_for_host(), env=env)
     return Services(
         settings=settings,
-        modules=ModuleService(storage, env=env),
-        filters=FilterService(storage, adapter_for),
+        modules=ModuleService(storage, env=env, catalog=catalog),
+        filters=FilterService(storage, adapter_for, catalog=catalog),
         runs=runs,
-        review=ReviewService(storage),
+        review=ReviewService(storage, catalog=catalog),
         schedule=schedule,
+        workflows=WorkflowService(storage, catalog=catalog),
     )

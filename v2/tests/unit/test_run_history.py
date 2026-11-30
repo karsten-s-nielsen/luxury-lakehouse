@@ -11,6 +11,7 @@ from lakekit import LakeKit
 
 from lakehouse.errors import InexactValueError, UnmappedFieldError
 from lakehouse.parsers.base import CoordinateSystem
+from lakehouse.runs import history
 from lakehouse.runs.history import (
     ErrorRow,
     MatchFile,
@@ -211,3 +212,13 @@ def test_progress_object(kit: LakeKit) -> None:
     assert read_progress(storage, "r1") == progress
     write_progress(storage, progress.advance(step="parse", done=2, at=NOW))
     assert read_progress(storage, "r1").done == 2
+
+
+# --- the card tables of the calc-layer telemetry (telemetry spec B7) -----------------------------------------------
+
+
+def test_the_three_card_tables_exist_empty_before_the_first_build(conn: duckdb.DuckDBPyConnection) -> None:
+    history.create_card_tables(conn)
+    for table in ("ops_card_matches", "ops_card_counts", "ops_card_runs"):
+        assert conn.execute(f"SELECT count(*) FROM lake.main.{table}").fetchone() == (0,)  # noqa: S608 - constants
+    history.create_card_tables(conn)  # a second call changes nothing

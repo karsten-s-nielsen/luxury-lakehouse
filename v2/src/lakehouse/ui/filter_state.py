@@ -36,6 +36,14 @@ __all__ = [
     "on_pick_tournaments",
     "runs_run_lov",
     "runs_selected",
+    "workflows_card_lov",
+    "workflows_freshness",
+    "workflows_freshness_lov",
+    "workflows_selected",
+    "workflows_status",
+    "workflows_status_lov",
+    "workflows_type",
+    "workflows_type_lov",
 ]
 
 # Bound client state (page-binding PB3). `filter_module`/`draft_clauses`/`draft_360` are the exact names `_collect`
@@ -90,3 +98,15 @@ def on_pick_360(state: Any, services: Any, value: bool) -> None:
     """The 360-only option changed: the draft changed, so a shown preview is stale and is cleared (the bound
     `draft_360` already holds the new value; the shared handler shape is `(state, services, value)`)."""
     state.filter_diff = ""
+
+
+# The AI/ML Workflows sidebar: the card selector (its lov is (card id, name)) and the three table filters. A filter
+# with the value "all" keeps every card; `workflows.refresh` fills the lists.
+workflows_selected: str = ""
+workflows_card_lov: list[Any] = []
+workflows_type: str = "all"
+workflows_type_lov: list[str] = ["all"]
+workflows_status: str = "all"
+workflows_status_lov: list[str] = ["all"]
+workflows_freshness: str = "all"
+workflows_freshness_lov: list[str] = ["all"]

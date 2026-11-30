@@ -28,7 +28,7 @@ from lakehouse.errors import StaleCatalogError
 from lakehouse.runs import run as run_module
 from lakehouse.runs.checkpoint import CheckpointPolicy, PublishRecord
 from lakehouse.runs.run import run_ingestion
-from lakehouse.services.catalog import read_catalog
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.lease import anchor_key, marker_key
 
@@ -148,7 +148,8 @@ def test_reader_on_deleted_version_is_stale_or_completes(test_lake: HfStorage) -
 
     try:
         try:
-            counts = read_catalog(storage, read_after_delete, empty={})
+            with CatalogReads(storage) as catalog:
+                counts = catalog.read(read_after_delete, empty={})
         except StaleCatalogError:
             return  # the allowed failure: the page shows it and its next read opens the new CURRENT
         assert counts, "the session read no table"

@@ -3,6 +3,10 @@
 > **Superseded in part by ADR-013 (2026-11-02 UI restructure).** The eight-page lists and mappings below are a
 > point-in-time snapshot. The operator app is now five pages (Logs folded into Runs, "What to download" into Data
 > sources, Schedule into Settings); the template primitives are unchanged. See `docs/adrs/ADR-013-ops-ui-restructure.md`.
+>
+> **Amended 2026-11-28.** The AI/ML Workflows page is the sixth page. The template got the stats bar, a panel that
+> opens, the marks of a table cell, a frame height from a variable and nested sections, and the rule of what a page
+> module may write; see "Amendment of 2026-11-28" before "Owner decisions".
 
 Status: ready for owner final approval. The design was A/B spec-approved at rev 5–6; rev 7 records the impl-review
 amendments (the owner's decisions are in ingestion §29.19). Author: implementer session. Branch: feat/v2-ingestion.
@@ -394,6 +398,72 @@ Named tests:
   with no notice field (monitoring, settings, logs included).
 - **Notice cleared on navigation** (S11): a test sets `ll_action_notice`, runs `on_navigate` to another route, and
   asserts the notice is cleared before the target page's refresh (so it does not follow the operator).
+
+## Amendment of 2026-11-28: the AI/ML Workflows page through the template
+
+The calc-layer telemetry cycle (`docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md`, §20, Amendment 1)
+built the AI/ML Workflows page as Markdown text in page code, with no stats bar, and the owner's look rejected it.
+The owner's words: "something is clearly off, looks like missing styling, no stats bar or help/context, just dumped
+as plain text on the page"; "we have existing templates for the UI that must be used". The template is extended first,
+and a page gives a `PageConfig` and the values of its state only. Build path 1 above removed `StatCard` and `stats`
+"until a page needs them": the Workflows page needs them, and the owner approved the amendment that adds them back.
+
+**New elements and fields** (`ui/template.py`):
+
+- `StatCard(label, var, help_text, detail_var="")` and the field `PageConfig.stats` (C9.1). `build_page` renders the
+  stats after the header and before the body, with the v1 classes `ll-stats-bar`, `ll-stat-card`, `ll-stat-label`
+  and `ll-stat-detail` and the v1 help icon (`ll-help`, a tooltip); the rules come from `hf_taipy_app/src/style_v2.css`
+  (its section 9). A blank help text is refused. A value renders as plain text (`<|{var}|text|>`).
+- `Expandable(title, items, expanded=False)`: a panel that opens, closed when the page loads unless `expanded` (C9.3).
+- `Table.cell_kinds`: for a column, one of the kinds `type`, `state` and `freshness` (C9.4). The template owns the
+  three callbacks and the classes (`ll-cell-type-*`, `ll-cell-status-*`, `ll-cell-fresh-*`); a page names the kind of
+  a column and no class. Each class gives a mark before the word, and the mark has the colour of the palette
+  (`ui/palette.py`: `state_colour(word)`, `TYPE_FILL`), the same colour that the graph gives the word. As in v1
+  (`style_v2.css`, the cell rules), the word has the colour of its mark, the cell keeps the mark and the word on one
+  line, and the word is smaller and bolder than the text of the other cells (0.75rem and 600 for a type and a state,
+  0.8rem and 500 for a freshness). The first look at the page (telemetry plan Task 37) showed why: a grey word, and a
+  long freshness that left its mark alone on the line above it.
+- `Table.one_line`: every cell of the table stays on one line (the class `ll-table-one-line`), as the v1 rows are,
+  and a row wider than the box scrolls sideways in it. The cards table of Workflows uses it: with its 14 columns
+  (C9.3), wrapped cells made rows of three or four lines, so its box of 24rem showed about four of 18 rows. The owner
+  decided for rows of one line (telemetry plan Task 37). The other tables keep cells that wrap.
+- `Content(var, height="400px", height_var="")` is in the element list (ADR-016). A height that changes with the data
+  is a variable (`height_var`), and `frame_height(content_px)` gives the height of a frame: the content and the 20 px
+  that the frame takes itself (`CONTENT_FRAME_CHROME`; ADR-016, amendment of 2026-11-28).
+- A `Section` may hold a `Section` (C9.6). A nested section has no frame of its own and a thin line under it; at the
+  third level the title is smaller.
+- `iter_elements(elements)`: the one walker of a page body. The controls, the actions, the text proof of `shell` and
+  the guards of the tests read the body through it.
+
+**Text of the lake and the formats.** `ui/text.plain(text)` and `code(text)` make a text from the lake inert before
+it goes into a Markdown value (O11). So a text of the services layer is plain words: a page escapes it, and Markdown
+in it reaches the reader as its own characters (a test scans `services/` for a code mark). A time, a duration and a
+cost have one form on every page, every selector label and the public page: `lakehouse.formats.utc_text`,
+`duration_text` and `usd_text` (O9).
+
+**No text makes a page wider than the window.** A word that does not fit on its line breaks inside it
+(`.taipy-text-markdown`, `overflow-wrap: anywhere`). The list of the library versions of a card is one word of about
+1300 px in a code span, and at a window of 768 px it made the Workflows page 1374 px wide (telemetry plan Task 37). A
+wide table does not widen the page: its rows scroll inside the box of the Taipy table.
+
+**What a page module may write (C9.6, as the owner decided).** A page module and its data modules give text content
+and values. In a `Text` value Markdown may mark up running text: a paragraph, a list, emphasis of words inside a
+sentence, a code span, and a block quote of one paragraph for a note. A page module writes no heading, no thematic
+break, no Markdown table, no HTML, no CSS class, no Taipy markup and no binding syntax. A paragraph is never emphasis
+only, no text names the place of another element ("the table below"), and no label paragraph (one line that ends
+with a colon) stands directly before a list. A label with a list under it is a nested `Section`: the label is its
+title and the list is its body. The reviewers disagreed on that form; the owner decided for the nested `Section` on
+2026-11-28 ("1:B"). The rule holds for every module under `ui/pages` (C9.7): the headings of the Runs, Monitoring and
+Settings pages are `Section` titles too.
+
+**The guards** (`tests/unit/test_ops_ui_guards.py`): `test_no_page_writes_taipy_markup`,
+`test_no_page_module_writes_structure` (a scan of the source of each page module, with
+`test_the_source_guard_sees_each_form`), `test_no_text_value_holds_a_forbidden_form` (each text of each page, filled
+from the real services on a small lake, with `test_the_text_guard_sees_each_form`),
+`test_every_emittable_class_has_a_css_rule`, `test_the_stylesheet_holds_no_state_colour_and_no_word_that_the_public_page_refuses`,
+`test_the_mark_of_a_cell_has_the_colour_that_the_graph_gives_its_word`,
+`test_the_mark_of_a_type_cell_has_the_fill_of_that_type_in_the_graph` and
+`test_a_section_inside_a_section_has_no_frame_of_its_own`. The template tests are in `tests/unit/test_ui_template.py`.
 
 ## Owner decisions
 

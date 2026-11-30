@@ -14,20 +14,28 @@ from __future__ import annotations
 import bz2
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import duckdb
+import pytest
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, ListingAdapter, active, entry, save_settings
 
+import lakehouse.runs.run as run_module
+from lakehouse.cards import SLICE_CARDS
 from lakehouse.catalog.reader import CatalogReader
+from lakehouse.cli import observe_run
+from lakehouse.compute import base as compute_base
+from lakehouse.compute.recorder import Visit
 from lakehouse.compute.registry import REGISTERED_COMPUTE_STEPS
-from lakehouse.config.model import ModuleId
+from lakehouse.config.model import CheckpointConfig, ModuleId
 from lakehouse.ids.native import Provider
 from lakehouse.parsers.gradientsports import GradientSportsParser
 from lakehouse.parsers.idsse import IdsseParser
 from lakehouse.parsers.skillcorner import SkillCornerParser
-from lakehouse.runs.run import RunResult, run_ingestion
+from lakehouse.runs.checkpoint import CheckpointPolicy, PublishRecord
+from lakehouse.runs.run import RunResult, new_run_id, run_ingestion
+from lakehouse.services.workflows import WorkflowService
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 PARSERS: dict[Provider, Any] = {
@@ -101,7 +109,7 @@ def _run(kit: LakeKit, adapters: Mapping[ModuleId, FakeAdapter]) -> RunResult:
         parsers=PARSERS,
         now=lambda: NOW,
         work_dir=kit.base / "work",
-        compute=REGISTERED_COMPUTE_STEPS,  # the excluded pitch_control + shape_graphs code stays tested (spec D10)
+        compute=REGISTERED_COMPUTE_STEPS,  # every step v2 builds; the default run holds them all (telemetry spec A8)
     )
 
 
@@ -147,10 +155,11 @@ def test_compute_populates_the_tracking_metrics_mart(kit: LakeKit) -> None:
 
 
 def test_idsse_compute_converts_dfl_events_to_spadl(kit: LakeKit) -> None:
-    # idsse (DFL) is the plan's higher-risk adapter: this exercises the sportec converter + the per-type actor coalesce
-    # + the frame-derived period/time on a real DFL fixture. A clean run (status ok) with spadl_actions + fct_actions
-    # rows proves the idsse events converted, validated and canonicalized end to end (spec D9 / Task 4b). The GS SPADL
-    # step is a no-op here (no gradientsports_events), proving the per-provider presence guard.
+    # idsse (DFL) is the plan's higher-risk adapter: this exercises the DFL event contract of silly-kicks (the period,
+    # the time, the actor and the team come from `complete_dfl_event_bronze`) and the sportec converter on a real DFL
+    # fixture (telemetry spec A4). A clean run (status ok) with spadl_actions + fct_actions rows proves the idsse
+    # events converted, validated and canonicalized end to end (spec D9 / Task 4b). The GS SPADL step is a no-op here
+    # (no gradientsports_events), proving the per-provider presence guard.
     idsse = _idsse_adapter()
     save_settings(kit.storage, [active("idsse_public")])
     result = _run(kit, {idsse.module_id: idsse})
@@ -211,6 +220,7 @@ def _comparable(table: Any, keys: list[str]) -> Any:
 def test_group_output_equals_the_pure_scorers(kit: LakeKit) -> None:
     """The S oracle (perf spec §7.3) on the seeded lake: the one-build driver's bronze rows equal the pure scorers
     called directly on `build_match_frame` for every seeded match (§4 comparator). Task 9 runs it on real matches."""
+    from lakehouse.compute import tuning
     from lakehouse.compute.frames import build_match_frame
     from lakehouse.compute.input_key import HOME_TEAM_READ, match_record_keys
     from lakehouse.compute.pitch_control import home_and_away, pitch_control_values
@@ -232,14 +242,21 @@ def test_group_output_equals_the_pure_scorers(kit: LakeKit) -> None:
             assert home_row is not None
             home, away = home_and_away(frame, int(home_row[0]))
             pc_keys = ["canonical_match_key", "period", "frame", "canonical_team_key"]
-            expected_pc = _comparable(pitch_control_values(frame, home_team_id=home, away_team_id=away), pc_keys)
+            scored = pitch_control_values(
+                frame,
+                home_team_id=home,
+                away_team_id=away,
+                wave_frames=tuning.WAVE_FRAMES,
+                max_frames_per_chunk=tuning.MAX_FRAMES_PER_CHUNK,
+            )
+            expected_pc = _comparable(scored, pc_keys)
             actual_pc = _comparable(
                 conn.execute("SELECT * FROM lake.main.pitch_control_values WHERE canonical_match_key = ?", [mk]).df(),
                 pc_keys,
             )
             assert expected_pc.astype(str).equals(actual_pc[expected_pc.columns].astype(str))
             sg_keys = ["canonical_match_key", "period", "frame", "canonical_player_key"]
-            expected_sg = _comparable(shape_graph_values(frame), sg_keys)
+            expected_sg = _comparable(shape_graph_values(frame, chunk_frames=tuning.SHAPE_CHUNK_FRAMES), sg_keys)
             if _count(conn, "shape_graph_labels") or len(expected_sg):
                 actual_sg = _comparable(
                     conn.execute("SELECT * FROM lake.main.shape_graph_labels WHERE canonical_match_key = ?", [mk]).df(),
@@ -286,3 +303,185 @@ def test_steps_issue_only_declared_reads(kit: LakeKit) -> None:
         assert errors == []
     finally:
         cat.close()
+
+
+# --- the card rows of a calc run and the drain rule (telemetry spec B7, §8 items 13 and 14) -------------------------
+
+_TRACKING_GROUP = {"pitch_control", "shape_graphs"}
+
+
+def _stored(conn: duckdb.DuckDBPyConnection, sql: str) -> list[tuple[Any, ...]]:
+    """The rows of a query on a published version; `[]` while the version has no such table yet."""
+    try:
+        return conn.execute(sql).fetchall()
+    except duckdb.CatalogException:
+        return []
+
+
+def _match_keys(conn: duckdb.DuckDBPyConnection, table: str) -> set[int]:
+    """The matches that hold rows in a compute bronze table of a published version."""
+    return {int(row[0]) for row in _stored(conn, f"SELECT DISTINCT match_key FROM lake.main.{table}")}  # noqa: S608
+
+
+class _Snapshots(CheckpointPolicy):
+    """Reads the published catalog right after each publish of the run. A snapshot is what a kill at that moment
+    leaves in the lake: the version that every reader sees, with the bronze and the card rows that it holds."""
+
+    taken: ClassVar[list[dict[str, Any]]] = []
+    storage_of: ClassVar[Any] = None
+
+    def _snapshot(self, record: PublishRecord, site: str) -> None:
+        with CatalogReader(_Snapshots.storage_of).session() as conn:
+            _Snapshots.taken.append(
+                {
+                    "seq": record.seq,
+                    "kind": record.kind,
+                    "site": site,
+                    "spadl": _match_keys(conn, "spadl_actions"),
+                    "pitch": _match_keys(conn, "pitch_control_values"),
+                    "matches": _stored(conn, "SELECT card, match_key, outcome FROM lake.main.ops_card_matches"),
+                    "runs": _stored(conn, "SELECT card, unit FROM lake.main.ops_card_runs"),
+                }
+            )
+
+    def maybe(self, reason: str) -> PublishRecord | None:
+        record = super().maybe(reason)
+        if record is not None:
+            self._snapshot(record, reason)
+        return record
+
+    def now(self, reason: str) -> PublishRecord:
+        record = super().now(reason)
+        self._snapshot(record, reason)
+        return record
+
+    def run_end(self) -> PublishRecord:
+        record = super().run_end()
+        self._snapshot(record, "run_end")
+        return record
+
+
+class _KeptVisit(Visit):
+    """A visit recorder that the test keeps, so it can add up what the steps counted, apart from the store."""
+
+    kept: ClassVar[list[Visit]] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _KeptVisit.kept.append(self)
+
+
+@pytest.fixture
+def snapshots(kit: LakeKit, monkeypatch: pytest.MonkeyPatch) -> type[_Snapshots]:
+    _Snapshots.taken, _Snapshots.storage_of = [], kit.storage
+    _KeptVisit.kept = []
+    monkeypatch.setattr(run_module, "CheckpointPolicy", _Snapshots)
+    monkeypatch.setattr(compute_base, "Visit", _KeptVisit)
+    return _Snapshots
+
+
+def _observed_run(kit: LakeKit, adapters: Mapping[ModuleId, FakeAdapter]) -> RunResult:
+    """A calc run with the run's telemetry on, as the CLI runs it: the exporter fills the card row buffer and the run
+    drains it. Each written match is a publish (`checkpoint.matches = 1`), so the run has in-run publishes inside its
+    compute steps."""
+    save_settings(kit.storage, [active(module) for module in adapters], checkpoint=CheckpointConfig(matches=1))
+    run_id = new_run_id(NOW)
+    env = {"LAKEHOUSE_EXECUTION_CONTEXT": "local"}
+    with observe_run(kit.storage, run_id, env) as observed:
+        return run_ingestion(
+            storage=kit.storage,
+            trigger="cli",
+            adapters=adapters,  # type: ignore[arg-type]
+            parsers=PARSERS,
+            now=lambda: NOW,
+            run_id=run_id,
+            work_dir=kit.base / "work",
+            env=env,
+            compute=REGISTERED_COMPUTE_STEPS,
+            card_rows=observed.card_rows,
+            write_failures=observed.write_failures,
+        )
+
+
+def test_a_published_version_holds_each_finished_visit_with_its_rows(kit: LakeKit, snapshots: type[_Snapshots]) -> None:
+    gs = _gradientsports_adapter()
+    result = _observed_run(kit, {gs.module_id: gs})
+    assert result.status == "ok", "\n".join(f"{e.kind}: {e.message}" for e in result.errors)
+    assert any(shot["spadl"] for shot in snapshots.taken), "no snapshot holds a SPADL match: the test proves nothing"
+    assert any(shot["pitch"] for shot in snapshots.taken), "no snapshot holds pitch control rows"
+    for shot in snapshots.taken:
+        written = {(card, key) for card, key, outcome in shot["matches"] if outcome == "written"}
+        for match_key in shot["spadl"]:  # a version that holds a match's actions holds the row of that visit
+            assert ("spadl_actions:gradientsports", match_key) in written, shot
+        for match_key in shot["pitch"]:
+            assert ("pitch_control", match_key) in written, shot
+        # a publish never splits a visit: the two members of the tracking group are in a version together
+        group: dict[int, set[str]] = {}
+        for card, match_key, _outcome in shot["matches"]:
+            if card in _TRACKING_GROUP:
+                group.setdefault(match_key, set()).add(card)
+        assert all(cards == _TRACKING_GROUP for cards in group.values()), shot
+
+
+def test_the_version_of_an_in_run_publish_holds_match_rows_and_no_run_row(
+    kit: LakeKit, snapshots: type[_Snapshots]
+) -> None:
+    # The version of a publish inside a step is what a kill right after that publish leaves: the rows of the
+    # finished visits, and no `ops_card_runs` row for the step that was running. A clean stop is not a kill: it
+    # still ends the step, and the step writes its run row.
+    gs = _gradientsports_adapter()
+    result = _observed_run(kit, {gs.module_id: gs})
+    assert result.status == "ok", "\n".join(f"{e.kind}: {e.message}" for e in result.errors)
+    card = "spadl_actions:gradientsports"
+    inside = [
+        shot for shot in snapshots.taken if shot["site"] == "compute" and any(row[0] == card for row in shot["matches"])
+    ]
+    assert inside, [(shot["seq"], shot["site"]) for shot in snapshots.taken]
+    first = inside[0]
+    assert (card, "step") not in first["runs"]  # the step was still running at that publish
+    last = snapshots.taken[-1]
+    assert last["kind"] == "run_end" and (card, "step") in last["runs"]  # a finished run has the run row
+
+
+def test_card_counts_equal_the_reports_over_two_publishes(kit: LakeKit, snapshots: type[_Snapshots]) -> None:
+    # The item counts go from the steps to the lake through events, the exporter, the buffer and several drains.
+    # The sums in `ops_card_counts` must be the sums that the steps counted on their visit recorders.
+    gs, idsse, sc = _gradientsports_adapter(), _idsse_adapter(), _skillcorner_adapter()
+    result = _observed_run(kit, {a.module_id: a for a in (gs, idsse, sc)})
+    assert result.status == "ok", "\n".join(f"{e.kind}: {e.message}" for e in result.errors)
+    assert len([shot for shot in snapshots.taken if shot["kind"] == "in_run"]) >= 2
+    counted: dict[tuple[str, str, str], int] = {}
+    for visit in _KeptVisit.kept:
+        for count in visit.counts():
+            key = (count.card, count.kind, count.reason)
+            counted[key] = counted.get(key, 0) + count.items
+    with CatalogReader(kit.storage).session() as conn:
+        stored = {
+            (str(card), str(kind), str(reason)): int(items)
+            for card, kind, reason, items in conn.execute(
+                "SELECT card, kind, reason, sum(items) FROM lake.main.ops_card_counts GROUP BY ALL"
+            ).fetchall()
+        }
+    assert stored == counted
+    cards = {card for card, _kind, _reason in stored}
+    assert {"spadl_actions:gradientsports", "spadl_actions:idsse", "spadl_actions:skillcorner"} <= cards
+    assert {"pitch_control", "shape_graphs", "line_breaking"} <= cards
+    assert stored[("spadl_actions:idsse", "input", "")] > 0  # the events that the idsse step read
+
+
+def test_the_timeline_of_a_real_run_has_the_steps_of_the_run_and_its_cards(kit: LakeKit) -> None:
+    """Seen on the Mac on 2026-11-26: the timeline of the Workflows page showed the cards of a real run and no step.
+    The service took a step by the name of its parent, and the span exporter writes no parent name for a step (its
+    parent, the run, ends after it). Here the run, its exporter and the service are the real ones."""
+    gs = _gradientsports_adapter()
+    result = _observed_run(kit, {gs.module_id: gs})
+    assert result.status == "ok", "\n".join(f"{e.kind}: {e.message}" for e in result.errors)
+    items = WorkflowService(kit.storage, catalog=kit.reads).timeline()
+    steps = [item.label for item in items if item.kind == "step"]
+    assert {"lakehouse.run.fetch", "lakehouse.run.parse", "lakehouse.run.dbt", "lakehouse.run.compute"} <= set(steps)
+    assert "lakehouse.run" not in steps  # the run itself is the axis
+    assert steps.count("lakehouse.run.compute") == 2  # a step that ran twice (the two layers) has two bars
+    names = {card.id: card.name for card in SLICE_CARDS}
+    cards = {item.label for item in items if item.kind == "card"}
+    assert {names["pitch_control"], names["shape_graphs"], names["line_breaking"]} <= cards
+    assert list(items) == sorted(items, key=lambda item: item.started_at)  # one time axis

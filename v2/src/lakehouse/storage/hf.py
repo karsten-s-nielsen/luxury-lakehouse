@@ -11,12 +11,18 @@ Writes go by key to one of two channels:
 Without gateway credentials (the Space), a write to a gateway key raises `PermissionError`. With them, the Job also
 reads, lists, stats and deletes the gateway keys through the gateway, so the lease and `CURRENT` read their own
 writes on the channel that wrote them. Readers (DuckDB, DuckLake) use the `hf://buckets/...` URIs of `read_uri`.
+
+A read on the `HfApi` channel is a metadata request and a download. The storage keeps the bytes of each content hash
+that it downloaded (`_ReadCache`), so a repeated read of an unchanged object is the metadata request only. A read
+through the gateway is one request and keeps nothing.
 """
 
 from __future__ import annotations
 
 import builtins
 import tempfile
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +53,9 @@ _PART_SIZE: int = 64 * 1024 * 1024
 # `put_object` with `IfNoneMatch="*"` succeeded at 64, 256, 1,024 and 2,048 MiB (10.1 s); 2,048 MiB was the largest
 # size probed, so it is the limit.
 SINGLE_PART_LIMIT: int = 2048 * 1024 * 1024
+# The most bytes that the read cache of one storage keeps (`_ReadCache`). The largest object that the Ops app reads
+# at a page render is the catalog file of a version: 12.6 MB on the HF lake of 2026-11-26, so four versions fit.
+_READ_CACHE_BYTES: int = 64 * 1024 * 1024
 _HTTP_TIMEOUTS: Final = (10, 30)
 _MAX_ATTEMPTS: Final = 3
 
@@ -171,6 +180,46 @@ def _default_api(hf_token: SecretStr) -> BucketApi:
     return HfApi(token=hf_token.get_secret_value())
 
 
+class _ReadCache:
+    """The bytes of the objects that one storage downloaded on the `HfApi` channel, by content hash and size.
+
+    The Ops app reads the same small objects at each page render: the version pointer, the settings, the progress
+    and the steps object of a run. On this channel a read is a metadata request and a download, and the download is
+    most of the time: 0.42 s of 0.55 s from a workstation, and 0.21 to 0.33 s for the whole read in an HF Job
+    (measured 2026-11-26). A Xet hash names the content, so the bytes of a hash never change, and a reader may keep
+    them. Every read still makes the metadata request and so sees the object's present hash: a kept entry is never
+    stale.
+
+    The entries that were read longest ago leave first when the kept bytes pass `limit`. An object above `limit` is
+    not kept. One lock guards the map, because the web app reads from more than one thread."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._kept: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+        self._bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, content: tuple[str, int]) -> bytes | None:
+        with self._lock:
+            data = self._kept.get(content)
+            if data is not None:
+                self._kept.move_to_end(content)
+            return data
+
+    def put(self, content: tuple[str, int], data: bytes) -> None:
+        if len(data) > self._limit:
+            return
+        with self._lock:
+            if content in self._kept:
+                self._kept.move_to_end(content)
+                return
+            self._kept[content] = data
+            self._bytes += len(data)
+            while self._bytes > self._limit:
+                _, dropped = self._kept.popitem(last=False)
+                self._bytes -= len(dropped)
+
+
 class HfStorage:
     """The `Storage` of two HF buckets. The repr never shows a token or a key."""
 
@@ -205,6 +254,7 @@ class HfStorage:
         self._ledger: HubLedger | None = None
         if s3_key is not None and control_repo is not None:
             self._ledger = HubLedger(cast("LedgerApi", self._api), control_repo)
+        self._read_cache = _ReadCache(_READ_CACHE_BYTES)
 
     def __repr__(self) -> str:
         return (
@@ -346,7 +396,7 @@ class HfStorage:
             body = cast("_Body", reply["Body"])
             return body.read(), str(reply["ETag"])
         info = self._api_file(root, key)
-        return self._api_download(root, key), info.xet_hash
+        return self._api_bytes(root, key, info), info.xet_hash
 
     def _api_file(self, root: Root, key: str) -> BucketFile:
         for info in self._api.get_bucket_paths_info(self._buckets[root], [key]):
@@ -354,16 +404,33 @@ class HfStorage:
                 return info
         raise FileNotFoundError(f"{root}:{key}")
 
-    def _api_download(self, root: Root, key: str) -> bytes:
+    def _api_bytes(self, root: Root, key: str, info: BucketFile) -> bytes:
+        """The bytes of the content that `info` names: the kept ones, or one download that is then kept."""
+        content = (info.xet_hash, info.size)
+        data = self._read_cache.get(content)
+        if data is None:
+            data = self._api_download(root, key, info)
+            self._read_cache.put(content, data)
+        return data
+
+    def _api_download(self, root: Root, key: str, info: BucketFile) -> bytes:
+        """Download the content that `info` names. The download gets `info`, not the key: `download_bucket_files`
+        then skips its paths-info request and fetches the content hash of `info`. So the bytes are those of the
+        version tag that `get_versioned` returns, also when a writer replaces the object in between. It still makes
+        one request for the object's download route (a HEAD on `/resolve/<key>`). That request is the one that
+        fails with `EntryNotFoundError` when a writer deleted the object in between."""
         from huggingface_hub.errors import EntryNotFoundError
 
         with tempfile.TemporaryDirectory(prefix="lakehouse-get-") as folder:
             local = Path(folder) / "object"
             try:
-                self._api.download_bucket_files(self._buckets[root], [(key, local)], raise_on_missing_files=True)
+                self._api.download_bucket_files(self._buckets[root], [(info, local)], raise_on_missing_files=True)
             except EntryNotFoundError as exc:
                 raise FileNotFoundError(f"{root}:{key}") from exc
-            return local.read_bytes()
+            data = local.read_bytes()
+        if len(data) != info.size:
+            raise IntegrityError(f"{root}:{key}: the download gave {len(data)} bytes, and the object has {info.size}")
+        return data
 
     def stat(self, root: Root, key: str) -> ObjectInfo:
         validate_key(key)

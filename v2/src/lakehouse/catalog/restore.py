@@ -34,6 +34,7 @@ from lakehouse.catalog.moves import MoveRecord, copy_with_new_write_id, match_of
 from lakehouse.catalog.publish import manifest_key, read_current, version_key
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.catalog.relocate import check_format, rewrite_root_paths, roots_from_record, same_roots
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.visibility import reapply_visibility
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import Settings, load_defaults
@@ -70,11 +71,7 @@ class RestoreRecord:
 
 
 def read_restores(conn: duckdb.DuckDBPyConnection) -> list[RestoreRecord]:
-    exists = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [RESTORES_TABLE],
-    ).fetchone()
-    if exists is None or not exists[0]:
+    if not table_exists(conn, RESTORES_TABLE):
         return []
     rows = conn.execute(
         "SELECT operator, restored_at, restored_seq, new_seq, dropped_seqs, visibility_fixes "  # noqa: S608 - constant name

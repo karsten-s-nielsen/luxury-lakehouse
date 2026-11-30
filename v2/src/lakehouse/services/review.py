@@ -9,12 +9,14 @@ accepted as recommended.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, Final, Literal
 
 import duckdb
 
+from lakehouse.clock import utc_now
+from lakehouse.formats import utc_text
 from lakehouse.resolve.decisions import (
     AcceptRequest,
     CannotLink,
@@ -26,7 +28,7 @@ from lakehouse.resolve.decisions import (
 )
 from lakehouse.resolve.model import ENTITIES, Entity, RecordRef
 from lakehouse.resolve.tables import link_table, read_rows
-from lakehouse.services.catalog import read_catalog
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.storage.base import Storage
 
 __all__ = ["RANKING_LIMIT", "QueueItem", "RecordView", "ReviewPage", "ReviewService", "score_meaning"]
@@ -91,10 +93,11 @@ def _view(record: dict[str, Any] | None) -> RecordView:
 
 
 class ReviewService:
-    def __init__(self, storage: Storage, *, clock: Any = None) -> None:
+    def __init__(self, storage: Storage, *, catalog: CatalogReads, clock: Any = None) -> None:
         self._storage = storage
+        self._reads = catalog
         self._store = DecisionStore(storage)
-        self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
+        self._clock = clock if clock is not None else utc_now
 
     def _rows(self) -> tuple[list[dict[str, Any]], dict[tuple[str, str, str], dict[str, Any]]]:
         def read(
@@ -106,7 +109,7 @@ class ReviewService:
             }
             return read_rows(conn, "ops_review_queue"), records
 
-        return read_catalog(self._storage, read, empty=([], {}))
+        return self._reads.read(read, empty=([], {}))
 
     def _items(
         self, rows: list[dict[str, Any]], records: dict[tuple[str, str, str], dict[str, Any]], limit: int
@@ -143,11 +146,13 @@ class ReviewService:
         return self._items(rows, records, limit)
 
     def page(self, limit: int = RANKING_LIMIT) -> ReviewPage:
-        """Everything the Review page shows, in ONE catalog attach (review V2UI-IMPL-18): the ranked queue, the
+        """Everything the Review page shows, in ONE catalog session (review V2UI-IMPL-18): the ranked queue, the
         accepted-without-review count, and the pending request ids. The page's `refresh` calls this once, instead of
-        `queue()` + `unreviewed_count()` + `pending_requests()` — three separate attaches. One attach of the Review
-        page's data renders in ~0.7 s warm on the fixture lake (this session's per-page measurement; the reads
-        dominate, not the attach count). The §19.5 cached budget is 500 ms, met on HF where the object cache warms."""
+        `queue()` + `unreviewed_count()` + `pending_requests()` — three separate sessions. When this was written,
+        each session attached the catalog, and the one attach of the Review page's data rendered in ~0.7 s warm on
+        the fixture lake (the reads dominated, not the attach count). The page services keep one reader now
+        (telemetry spec O15), so a session of a known version attaches no more. The §19.5 cached budget is 500 ms;
+        ADR-001 has the times of the page from the measurement of that spec."""
         if not 1 <= limit <= RANKING_LIMIT:
             raise ValueError(f"limit must be 1 to {RANKING_LIMIT}")
 
@@ -168,7 +173,7 @@ class ReviewService:
             )
             return rows, records, applied, unreviewed
 
-        rows, records, applied, unreviewed = read_catalog(self._storage, read, empty=([], {}, set[str](), 0))
+        rows, records, applied, unreviewed = self._reads.read(read, empty=([], {}, set[str](), 0))
         decisions = self._store.load()
         requested = [*decisions.accept_requests, *decisions.undo_requests]
         pending = [r.request_id for r in sorted(requested, key=lambda r: r.requested_at) if r.request_id not in applied]
@@ -221,7 +226,7 @@ class ReviewService:
         budget."""
         batches = sorted(self._store.load().accept_requests, key=lambda r: r.requested_at, reverse=True)[:limit]
         return [
-            (r.request_id, f"{r.requested_at:%Y-%m-%d %H:%M} · {r.entity or 'all'} · {r.batch_filter or 'all'}")
+            (r.request_id, f"{utc_text(r.requested_at)} · {r.entity or 'all'} · {r.batch_filter or 'all'}")
             for r in batches
         ]
 
@@ -235,7 +240,7 @@ class ReviewService:
 
     def pending_requests(self) -> list[str]:
         """The requests that no published run has applied yet ("pending until the next run")."""
-        applied = read_catalog(self._storage, applied_requests, empty=set[str]())
+        applied = self._reads.read(applied_requests, empty=set[str]())
         decisions = self._store.load()
         requested = [*decisions.accept_requests, *decisions.undo_requests]
         return [r.request_id for r in sorted(requested, key=lambda r: r.requested_at) if r.request_id not in applied]
@@ -251,4 +256,4 @@ class ReviewService:
                 if r["accepted_by"] == "recommended"
             )
 
-        return read_catalog(self._storage, read, empty=0)
+        return self._reads.read(read, empty=0)

@@ -29,6 +29,7 @@ from lakehouse.compute.frames import FRAME_INPUT_READS
 from lakehouse.config.model import ResourceCaps, load_defaults
 from lakehouse.resolve.links import run_resolution
 from lakehouse.runs.dbt import run_dbt
+from lakehouse.runs.history import create_card_tables
 
 CAPS = ResourceCaps(threads=1, memory_limit="1GB", arrow_cpus=1)
 GS = "gradientsports"
@@ -125,6 +126,7 @@ def working(kit: LakeKit) -> Iterator[WorkingCatalog]:
     _seed_bronze(conn)
     run_resolution(conn, storage=kit.storage, settings=load_defaults("laptop"), run_id="run-pd")
     _seed_gradientsports_matches(conn)
+    create_card_tables(conn)  # as a run does before its first build: two gold views read them
     assert run_dbt(cat, run_id="run-pd", caps=CAPS).success
     _set_pointers(conn, BASE_POINTERS)  # the views are live: they see these pointers on the next read
     yield cat

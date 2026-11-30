@@ -202,16 +202,17 @@ def test_compute_config_rejects_a_budget_without_room() -> None:
 
 
 def test_compute_defaults_are_the_cpu_basic_calibration() -> None:
-    """perf plan Task 11 Step 3 (2026-11-24): the defaults are the HF cpu-basic measurements with a margin of 25 % or
-    more. Startup 14-17 s measured (300: a cold image pull is not measured); budget = the 21,600 s job timeout minus the
-    startup allowance; finish reserve: post-compute tail 34 s + merge budget 300 s + one publish 6.3 s, x1.3; worst
-    match: line_breaking 83.3 s, x1.25; layer 2 keeps 2 h (about 150 new line_breaking matches at a 46-52 s median,
-    less the skip checks of done matches, a median 7.9 s each)."""
+    """The defaults are the HF cpu-basic measurements with a margin of 25 % or more. Perf plan Task 11 Step 3
+    (2026-11-24): startup 14-17 s measured (300: a cold image pull is not measured); budget = the 21,600 s job timeout
+    minus the startup allowance; layer 2 keeps 2 h. Telemetry plan Task 27 Step 8 (2026-11-28, the HF lake, 91 tracking
+    matches): worst match = the slowest visit of the tracking group (the frame build, pitch_control, shape_graphs and
+    their writes) 1,539.7 s, x1.25, rounded up to 50; finish reserve = (post-compute tail 34 s + merge budget 300 s +
+    one publish 6.3 s + the largest key check and frame build of a tracking visit 43.1 s), x1.3, rounded up to 50."""
     assert ComputeConfig() == ComputeConfig(
         budget_seconds=21300,
         startup_allowance_seconds=300,
-        finish_reserve_seconds=450,
+        finish_reserve_seconds=500,
         layer2_reserve_seconds=7200,
-        worst_match_seconds=105,
+        worst_match_seconds=1950,
         check_every_frames=500,
     )

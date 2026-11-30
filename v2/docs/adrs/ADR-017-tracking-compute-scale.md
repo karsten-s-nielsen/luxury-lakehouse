@@ -6,6 +6,8 @@ Accepted (2026-11-06). Spec `docs/specs/2026-11-05-v2-tracking-compute-performan
 `docs/plans/2026-11-06-v2-tracking-compute-performance-plan.md`, both A/B-reviewed and owner-approved. Uncommitted,
 pending the owner's commit approval. Item 8 (line_breaking) records the Mac e2e measurement (plan Task 9 Step 6,
 2026-11-23). Amended 2026-11-23 (item 9): pitch_control and shape_graphs are excluded from the default run. Amended 2026-11-23 (item 4): the key reads push the match filter down.
+Amended 2026-11-26 (see the amendment at the end): the two scorers are in the default run again, the frame has one
+row order, the run checks its budget against the job's own limit, and the calibration reads from the lake.
 
 ## Context
 
@@ -122,3 +124,116 @@ pending the owner's commit approval. Item 8 (line_breaking) records the Mac e2e 
 - **In-process parallelism (round 1 lever A):** conflicts with "one heavy match at a time"; withdrawn by the owner.
 - **An enumerated lineage fingerprint (round 2):** misses macro branches (`lake_table_present`) in the input views.
 - **A hand-kept code-version constant:** easy to forget; the derived code digest replaces it.
+
+## Amendment (2026-11-26, silly-kicks upgrade and calc-layer telemetry cycle)
+
+Spec `docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md` (A6 to A10, R4). This amendment reverses item 9
+and changes items 3, 5 and 8. ADR-019 gives the telemetry that the numbers below come from.
+
+**Item 9 is reversed: pitch_control and shape_graphs are in the default run again.** silly-kicks 4.145.0 has the
+batch scorers. `EXCLUDED_COMPUTE_STEPS` is empty, so `DEFAULT_COMPUTE_STEPS` is every registered step. No card has
+the status `excluded` or `incomplete`. idsse SPADL uses the DFL derive of the library and holds every action
+(calc-layer spec D10, closed).
+
+**The two scorers (item 3).** One frame build serves both, as before.
+
+- pitch_control builds the frame index of the match once (`build_pitch_control_index`) and scores in waves of
+  `WAVE_FRAMES` frames. The library scores a wave in chunks of at most `MAX_FRAMES_PER_CHUNK` frames
+  (`compute_pitch_control_batch_from_index`). The scorer keeps one number for each surface.
+- shape_graphs gives the library chunks of `SHAPE_CHUNK_FRAMES` whole frames (`compute_shape_graphs`). It writes
+  the players of a team-frame whose source is `ok` and counts every other team-frame by its reason.
+- The three sizes are in `compute/tuning.py`. That module is infrastructure for the skip key: a size bounds the
+  time between two stop checks, and it never changes a row (`test_the_wave_size_does_not_change_the_values`,
+  `test_the_chunk_size_does_not_change_the_rows`).
+
+**One row order for the frame (new).** `build_match_frame` gives the frame in one row order (`in_row_order`:
+period, frame, the players before the ball, team, player). The frame reads have no ORDER BY, and DuckDB scans in
+parallel, so two runs can get the same rows in another order. The gradientsports and sportec converters keep the
+order of their input. The shape graph takes the players of a team-frame in row order and breaks a tie between two
+edges by that order. Without the one order, the position labels of some frames depended on the scan order. On the
+largest gradientsports match of the Mac lake, three scorings of the same rows gave three results (2026-11-26). About
+200 of 5 085 212 labels differed: pairs of players of one team that exchange their labels, in about 100 frames. With
+the one order, two processes gave the same rows. So the output of a tracking scorer is a function of the rows of the
+match and of the code, which is what the skip key states. A change of `compute/frames.py` is on the digested lists,
+so every tracking match was computed again once after this change.
+
+**The stop check (item 5).** A scorer checks for a stop before each wave (pitch_control) or each chunk
+(shape_graphs). No code reads `compute.check_every_frames` any more. The setting stays in the settings model,
+because `Settings` forbids unknown keys and a saved config holds the key.
+
+**The gates that moved with the two scorers (the last paragraph of item 9), on the Mac lake on 2026-11-26**
+(264 matches, 169 with tracking; Apple M4 Pro; numba backend):
+
+| Gate | Result |
+|------|--------|
+| Lever S oracle: the batch scorer against one `compute_pitch_control` call for each frame, on the largest match of each provider | skillcorner 125 190 values, idsse 291 934, gradientsports 508 484: no value differs |
+| Lever N backend bench (`tests/bench/test_bench_pitch_control_backend.py`, numba against numpy on a real match) | passed |
+| A new scorer is not slower per frame than the code that it replaces (the same profiler, the largest match) | pitch_control 0.56 to 0.67 ms a frame (before: 3.2 to 3.6); shape_graphs 2.6 ms a frame (before: 5.7 to 19.1) |
+| Three pairs of (`WAVE_FRAMES`, `MAX_FRAMES_PER_CHUNK`) and three values of `SHAPE_CHUNK_FRAMES`, largest gradientsports match | the same time (1 % and 0.3 %) and the same peak (10.3 to 11.0 GB) |
+| line_breaking chunk gate (item 8: build chunks only above 30 s for one `detect_line_breaking` call) | 4.25 s for the largest match (before: 28.5 s): no chunk fallback |
+
+`tests/bench/budget.json` has a new section, `tracking_scorers`, with the milliseconds a frame and the peak memory
+of both scorers for each provider. The bench test measures them from this cycle on.
+
+**Memory.** The peak of a scoring process is the frame build of the match, not a scorer call: 10.3 GB for the
+largest gradientsports match, 5.7 to 5.8 GB for idsse and 3.2 GB for skillcorner. No size of `tuning.py` moves
+it. A whole run over the Mac lake peaked at 11.0 to 13.2 GB (the six runs that scored matches).
+So a 16 GB Mac has less than a quarter of its memory free on a lake with gradientsports matches. The HF lake holds
+the 64 public gradientsports matches too (its saved config has `gradientsports_public` active). On `cpu-basic`
+(Linux, 16 GB) a process that scored one step of the largest gradientsports match peaked at 5.5 to 5.6 GB, idsse
+at 4.1 to 4.2 GB and skillcorner at 2.0 to 2.1 GB (`ru_maxrss` of the process; the read-only profile job of plan
+Task 27, 2026-11-26). The Mac numbers of this paragraph are the resident memory that the bench samples with psutil.
+On the Mac, `ru_maxrss` gave 9.3 GB for the line_breaking step of that gradientsports match, so the measure does
+not explain the difference between the two systems. Its cause is not measured.
+
+**The budget and the job's own limit (new; spec R4).** `runs/budget.py` compares `budget_seconds` plus
+`startup_allowance_seconds` with the limit that the platform gives the job (`HF_JOB_TIMEOUT`) at the start of a
+run. A budget that does not fit becomes the limit less the startup allowance, and the run records one
+`compute_budget` warning. Before, only a config test held the two numbers together, and a job started with
+another `--timeout` could be killed inside a match.
+
+**Where the calibration reads from.** The values of item 5 came from job logs, read by scripts. From this cycle
+they come from the lake: `fct_workflow_matches` has the four time parts of each match visit, and
+`fct_workflow_runs` has the medians, the first written match and the check time of a current match for each run
+and card. A value of `ComputeConfig` is the measured value with a margin of 25 % or more.
+
+Measured on the Mac lake (2026-11-25 and 2026-11-26, eight runs). The numbers of the three tracking steps are
+from the four runs after the change of the frame row order, which computed each of the 169 tracking matches once:
+
+- a written match, median by provider: pitch_control 90.3 s (gradientsports), 76.7 s (idsse), 25.1 s
+  (skillcorner); shape_graphs 234.5, 186.0 and 56.6 s; line_breaking 8.9, 7.8 and 3.7 s; SPADL 0.1 to 0.6 s;
+- the slowest written match: pitch_control 124.5 s, shape_graphs 334.7 s, line_breaking 12.8 s;
+- a current match (the skip check), median: the tracking group 0.7 s, line_breaking 0.7 s, SPADL 0.02 to 0.20 s;
+- a run with no new match: 8.2 and 8.3 minutes for 264 matches (two runs).
+
+`worst_match_seconds` must now cover one visit of the tracking group (the frame build, both scorers and their
+writes), and `finish_reserve_seconds` must hold the segment that a stop cannot interrupt (the key reads and the
+frame build).
+
+**The values for `cpu-basic` (item 5; measured on the HF lake, 2026-11-26 to 2026-11-28; plan Task 27).** Seven
+scheduled runs computed each of the 91 tracking matches once (64 gradientsports, 7 idsse, 20 skillcorner):
+
+- a written match of the tracking group (one visit: the frame build, both scorers and their writes), median by
+  provider: 1 028.7 s (gradientsports), 817.9 s (idsse), 258.2 s (skillcorner); the slowest visit: 1 539.7 s;
+- line_breaking, a written match: median 23.8 s, the slowest 37.6 s; SPADL, median by provider: 1.6 to 2.7 s;
+- the key check and the frame build of one tracking visit: median 18.8 s, the largest 43.1 s;
+- a current match (the skip check), median: the tracking group 7.4 s, line_breaking 6.3 s, SPADL 0.4 to 0.6 s
+  (the seven runs and the eighth run of the next line);
+- a run with no new match: 20.9 minutes for 91 matches (one run, the eighth, 2026-11-28); its skip checks took
+  17.6 minutes (SPADL 52.9 s, the tracking group 557.9 s, line_breaking 446.5 s);
+- a stop at the hard deadline was seen 1.6 s to 18.2 s after it (five runs); the work after the last compute step
+  took 18 s to 23 s;
+- the peak resident memory of a whole run (`peak_rss_mb`, MiB): 6 102 to 7 752 in the six runs that wrote 11 to 18
+  tracking matches, 5 775 in the run that wrote two, and 3 780 in the run that wrote none.
+
+So item 5 has two new values. `worst_match_seconds` is 1950: the slowest visit, x1.25, rounded up to 50 (before:
+105, the line_breaking match of item 8). `finish_reserve_seconds` is 500: (the 34 s tail + the merge budget 300 s +
+one publish 6.3 s + the largest check and frame build 43.1 s) x1.3, rounded up to 50 (before: 450). `budget_seconds`,
+`startup_allowance_seconds` and `layer2_reserve_seconds` do not change.
+
+What the two values change. With 105 s, a run started a tracking visit that it could not finish: five of the six
+runs that reached the layer 1 deadline abandoned one visit and lost 293 s to 740 s of work. With 1950 s, a run
+starts no visit in the last 1 950 s before a hard deadline. So a run that reaches the layer 1 deadline writes one
+tracking match fewer (in each of the six runs, one written visit started in that window), and it abandons no
+visit. One value serves both layers: line_breaking can start new matches for about 5 250 s of its reserve (7 200
+less 1 950), about 220 matches at its median.

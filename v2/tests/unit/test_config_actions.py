@@ -21,7 +21,7 @@ from lakehouse.ui.shell import Services
 _OP = Principal("op", frozenset({Role.OPERATOR}))
 _ANON = Principal(None, frozenset({Role.ANONYMOUS}))
 
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule")
+_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
 
 
 def _services(**overrides: Any) -> Services:

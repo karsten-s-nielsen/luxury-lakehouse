@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 from pydantic import SecretStr
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig, ModuleId
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import ArtifactUnavailableError, HttpStatusError, IntegrityError, UnexpectedPayloadError
@@ -162,10 +163,6 @@ def artifact_unchanged(ref: ArtifactRef, known_delivery_sha256: str | None) -> b
     return ref.expected_sha256 is not None and ref.expected_sha256 == known_delivery_sha256
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _text(entry: Mapping[str, Any], name: str) -> str | None:
     value = entry.get(name)
     if value is not None and not isinstance(value, str):
@@ -184,7 +181,7 @@ class PiningAdapter:
         base_url: str,
         token: PiningToken,
         module: ModuleConfig,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if provider not in _MODULES:

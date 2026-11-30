@@ -79,12 +79,12 @@ def test_settings_display() -> None:
     # the T3 checkpoint block shows beside retention and compute (spec D1, the same-pattern rule)
     assert (
         "Publish the catalog every 5 minutes or 50 units; keep a superseded run version 2 minutes; "
-        "batch up to 50 private-to-public moves." in state.cfg_prose
+        "batch up to 50 private-to-public moves." in state.cfg_retention
     )
     # the T12 maintenance budget shows with its unit and what it means (the UI rule: interpretable without help)
     assert (
         "Merge small catalog data files at each run end for up to 300 seconds; the rest waits for the next run."
-        in state.cfg_prose
+        in state.cfg_retention
     )
     assert isinstance(settings.page, Markdown)
 

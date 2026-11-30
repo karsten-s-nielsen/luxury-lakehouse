@@ -1,6 +1,7 @@
-"""The what-to-download editor logic (page-binding PB3; audit F7): `filters.refresh` fills the preview and seeds the
-draft from the selected module's saved filter; the shared filter state lives in `lakehouse.ui.filter_state`. The editor
-now renders on the Data sources page (`modules`), whose wiring is tested in test_pages_modules."""
+"""The what-to-download editor logic (page-binding PB3; audit F7): `filters.refresh` seeds the draft from the selected
+module's saved filter and gives the preview table and its notes, which the Data sources page (`modules`) writes to its
+own state (a helper writes no name of a page); the shared filter state lives in `lakehouse.ui.filter_state`. The
+wiring of the page is tested in test_pages_modules."""
 
 from __future__ import annotations
 
@@ -82,8 +83,9 @@ def test_draft_edits_clear_a_shown_preview() -> None:
 
 def test_filters_refresh_fills_and_seeds() -> None:
     state = SimpleNamespace(filter_module="statsbomb_public")
-    filters.refresh(state, _services())
-    assert any("Comp One" in cell for cell in _cells(state.filter_preview_rows))
+    editor = filters.refresh(state, _services())
+    assert any("Comp One" in cell for cell in _cells(editor.preview_rows))
+    assert not hasattr(state, "filter_preview_rows") and not hasattr(state, "filter_notes")  # the page writes them
     assert state.filter_module_ids == [("statsbomb_public", "StatsBomb"), ("idsse_public", "IDSSE")]
     assert state.draft_clauses == [CompetitionClause(competition_id="c1", seasons=["s1"])]  # seeded from the filter
     assert state.draft_360 is True
@@ -112,8 +114,7 @@ def test_filter_notes_shows_preview_notes() -> None:
 
     services: Any = SimpleNamespace(filters=_NotesFilters(), modules=_Modules(), settings=_Settings())
     state = SimpleNamespace(filter_module="statsbomb_public")
-    filters.refresh(state, services)
-    assert "private tournaments need the list token" in state.filter_notes
+    assert "private tournaments need the list token" in filters.refresh(state, services).notes
 
 
 def test_360_gate_value() -> None:
@@ -125,3 +126,23 @@ def test_360_gate_value() -> None:
     ws = SimpleNamespace(filter_module="wyscout_public")
     filters.refresh(ws, _services())
     assert ws.draft_is_statsbomb is False
+
+
+def test_a_preview_note_shows_text_from_the_source_as_it_is_written() -> None:
+    """Spec O11: a note of a preview holds names from the source (a competition, a file, a field). The page shows a
+    note in a Markdown quote, so the text is made inert: the page shows each character, and none adds markup."""
+
+    class _NotesFilters:
+        def preview(self, module_id: str) -> PreviewResult:
+            return PreviewResult(
+                tournaments=[_TOURNAMENT],
+                fetched_at=datetime(2026, 10, 28, tzinfo=UTC),
+                notes=["La Liga *2020/21*: 2 matches disagree on 360 data (match_status_360)", "a <b>second</b> note"],
+            )
+
+    services: Any = SimpleNamespace(filters=_NotesFilters(), modules=_Modules(), settings=_Settings())
+    state = SimpleNamespace(filter_module="statsbomb_public")
+    assert filters.refresh(state, services).notes.split("\n\n")[-2:] == [
+        "> La Liga \\*2020/21\\*: 2 matches disagree on 360 data (match\\_status\\_360)",
+        "> a \\<b\\>second\\</b\\> note",
+    ]

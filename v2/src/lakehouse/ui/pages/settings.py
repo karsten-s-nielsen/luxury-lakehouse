@@ -1,6 +1,8 @@
 """The Settings page (spec §8.3, §10.5, §17.5, §18, §19; audit F8): the schedule (the one schedule for all active
 sources, off by default) plus the read-only config — the saved version and where the lake lives, the retention and
 resource caps, and the recent config history. The schedule folded in from its own page (audit F8).
+
+Each title of the page is a `Section` of the template, and its texts hold no heading (telemetry spec C9.7).
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from taipy.gui import Markdown  # pyright: ignore[reportMissingTypeStubs]
 
 from lakehouse.errors import HttpStatusError
+from lakehouse.formats import utc_text
 from lakehouse.ui.pages import schedule
 from lakehouse.ui.template import (
     Button,
@@ -23,6 +26,7 @@ from lakehouse.ui.template import (
     build_page,
     table_columns,
 )
+from lakehouse.ui.text import code, plain
 
 if TYPE_CHECKING:
     from lakehouse.ui.shell import Services
@@ -45,6 +49,12 @@ CONFIG = PageConfig(
                     "One schedule runs every active data source. A missed run is not replayed, "
                     "and at most one run starts on wake."
                 ),
+                Prose(
+                    "Last result is the result of the last start of the schedule: ok, or the exit code of the start "
+                    "with its word. exit 1: the run failed. exit 2: the command could not run as given (for example "
+                    "a setting or a key that it needs is missing). exit 3: skipped, because another run held the "
+                    "lease. A task that has not run yet says so; cron keeps no result."
+                ),
                 Table("schedule_rows"),
                 Text("schedule_status_note"),
                 Control(
@@ -66,19 +76,23 @@ CONFIG = PageConfig(
             ),
         ),
         Text("cfg_prose"),
-        Table("cfg_history_rows"),
+        Section("Where the lake lives", (Text("cfg_roots"),)),
+        Section("Retention and compute", (Text("cfg_retention"),)),
+        Section("Recent config changes", (Table("cfg_history_rows"),)),
     ),
 )
 
 # Bound client state (page-binding): the schedule draft + status (the exact names _collect reads for the schedule
-# actions), the read-only prose and the config-history native table. Built at module scope so the page `Markdown`
-# binds them (as-built fact 8); `render_for` seeds its recording state from these defaults (C04).
+# actions), the three read-only texts and the config-history native table. Built at module scope so the page
+# `Markdown` binds them (as-built fact 8); `render_for` seeds its recording state from these defaults (C04).
 draft_cron: str = ""
 draft_enabled: bool = False
 schedule_version: int = 0
 schedule_rows: dict[str, list[str]] = {}  # the schedule-status native table (one row)
 schedule_status_note: str = ""  # shown when the schedule status could not be read, so the config section still renders
-cfg_prose: str = ""
+cfg_prose: str = ""  # the saved version, and how many sources are active
+cfg_roots: str = ""  # where the lake lives
+cfg_retention: str = ""  # retention and compute
 cfg_history_rows: dict[str, list[str]] = {}
 
 _HISTORY_HEADERS = ("Version", "Saved by", "When", "Changes")
@@ -90,9 +104,9 @@ _SOURCE_WORDS = {
 }
 
 
-def _prose(services: Services) -> str:
-    """The read-only prose (version, where the lake lives, retention and compute), ending with the history heading.
-    The config history itself renders as a native table (`cfg_history_rows`), not in this Markdown."""
+def _config_texts(services: Services) -> tuple[str, str, str]:
+    """The three read-only texts of the config: the saved version, where the lake lives, and retention and compute.
+    The page config gives the last two their titles. The config history is a native table (`cfg_history_rows`)."""
     settings, version = services.settings.load()
     resolved = services.settings.storage_roots()
     lake = resolved.roots.lake
@@ -103,13 +117,10 @@ def _prose(services: Services) -> str:
     )
     source = _SOURCE_WORDS.get(resolved.source, resolved.source)
     active = sum(1 for module in settings.modules if module.active)
-    return (
-        f"Config version **{version}**, {active} of {len(settings.modules)} sources active.\n\n"
-        "## Where the lake lives\n\n"
-        f"Resolved from {source}.\n\n"
-        f"- Lake root: `{lake_text}`\n"
-        f"- Restricted root: `{restricted_text}`\n\n"
-        "## Retention and compute\n\n"
+    summary = f"Config version **{version}**, {active} of {len(settings.modules)} sources active."
+    # a root is a path or a bucket name of the config: a code span shows each character as it is written
+    roots = f"Resolved from {source}.\n\n- Lake root: {code(lake_text)}\n- Restricted root: {code(restricted_text)}"
+    retention = (
         f"- Keep run-end versions {settings.retention.version_days} days, "
         f"snapshots {settings.retention.snapshot_days} days.\n"
         f"- DuckDB {settings.caps.threads} threads, {settings.caps.memory_limit} memory.\n"
@@ -119,9 +130,9 @@ def _prose(services: Services) -> str:
         f"- Merge small catalog data files at each run end for up to "
         f"{settings.maintenance.merge_budget_seconds} seconds; the rest waits for the next run.\n"
         f"- Raw archive {'on' if settings.raw_archive else 'off'}, "
-        f"auto-accept recommended {'on' if settings.auto_accept_recommended else 'off'}.\n\n"
-        "## Recent config changes\n"
+        f"auto-accept recommended {'on' if settings.auto_accept_recommended else 'off'}."
     )
+    return summary, roots, retention
 
 
 def _history_dicts(services: Services) -> list[dict[str, str]]:
@@ -130,7 +141,7 @@ def _history_dicts(services: Services) -> list[dict[str, str]]:
         {
             "Version": str(entry.version),
             "Saved by": entry.saved_by,
-            "When": f"{entry.saved_at:%Y-%m-%d %H:%M}",
+            "When": utc_text(entry.saved_at),
             "Changes": ", ".join(entry.changes),
         }
         for entry in services.settings.history(limit=10)
@@ -143,15 +154,21 @@ def refresh(state: Any, services: Services) -> None:
     is isolated: the schedule section shows an "unavailable" note and the config section still renders — one refused
     HF call never blanks the saved config, lake roots, retention and history, none of which touch the job API."""
     try:
-        schedule.refresh(state, services)  # the status table, the draft and the optimistic-concurrency version
+        view = schedule.schedule_view(services)  # the status table, the draft and the optimistic-concurrency version
         state.schedule_status_note = ""
     except HttpStatusError as exc:
-        schedule.fill_unavailable(state, services)
+        view = schedule.unavailable_view(services)
         state.schedule_status_note = (
-            f"> **Schedule status unavailable** ({exc}). The job-control token `LAKEHOUSE_HF_JOBS_TOKEN` needs "
+            f"> **Schedule status unavailable** ({plain(str(exc))}). The job-control token "
+            "`LAKEHOUSE_HF_JOBS_TOKEN` needs "
             "read and write access to the scheduled job; the schedule controls will not work until it does."
         )
-    state.cfg_prose = _prose(services)
+    # This page module writes the names of its schedule: Taipy binds a state name in the module that writes it
+    # (`taipy/gui/state.py`, `_set_context`), so a write from the page-less helper fell into the shell's context on a
+    # navigation, and the page never showed it (telemetry plan Task 37).
+    state.schedule_rows, state.draft_cron = view.rows, view.cron
+    state.draft_enabled, state.schedule_version = view.enabled, view.version
+    state.cfg_prose, state.cfg_roots, state.cfg_retention = _config_texts(services)
     state.cfg_history_rows = table_columns(_history_dicts(services), _HISTORY_HEADERS)
 
 

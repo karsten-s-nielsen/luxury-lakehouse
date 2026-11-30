@@ -13,12 +13,10 @@ import os
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from silly_kicks.tracking.pitch_control import (  # pyright: ignore[reportMissingTypeStubs]
-    _spearman,  # pyright: ignore[reportPrivateUsage] - the backend flag; pinned silly-kicks 4.139.1
-)
 
 from lakehouse.catalog.reader import CatalogReader
-from lakehouse.compute.backend import BACKEND_TOLERANCE, numba_active
+from lakehouse.compute import tuning
+from lakehouse.compute.backend import BACKEND_TOLERANCE, numba_active, pitch_control_backend
 from lakehouse.compute.frames import build_match_frame
 from lakehouse.compute.input_key import match_record_keys
 from lakehouse.compute.pitch_control import pitch_control_values
@@ -60,9 +58,12 @@ def test_bench_backend_tolerance_real_match(benchmark: Any, monkeypatch: pytest.
     teams = {int(t) for t in frame.loc[~frame["is_ball"], "team_id"].dropna().unique()}
     away = next(t for t in teams if t != home)
 
-    compiled: Any = pitch_control_values(frame, home_team_id=home, away_team_id=away).to_pandas()
-    monkeypatch.setattr(_spearman, "_HAS_NUMBA", False)
-    fallback: Any = pitch_control_values(frame, home_team_id=home, away_team_id=away).to_pandas()
+    sizes: dict[str, Any] = {"wave_frames": tuning.WAVE_FRAMES, "max_frames_per_chunk": tuning.MAX_FRAMES_PER_CHUNK}
+    compiled: Any = pitch_control_values(frame, home_team_id=home, away_team_id=away, **sizes).to_pandas()
+    # the public switch of silly-kicks 4.145.0 (`silly_kicks.backends`), read at each call
+    monkeypatch.setenv("SILLY_KICKS_PITCH_CONTROL_FORCE_NUMPY", "1")
+    assert pitch_control_backend() == "numpy"
+    fallback: Any = pitch_control_values(frame, home_team_id=home, away_team_id=away, **sizes).to_pandas()
 
     compiled = compiled.sort_values(_KEYS).reset_index(drop=True)
     fallback = fallback.sort_values(_KEYS).reset_index(drop=True)

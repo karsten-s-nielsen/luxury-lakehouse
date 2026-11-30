@@ -8,6 +8,8 @@ stub lease's `started_storage_time`, which is what the sweep's age fence compare
 
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,10 +31,13 @@ from lakehouse.catalog.cleanup import CleanupReport, run_cleanup
 from lakehouse.catalog.manifest import VersionKind
 from lakehouse.catalog.moves import MoveRecord, move_match_files
 from lakehouse.catalog.reader import CatalogReader
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.working import VersionInfo, WorkingCatalog
 from lakehouse.config.model import Settings, load_defaults
 from lakehouse.errors import LeaseLostError, LedgerConflictError, LedgerUnavailableError
 from lakehouse.raw.archive import RawArchive
+from lakehouse.runs.history import create_card_tables
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.storage.base import Storage
 from lakehouse.storage.keys import Root, RootMap, StorageRootInfo
 from lakehouse.storage.ledger import LedgerEntry, LedgerHead
@@ -62,6 +67,22 @@ class StubLease:
     def confirm(self) -> None:
         """The write-time lease check (T3 spec D5): the stub checks every time."""
         self.assert_held()
+
+
+class FlakyStore:
+    """A store in front of another one, for the per-run objects of a run: while `failing`, its puts raise."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.failing = False
+
+    def put(self, root: Any, key: str, data: bytes | Path) -> None:
+        if self.failing:
+            raise OSError("the bucket did not answer")
+        self._inner.put(root, key, data)
+
+    def get(self, root: Any, key: str) -> bytes:
+        return self._inner.get(root, key)
 
 
 class Clock:
@@ -108,6 +129,54 @@ class LakeKit:
     clock: Clock = field(default_factory=lambda: Clock(T0))
     settings: Settings = field(default_factory=lambda: load_defaults("laptop"))
     leases: dict[int, StubLease] = field(default_factory=dict[int, StubLease])
+    _reads: CatalogReads | None = field(default=None, init=False, repr=False)
+    _to_close: list[CatalogReads] = field(default_factory=list[CatalogReads], init=False, repr=False)
+
+    @property
+    def reads(self) -> CatalogReads:
+        """The one catalog reader of the page services of a test (telemetry spec O15), made at its first use. A
+        process has one reader for its page services, and so has a test. The `kit` fixture closes it."""
+        if self._reads is None:
+            self._reads = CatalogReads(self.storage)
+        return self._reads
+
+    def close_later(self, reader: CatalogReads) -> None:
+        """Give the kit a reader that the test must close: the reader of an app that `serve(run=False)` built. A
+        caller that does not run the server closes the reader itself (telemetry spec O15 rule 6)."""
+        self._to_close.append(reader)
+
+    def close(self) -> None:
+        """Close the catalog reader of the kit, if the test made one, and each reader that the kit was given."""
+        if self._reads is not None:
+            self._reads.close()
+            self._reads = None
+        while self._to_close:
+            self._to_close.pop().close()
+
+    @contextmanager
+    def working(self, run_id: str) -> Generator[WorkingCatalog, None, None]:
+        """A working catalog with the card tables, as a run has them before its first dbt build: two gold views read
+        them. It closes at the end of the block."""
+        cat = self.catalog(run_id=run_id)
+        try:
+            create_card_tables(cat.conn)
+            yield cat
+        finally:
+            cat.close()
+
+    def recorded(self, kind: str) -> list[tuple[str, str]]:
+        """The severity and the message of each error and warning of `kind` that the runs recorded, in their order.
+        A lake whose runs recorded none has no `ops_errors` table: that gives no row."""
+
+        def read(conn: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
+            if not table_exists(conn, "ops_errors"):
+                return []
+            rows = conn.execute(
+                "SELECT severity, message FROM lake.main.ops_errors WHERE kind = ? ORDER BY error_id", [kind]
+            ).fetchall()
+            return [(str(severity), str(message)) for severity, message in rows]
+
+        return self.reads.read(read, empty=[])
 
     def day(self, day: float) -> None:
         self.clock.now = T0 + timedelta(days=day)

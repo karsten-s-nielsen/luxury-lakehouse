@@ -9,10 +9,12 @@ the fixture files.
 from __future__ import annotations
 
 import bz2
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+from lakekit import LakeKit, lake_roots
 from runkit import FakeAdapter, ListingAdapter, entry
 
 from lakehouse.config.model import ModuleId
@@ -152,3 +154,32 @@ def fixture_adapters(
         },
     )
     return {a.module_id: a for a in (statsbomb, idsse, skillcorner, wyscout, gradientsports)}
+
+
+def lake_with_one_run(tmp_path_factory: pytest.TempPathFactory, modules: Sequence[ModuleId]) -> LakeKit:
+    """A lake with one run of `modules` over the fixture adapters, with the default compute steps. The lake of a
+    test file of the calculation layer: its `lake` fixture of the module scope calls this."""
+    from runkit import NOW, active, save_settings
+
+    from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
+    from lakehouse.runs.run import run_ingestion
+    from lakehouse.storage.local import LocalStorage
+    from lakehouse.storage.roots import ResolvedRoots, init_lake
+
+    root: Path = tmp_path_factory.mktemp("lake")
+    roots = lake_roots(root)
+    init_lake(ResolvedRoots(roots=roots, source="cli"), bootstrap_file=root / "boot.json")
+    kit = LakeKit(base=root, roots=roots, storage=LocalStorage(roots))
+    save_settings(kit.storage, [active(module) for module in modules])
+    adapters = fixture_adapters()
+    result = run_ingestion(
+        storage=kit.storage,
+        trigger="cli",
+        adapters={module: adapters[module] for module in modules},
+        parsers=PARSERS,
+        now=lambda: NOW,
+        work_dir=kit.base / "work",
+        compute=DEFAULT_COMPUTE_STEPS,
+    )
+    assert result.status == "ok", [f"{e.kind}: {e.message}" for e in result.errors]
+    return kit

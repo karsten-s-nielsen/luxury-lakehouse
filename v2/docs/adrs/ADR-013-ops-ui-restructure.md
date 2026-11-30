@@ -46,11 +46,21 @@ implementation review and the owner's commit approval.
 
 - Fewer top-level choices and run → steps → logs traceability on one object. The drill-downs add no routing surface.
 - `PAGE_MODULES` lists five modules; `filters.py` and `schedule.py` are importable helpers but are not registered pages.
-- Settings reads the schedule backend on load (a status read), so it keeps the §19.4 ≤3 s page-load budget; Data
-  sources returns to the ≤500 ms lake budget.
+- Settings reads the schedule backend on load (a status read), so it keeps the §19.5 ≤3 s page-load budget
+  (corrected 2026-11-30: this said §19.4, the preview mock); Data sources returns to the ≤500 ms lake budget.
 - This supersedes the eight-page lists in the dated design docs (`docs/specs/2026-10-29-v2-ops-ui-template-design.md`,
   `docs/specs/2026-10-28-v2-page-state-binding-design.md`), which carry a supersession banner. ADR-008's page list
   (Context) and page interface (Decision 1, `page_markdown(services)`) are amended: a page now exposes `TITLE`, `ICON`,
   `ROUTE`, a `PageConfig` `CONFIG`, a `refresh(state, services)` and a module-level `page = Markdown(build_page(CONFIG))`
   (the page-binding design).
 - The whole change is tested as builder functions + the page-binding integration tests; verified live on the Mac Mini.
+
+## Amendment (2026-11-28): the page list of today
+
+The calc-layer cycle of 2026-11-04 added a sixth page, **AI/ML Workflows** (`workflows`; telemetry spec §6, ADR-016,
+ADR-019), in the one "Operations" nav group. `PAGE_MODULES` lists six modules, in this order: `monitoring`,
+`modules` (Data sources), `runs`, `review` (Review queue), `settings`, `workflows`. Each is built through the template
+(`ui/template.py` `build_page`); the template design of 2026-10-29 with its amendment of 2026-11-28 is the bar for the
+look of every page. The page budgets of the decision stand: Settings keeps the page-load bound of 3 s (ingestion
+design §19.5: "First page load within 3 s"; an earlier text of this ADR cited §19.4, the preview mock), and each of
+the five other pages has the cached-interaction budget of 500 ms.

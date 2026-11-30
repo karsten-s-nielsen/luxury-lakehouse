@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -119,9 +119,14 @@ class FakeS3:
         return {"Contents": contents, "IsTruncated": False}
 
 
-def _bucket_file(path: str, size: int, *, uploaded: bool = True) -> BucketFile:
+def _xet_hash(data: bytes) -> str:
+    # as in a Xet bucket: the hash names the CONTENT, so a change of the bytes is a change of the hash
+    return "xet-" + hashlib.sha256(data).hexdigest()
+
+
+def _bucket_file(path: str, data: bytes, *, uploaded: bool = True) -> BucketFile:
     # the real huggingface_hub type, built from its JSON form
-    fields: dict[str, Any] = {"type": "file", "path": path, "size": size, "xetHash": f"xet-{path}-{size}"}
+    fields: dict[str, Any] = {"type": "file", "path": path, "size": len(data), "xetHash": _xet_hash(data)}
     if uploaded:
         fields["uploadedAt"] = "2026-10-26T00:00:00Z"
     return BucketFile(**fields)
@@ -132,8 +137,14 @@ class FakeApi:
 
     def __init__(self) -> None:
         self.files: dict[tuple[str, str], bytes] = {}
+        #: the content store: the bytes of each hash that the bucket ever held (a download names a hash)
+        self.contents: dict[str, bytes] = {}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.no_upload_time = False
+        #: called once after the next metadata reply: a writer that replaces the object before the download
+        self.after_info: Callable[[], None] | None = None
+        #: when set, a download writes these bytes in place of the object's (a damaged transfer)
+        self.damaged: bytes | None = None
 
     def batch_bucket_files(
         self,
@@ -144,7 +155,9 @@ class FakeApi:
     ) -> None:
         self.calls.append(("batch_bucket_files", {"bucket_id": bucket_id, "add": add, "delete": delete}))
         for src, remote in add or []:
-            self.files[(bucket_id, remote)] = src if isinstance(src, bytes) else Path(src).read_bytes()
+            data = src if isinstance(src, bytes) else Path(src).read_bytes()
+            self.files[(bucket_id, remote)] = data
+            self.contents[_xet_hash(data)] = data
         for remote in delete or []:
             self.files.pop((bucket_id, remote), None)
 
@@ -153,18 +166,23 @@ class FakeApi:
     ) -> list[BucketFile | BucketFolder]:
         self.calls.append(("list_bucket_tree", {"bucket_id": bucket_id, "prefix": prefix, "recursive": recursive}))
         return [
-            _bucket_file(path, len(data), uploaded=not self.no_upload_time)
+            _bucket_file(path, data, uploaded=not self.no_upload_time)
             for (bucket, path), data in sorted(self.files.items())
             if bucket == bucket_id and path.startswith(prefix or "")
         ]
 
     def get_bucket_paths_info(self, bucket_id: str, paths: Iterable[str]) -> list[BucketFile]:
         wanted = set(paths)
-        return [
-            _bucket_file(path, len(data), uploaded=not self.no_upload_time)
+        self.calls.append(("get_bucket_paths_info", {"bucket_id": bucket_id, "paths": sorted(wanted)}))
+        found = [
+            _bucket_file(path, data, uploaded=not self.no_upload_time)
             for (bucket, path), data in sorted(self.files.items())
             if bucket == bucket_id and path in wanted
         ]
+        if self.after_info is not None:
+            change, self.after_info = self.after_info, None
+            change()
+        return found
 
     def download_bucket_files(
         self,
@@ -173,14 +191,24 @@ class FakeApi:
         *,
         raise_on_missing_files: bool = False,
     ) -> None:
-        # as in huggingface_hub 2.3.0: a missing file is skipped unless raise_on_missing_files is True
+        # as in huggingface_hub 2.3.0: a path is resolved to the object's present content, and a missing file is
+        # skipped unless raise_on_missing_files is True. A `BucketFile` skips that step and names its content hash;
+        # the request for the download route then fails for a key that is gone (seen on the real bucket,
+        # 2026-11-26: `RemoteEntryNotFoundError`, a kind of `EntryNotFoundError`).
         for remote, local in files:
             name = remote if isinstance(remote, str) else remote.path
-            if (bucket_id, name) not in self.files:
-                if raise_on_missing_files:
-                    raise EntryNotFoundError(f"1 file(s) not found in bucket '{bucket_id}': {name}")
+            self.calls.append(("download_bucket_files", {"bucket_id": bucket_id, "path": name}))
+            if isinstance(remote, BucketFile):
+                if (bucket_id, name) not in self.files:
+                    raise EntryNotFoundError(f"404 Client Error. Entry Not Found for url: .../resolve/{name}")
+                data = self.contents[remote.xet_hash]
+            elif (bucket_id, name) in self.files:
+                data = self.files[(bucket_id, name)]
+            elif raise_on_missing_files:
+                raise EntryNotFoundError(f"1 file(s) not found in bucket '{bucket_id}': {name}")
+            else:
                 continue
-            Path(local).write_bytes(self.files[(bucket_id, name)])
+            Path(local).write_bytes(data if self.damaged is None else self.damaged)
 
 
 def _storage(*, gateway: bool = True) -> tuple[HfStorage, FakeS3, FakeApi]:
@@ -290,6 +318,117 @@ def test_hf_get_stat_delete() -> None:
     storage.delete("lake", "data/x.parquet", missing_ok=True)
     with pytest.raises(FileNotFoundError):
         storage.get("lake", "data/x.parquet")
+
+
+def _downloads(api: FakeApi) -> list[str]:
+    return [kw["path"] for name, kw in api.calls if name == "download_bucket_files"]
+
+
+def _metadata_reads(api: FakeApi) -> int:
+    return [name for name, _ in api.calls].count("get_bucket_paths_info")
+
+
+def test_a_repeated_read_of_an_unchanged_object_makes_one_download() -> None:
+    """The Ops app reads the same small objects at each page render (the version pointer, the settings, the steps
+    object of a run). A download costs several hundred milliseconds on HF, so the bytes of a content hash are read
+    once. Each read still asks for the object's present hash: that is the one request of a repeated read."""
+    storage, _, api = _storage(gateway=False)
+    storage.put("lake", "config/settings.json", b'{"version": 1}')
+    first = storage.get_versioned("lake", "config/settings.json")
+    second = storage.get_versioned("lake", "config/settings.json")
+    assert first == second == (b'{"version": 1}', _xet_hash(b'{"version": 1}'))
+    assert storage.get("lake", "config/settings.json") == b'{"version": 1}'
+    assert _downloads(api) == ["config/settings.json"]
+    assert _metadata_reads(api) == 3
+
+
+def test_a_read_after_a_change_gives_the_new_bytes() -> None:
+    """A change of the bytes is a change of the hash, also when the size stays the same. A read never gives the bytes
+    of an earlier hash."""
+    storage, _, api = _storage(gateway=False)
+    storage.put("lake", "runs/progress/r1.json", b"one")
+    assert storage.get("lake", "runs/progress/r1.json") == b"one"
+    storage.put("lake", "runs/progress/r1.json", b"two")
+    assert storage.get_versioned("lake", "runs/progress/r1.json") == (b"two", _xet_hash(b"two"))
+    storage.put("lake", "runs/progress/r1.json", b"one")  # back to bytes that were read before
+    assert storage.get("lake", "runs/progress/r1.json") == b"one"
+    assert _downloads(api) == ["runs/progress/r1.json"] * 2
+
+
+def test_the_bytes_of_a_read_are_those_of_its_version_tag() -> None:
+    """A writer may replace the object between the metadata reply and the download. The download names the content
+    hash of that reply, so the bytes and the tag are of one version, and the kept bytes are right for their hash."""
+    storage, _, api = _storage(gateway=False)
+    api.batch_bucket_files("ns/v2-lake", add=[(b"version 46", "catalog/CURRENT")])  # the writer has the gateway
+    api.after_info = lambda: api.batch_bucket_files("ns/v2-lake", add=[(b"version 47", "catalog/CURRENT")])
+    assert storage.get_versioned("lake", "catalog/CURRENT") == (b"version 46", _xet_hash(b"version 46"))
+    assert storage.get_versioned("lake", "catalog/CURRENT") == (b"version 47", _xet_hash(b"version 47"))
+
+
+def test_an_object_that_a_writer_deletes_before_the_download_reads_as_missing() -> None:
+    """The run prunes lease generations and progress objects while a page reads them. A reader treats
+    `FileNotFoundError` as "the object is gone" (`run_lease_statuses`), so the download must raise that and nothing
+    else."""
+    storage, _, api = _storage(gateway=False)
+    storage.put("lake", "runs/progress/r1.json", b"{}")
+    api.after_info = lambda: api.batch_bucket_files("ns/v2-lake", delete=["runs/progress/r1.json"])
+    with pytest.raises(FileNotFoundError, match=r"lake:runs/progress/r1\.json"):
+        storage.get("lake", "runs/progress/r1.json")
+
+
+def test_the_read_cache_keeps_a_bounded_number_of_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The objects that were read longest ago leave first, and an object above the bound is never kept."""
+    monkeypatch.setattr(hf, "_READ_CACHE_BYTES", 10)
+    storage, _, api = _storage(gateway=False)
+    for key, data in (("config/a.json", b"aaaaaa"), ("config/b.json", b"bbbbbb"), ("config/large.json", b"x" * 11)):
+        storage.put("lake", key, data)
+    assert storage.get("lake", "config/a.json") == b"aaaaaa"
+    assert storage.get("lake", "config/b.json") == b"bbbbbb"  # 12 bytes do not fit: `a` leaves
+    assert storage.get("lake", "config/b.json") == b"bbbbbb"
+    assert storage.get("lake", "config/a.json") == b"aaaaaa"  # read again, and `b` leaves
+    assert storage.get("lake", "config/large.json") == b"x" * 11
+    assert storage.get("lake", "config/large.json") == b"x" * 11
+    assert storage.get("lake", "config/a.json") == b"aaaaaa"  # the large object did not push `a` out
+    assert _downloads(api) == [
+        "config/a.json",
+        "config/b.json",
+        "config/a.json",
+        "config/large.json",
+        "config/large.json",
+    ]
+
+
+def test_the_object_that_was_read_longest_ago_leaves_the_read_cache_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A page reads the version pointer at each render. An object that is read often must stay when others come
+    and go: the order is the order of the reads, not the order of the downloads."""
+    monkeypatch.setattr(hf, "_READ_CACHE_BYTES", 10)
+    storage, _, api = _storage(gateway=False)
+    for key, data in (("config/a.json", b"aaaa"), ("config/b.json", b"bbbb"), ("config/c.json", b"cccc")):
+        storage.put("lake", key, data)
+    for key in ("a", "b", "a", "c", "a", "b"):  # `c` does not fit beside `a` and `b`: `b` leaves, because `a` was read
+        storage.get("lake", f"config/{key}.json")
+    assert _downloads(api) == ["config/a.json", "config/b.json", "config/c.json", "config/b.json"]
+
+
+def test_a_download_of_another_size_fails_loudly_and_is_not_kept() -> None:
+    storage, _, api = _storage(gateway=False)
+    storage.put("lake", "config/settings.json", b'{"version": 1}')
+    api.damaged = b'{"version"'
+    with pytest.raises(IntegrityError, match=r"lake:config/settings\.json.*10 bytes.*14"):
+        storage.get("lake", "config/settings.json")
+    api.damaged = None
+    assert storage.get("lake", "config/settings.json") == b'{"version": 1}'
+    assert _downloads(api) == ["config/settings.json"] * 2
+
+
+def test_a_gateway_read_is_not_kept() -> None:
+    """The writer reads the version pointer and the lease through the gateway, one request for each read. Those
+    reads stay as they are: nothing of them is kept."""
+    storage, s3, api = _storage()
+    assert storage.put_if_absent("lake", "catalog/CURRENT", b"one")
+    assert storage.get("lake", "catalog/CURRENT") == storage.get("lake", "catalog/CURRENT") == b"one"
+    assert [name for name, _ in s3.calls].count("get_object") == 2
+    assert _downloads(api) == []
 
 
 def test_read_uri_hf() -> None:

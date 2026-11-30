@@ -7,11 +7,16 @@ lakehouse page header (icon + title + description), `build_nav` builds the sideb
 `build_sidebar_section` places filter widgets in the sidebar with the shared filter-box styling. The classes
 (`ll-page-header`, `ll-filter-box`, `ll-table`, `ll-primary`, …) are styled by `ui/styles.css`.
 
-The `body` is ONE ordered tuple of heterogeneous elements (`Prose`, `Text`, `Table`, `Section`, `Control`, `Button`),
-rendered top to bottom in list order, so a page's exact element order is explicit (no implicit content/sections
-split). `Prose` is a fixed, constant sentence; `Text` is a reactive variable; a `Section` is a form group with its own
-ordered items. There is one `Control` vocabulary for the sidebar and the body: placement, not kind, picks the wrapper
+The `body` is ONE ordered tuple of heterogeneous elements (`Prose`, `Text`, `Table`, `Section`, `Expandable`,
+`Content`, `Control`, `Button`), rendered top to bottom in list order, so a page's exact element order is explicit (no
+implicit content/sections split). `Prose` is a fixed, constant sentence; `Text` is a reactive variable; a `Section` is
+a titled group with its own ordered items, and it can hold a `Section`; an `Expandable` is a panel that opens. There
+is one `Control` vocabulary for the sidebar and the body: placement, not kind, picks the wrapper
 (`build_sidebar_section` wraps a `Control` in `ll-filter-box`; a `Section` renders it plainly).
+
+`stats` is the stats bar of a page: a row of `StatCard`s between the header and the body (the v1 form). A `Table`
+names the kind of a marked column (`cell_kinds`), and the template names the callback that gives the cell its class.
+A page names no class and writes no heading: a title is the title of a `Section` (telemetry spec §20.3).
 
 This module generates strings only: it imports no Taipy and no lake package, so the import-linter contract (the UI
 reaches the lake only through the services layer) holds.
@@ -19,23 +24,28 @@ reaches the lake only through the services layer) holds.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from html import escape
 from pathlib import Path
 from typing import Final, Literal, cast
 
 __all__ = [
     "BRAND_ICON",
     "BRAND_WORD",
+    "CELL_CALLBACKS",
     "CHANGE_CALLBACK",
+    "CONTENT_FRAME_CHROME",
     "FOOTER_LABEL",
     "FOOTER_LEAD",
     "FOOTER_URL",
     "TABLE_HEIGHT",
     "Button",
+    "CellKind",
     "Content",
     "Control",
     "Element",
+    "Expandable",
     "NavGroup",
     "NavLink",
     "NavSection",
@@ -44,6 +54,7 @@ __all__ = [
     "Prose",
     "RawHtml",
     "Section",
+    "StatCard",
     "Table",
     "Text",
     "action_names",
@@ -57,13 +68,25 @@ __all__ = [
     "build_sidebar_section",
     "control_var_names",
     "escape_label",
+    "frame_height",
     "inline_style_block",
     "iter_controls",
+    "iter_elements",
     "read_styles_css",
     "table_columns",
 ]
 
 ControlKind = Literal["selector", "selector_multi", "input", "toggle"]
+#: What a marked table column holds: the type of a card, the state of a run or of a step, or a freshness.
+CellKind = Literal["type", "state", "freshness"]
+
+# The cell-class callback of each kind of marked column (defined in `lakehouse.ui.shell`, the default module, where
+# Taipy finds a callback by its name). Named here so the template stays Taipy-free. `ui/cells.py` gives the class.
+CELL_CALLBACKS: Final[Mapping[CellKind, str]] = {
+    "type": "ll_cell_type",
+    "state": "ll_cell_state",
+    "freshness": "ll_cell_freshness",
+}
 
 # The one control-level change callback every marked control names (defined in `lakehouse.ui.shell`, the default
 # module where Taipy's by-name lookup finds it). Named here so the template stays Taipy-free.
@@ -165,11 +188,28 @@ class RawHtml:
 class Content:
     """A raw-HTML/SVG block embedded via a Taipy content provider (an iframe), bound to a `RawHtml` variable `var`. Use
     it where `Prose` cannot: Taipy's Markdown renderer drops a non-whitelisted tag (`<svg>`), but a content provider
-    renders the markup verbatim. `height` sizes the iframe (the content part does NOT auto-size); pass the content's
-    own pixel height (e.g. the DAG's `dag_frame_height`). The v1 shape is `<|part|content={var}|height=Npx|>`."""
+    renders the markup verbatim. `height` sizes the iframe (the content part does NOT auto-size): give
+    `frame_height(<the pixel height of the content>)`. A height that changes with the data is a variable:
+    `height_var` names it (the v1 name), and `refresh` fills it with `frame_height`. The v1 shape is
+    `<|part|content={var}|height=Npx|>`."""
 
     var: str
     height: str = "400px"
+    height_var: str = ""
+
+
+# What a `Content` frame takes of its own height, in pixels: the margin of the frame's document above and below the
+# content (8 + 8) and the border of the frame (2 + 2). Both are the browser defaults of the HTML standard; the content
+# provider serves the markup as it is, with no document of its own, so nothing in the app sets them. A frame that is
+# only as high as its content cuts the last 20 px of it and gets a scroll bar (measured in Chrome on 2026-11-26: a
+# frame of 612 px with a content of 612 px had a visible height of 608 px and a document of 628 px).
+CONTENT_FRAME_CHROME: Final = 20
+
+
+def frame_height(content_px: int) -> str:
+    """The height of a `Content` frame for a content of `content_px` pixels: the content and what the frame takes
+    itself. Every page takes the height of a frame from here."""
+    return f"{content_px + CONTENT_FRAME_CHROME}px"
 
 
 # The default table height. Taipy's `table` caps its scroll container at `height` (default 80vh), so a long table
@@ -181,19 +221,26 @@ TABLE_HEIGHT: Final = "24rem"
 class Table:
     """A native Taipy `table` bound to a column-dict variable (`table_columns`). `render_var` gates a no-data table:
     the `table` control ignores `render`, so the template wraps it in a `<|part|render=…|>` that hides on empty.
-    `height` caps the scroll box (a shorter table shrinks to fit); the rows past it scroll inside the table."""
+    `height` caps the scroll box (a shorter table shrinks to fit); the rows past it scroll inside the table.
+    `cell_kinds` marks a column: (the column header, its kind). The template names the callback of the kind, and each
+    cell of the column gets the class of its word (a mark before the word; `ui/cells.py`). `one_line` keeps every
+    cell on one line (the class `ll-table-one-line`), as the v1 rows are: for a wide table whose wrapped cells would
+    make rows of several lines, so that the box shows about ten rows; its rows then scroll sideways in the box."""
 
     var: str
     render_var: str = ""
     class_name: str = "ll-table"
     height: str = TABLE_HEIGHT
+    cell_kinds: tuple[tuple[str, CellKind], ...] = ()
+    one_line: bool = False
 
 
 @dataclass(frozen=True)
 class Section:
-    """A form group: a subtitle and its own ordered `items` (any element). The order inside the section is the
-    `items` order. `subtitle_var` names a reactive subtitle (for example the selected source's name) that replaces
-    the fixed `subtitle` on the page; `render_var` hides the whole section while that variable is false."""
+    """A titled group: a subtitle and its own ordered `items` (any element, also a `Section`). It is the one way to
+    give a part of a page a title: a page writes no heading. The order inside the section is the `items` order.
+    `subtitle_var` names a reactive subtitle (for example the selected source's name) that replaces the fixed
+    `subtitle` on the page; `render_var` hides the whole section while that variable is false."""
 
     subtitle: str
     items: tuple[Element, ...] = ()
@@ -201,7 +248,33 @@ class Section:
     render_var: str = ""
 
 
-Element = Prose | Text | Table | Control | Button | Section | Content
+@dataclass(frozen=True)
+class Expandable:
+    """A panel that opens: a title and its own ordered `items`. It is closed at load unless `expanded`. Use it for
+    text that helps and that a reader does not need at each look (what the columns of a table show)."""
+
+    title: str
+    items: tuple[Element, ...] = ()
+    expanded: bool = False
+
+
+Element = Prose | Text | Table | Control | Button | Section | Expandable | Content
+
+
+@dataclass(frozen=True)
+class StatCard:
+    """One figure of the stats bar: a label, the variable of its value, and a help text that says what the figure is
+    and which direction is good. The help text is required: a figure with no help text needs outside knowledge.
+    `detail_var` names a second line under the value; it shows while the variable is not empty."""
+
+    label: str
+    var: str
+    help_text: str
+    detail_var: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.help_text.strip():
+            raise ValueError(f"the stat card {self.label!r} needs a help text")
 
 
 @dataclass(frozen=True)
@@ -213,6 +286,7 @@ class PageConfig:
     icon: str
     nav_section: NavSection
     description: str = ""
+    stats: tuple[StatCard, ...] = ()
     body: tuple[Element, ...] = ()
     sidebar_widgets: tuple[Control, ...] = ()
     reads_match_data: bool = True
@@ -230,8 +304,15 @@ class PageEntry:
     config: PageConfig
 
 
+def _title_text(text: str) -> str:
+    """A help text for the `title` attribute of the info icon. A double quote would end the attribute, an angle
+    would start a tag, and `|`, `{`, `}` are Taipy syntax in a page definition: none of them stays as it is."""
+    return escape_label(escape(text, quote=False).replace('"', "&quot;"))
+
+
 def _help_icon(text: str) -> str:
-    return f' <span class="ll-help material-symbols-outlined" title="{text}">info</span>' if text else ""
+    title = _title_text(text)
+    return f' <span class="ll-help material-symbols-outlined" title="{title}">info</span>' if text else ""
 
 
 def build_header_from_config(cfg: PageConfig) -> str:
@@ -394,7 +475,7 @@ def _build_sidebar_control(control: Control) -> str:
     else:
         parts.append(_control_markup(control))
     if control.help:
-        parts.append(f'<span class="ll-help material-symbols-outlined" title="{control.help}">info</span>')
+        parts.append(_help_icon(control.help).strip())
     parts.append("|>")
     return "\n".join(parts)
 
@@ -427,7 +508,10 @@ def _build_button_row(buttons: Sequence[Button]) -> str:
 
 def _build_table(table: Table) -> str:
     height = f"|height={table.height}" if table.height else ""
-    inner = f"<|{{{table.var}}}|table|show_all{height}|class_name={table.class_name}|>"
+    # a marked column names the callback of its kind; Taipy calls it for each cell and puts the class on the cell
+    marks = "".join(f"|cell_class_name[{column}]={CELL_CALLBACKS[kind]}" for column, kind in table.cell_kinds)
+    classes = f"{table.class_name} ll-table-one-line" if table.one_line else table.class_name
+    inner = f"<|{{{table.var}}}|table|show_all{height}|class_name={classes}{marks}|>"
     if table.render_var:
         # the `table` control ignores `render`, so a no-data table is hidden by a `part` wrapper
         return f"<|part|render={{{table.render_var}}}|\n{inner}\n|>"
@@ -465,7 +549,8 @@ def _build_element(element: Element) -> str:
         # a Taipy content provider (an iframe): it renders the bound `RawHtml` markup VERBATIM — the only path that
         # escapes the Markdown->JSX host-tag whitelist (a raw `<svg>` in `Prose` is dropped). The content part does not
         # auto-size, so the iframe height is fixed to the content's own pixel height.
-        return f"<|part|content={{{element.var}}}|height={element.height}|>"
+        height = f"{{{element.height_var}}}" if element.height_var else element.height
+        return f"<|part|content={{{element.var}}}|height={height}|>"
     if isinstance(element, Button):
         return _build_button(element)
     if isinstance(element, Control):
@@ -478,6 +563,8 @@ def _build_element(element: Element) -> str:
         if render:
             return f"<|part{render}|\n{markup}\n|>"
         return markup
+    if isinstance(element, Expandable):
+        return _build_expandable(element)
     return _build_section(element)
 
 
@@ -494,6 +581,45 @@ def _build_section(section: Section) -> str:
     return "\n".join(parts)
 
 
+def _build_expandable(panel: Expandable) -> str:
+    """A Taipy `expandable` block: the title is its toggle, and the items are inside it (the v1 form)."""
+    parts = [f"<|{escape_label(panel.title)}|expandable|expanded={panel.expanded}|class_name=ll-expandable|", ""]
+    parts += _build_elements(panel.items)
+    parts.append("|>")
+    return "\n".join(parts)
+
+
+def _build_stat_card(card: StatCard) -> str:
+    """One card of the stats bar, in the v1 form: the label with the info icon, the value as a level-3 heading (the
+    stylesheet sizes it), and the detail line while it is not empty."""
+    lines = [
+        "<|part|class_name=ll-stat-card|",
+        "<|part|class_name=ll-stat-label|",
+        f"{escape_label(card.label)}{_help_icon(card.help_text)}",
+        "|>",
+        "",
+        f"### <|{{{card.var}}}|text|>",
+    ]
+    if card.detail_var:
+        lines += [
+            "",
+            f"<|part|render={{len({card.detail_var}) > 0}}|class_name=ll-stat-detail|",
+            f"<|{{{card.detail_var}}}|text|>",
+            "|>",
+        ]
+    lines.append("|>")
+    return "\n".join(lines)
+
+
+def _build_stats_bar(stats: Sequence[StatCard]) -> str:
+    """The stats bar: a row of cards (the v1 `ll-stats-bar`)."""
+    parts = ["<|part|class_name=ll-stats-bar|", ""]
+    for card in stats:
+        parts += [_build_stat_card(card), ""]
+    parts.append("|>")
+    return "\n".join(parts)
+
+
 def _build_notice() -> str:
     """The shared action-outcome notice, rendered at the foot of every page (S02) and hidden when empty
     (A-SPEC-07). `on_navigate` clears it before each page's refresh (S11), so it never follows the operator."""
@@ -504,25 +630,30 @@ def _build_notice() -> str:
 
 
 def build_page(cfg: PageConfig) -> str:
-    """The page Markdown: the header, then the `body` elements in order, then the shared action notice. No metrics
-    rail (removed: no cycle-1 page uses one — spec S12 / A-SPEC-09)."""
+    """The page Markdown: the header, the stats bar of a page that has one, then the `body` elements in order, then
+    the shared action notice. No metrics rail (removed: no cycle-1 page uses one — spec S12 / A-SPEC-09)."""
     parts = [build_header_from_config(cfg), ""]
+    if cfg.stats:
+        parts += [_build_stats_bar(cfg.stats), ""]
     parts += _build_elements(cfg.body)
     parts.append(_build_notice())
     return "\n".join(parts)
 
 
-def _iter_elements(elements: Sequence[Element]) -> Iterator[Element]:
+def iter_elements(elements: Sequence[Element]) -> Iterator[Element]:
+    """Each element of a page body in the order of the page: a `Section` or an `Expandable` comes before the
+    elements inside it. It is the one walker of a page body: the controls, the actions, the text proof of `shell`
+    and the guards of the tests read the body through it."""
     for element in elements:
         yield element
-        if isinstance(element, Section):
-            yield from _iter_elements(element.items)
+        if isinstance(element, Section | Expandable):
+            yield from iter_elements(element.items)
 
 
 def iter_controls(cfg: PageConfig) -> Iterator[Control]:
     """Every `Control` the page declares, in the body (inside any `Section`) and in `sidebar_widgets`. `shell`
     builds the `on_change` dispatch map and the unique-variable check from this (spec S03 / C06)."""
-    for element in _iter_elements(cfg.body):
+    for element in iter_elements(cfg.body):
         if isinstance(element, Control):
             yield element
     yield from cfg.sidebar_widgets
@@ -549,7 +680,7 @@ def action_names(cfg: PageConfig) -> tuple[str, ...]:
     """The distinct `on_action` names of every `Button` the page declares, in first-seen order. The page's `ACTIONS`
     derive from this, so the two never drift (spec S07c)."""
     seen: dict[str, None] = {}
-    for element in _iter_elements(cfg.body):
+    for element in iter_elements(cfg.body):
         if isinstance(element, Button):
             seen.setdefault(element.action, None)
     return tuple(seen)

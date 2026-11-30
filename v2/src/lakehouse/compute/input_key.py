@@ -156,6 +156,10 @@ SPADL_CODE_MODULES: Final[tuple[str, ...]] = (
     "lakehouse.compute.control",
     "lakehouse.ids.keys",
     "lakehouse.ids.native",
+    # the idsse step renames the bronze columns by the parser's field table and naming rule (telemetry spec A4)
+    "lakehouse.parsers.idsse_fields",
+    "lakehouse.parsers.xmlmap",
+    "lakehouse.exact",  # on the value path of xmlmap
 )
 
 #: Modules (an entry covers its submodules) a compute step may import that never shape output values.
@@ -163,13 +167,16 @@ _INFRA_REASONS: Final[Mapping[str, str]] = {
     "lakehouse.compute.base": "the per-match write loop, skip/visibility plumbing and outcome counts",
     "lakehouse.compute.input_key": "the key itself; a change re-keys every match by construction",
     "lakehouse.compute.reads": "the declared-read type; the SQL texts live in the digested modules",
+    "lakehouse.compute.recorder": "times and counts a visit; it never shapes an output value",
     "lakehouse.compute.backend": "reads the backend flag; the flag is in the key's library part",
+    "lakehouse.compute.tuning": "wave and chunk sizes; tests prove that they never change a value",
     "lakehouse.bronze": "bronze writers and schemas: persist rows, never compute them",
     "lakehouse.catalog": "catalog connections and publishes",
     "lakehouse.logging": "structured logs",
     "lakehouse.hashing": "content hashes for audit columns",
     "lakehouse.runs._common": "the error sink and control-error types",
     "lakehouse.config.model": "run configuration (caps, compute budget)",
+    "lakehouse.errors": "exception types; they never shape a value",
 }
 INFRA_MODULES: Final[frozenset[str]] = frozenset(_INFRA_REASONS)
 
@@ -184,6 +191,7 @@ TRACKING_LIBRARIES: Final[tuple[str, ...]] = (
     "pyarrow",
     "duckdb",
     "xxhash",  # the surrogate keys (`lakehouse.ids.keys`) the SPADL steps resolve canonical keys from
+    "defusedxml",  # `lakehouse.exact` reads XML text with it; `exact` is on the idsse SPADL path through `xmlmap`
 )
 
 _SUMS_SQL: Final = (

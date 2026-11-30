@@ -226,6 +226,9 @@ so the Space boots into `RUNTIME_ERROR`, which is its expected state. HF Jobs is
 
 Deploy or update the Job image:
 
+- Before the upload, record the catalog version of the lake: the `current_seq` that `lakehouse verify` prints (it is
+  the `seq` of the lake's `catalog/CURRENT` object). It is the restore point if the release must be rolled back; see
+  "Rollback of this release".
 - Stage: `README.md` from `deploy/job/README.md`, `Dockerfile` from `deploy/job/Dockerfile`, plus `pyproject.toml`,
   `uv.lock`, `src/`, `dbt/`, `tests/` and `scripts/`. Exclude `__pycache__`, the caches and
   `dbt/{target,logs,dbt_packages}`.
@@ -234,6 +237,12 @@ Deploy or update the Job image:
 - Upload with `HfApi().upload_folder(repo_id="karstenskyt/jobs", repo_type="space", folder_path=<stage>,
   delete_patterns=["**"])`. Poll `HfApi().get_space_runtime("karstenskyt/jobs").stage`: `RUNTIME_ERROR` means the
   image built; `CONFIG_ERROR` or `BUILD_ERROR` means it failed.
+- The upload is not one commit. For a tree of this size `upload_folder` makes two or three commits, minutes apart
+  (2026-11-26, the test image: 15:27:30Z, 15:31:12Z and 15:31:14Z), and HF builds the image after each. Between the
+  first commit and the last, the image holds a part of the tree: the Space then reported `RUNTIME_ERROR` with an
+  import error of the new `cli.py`. A job that starts in that time can get that image. So upload when no job is
+  live and none is due soon, start the poll only after the upload call returns, and read the error message of the
+  runtime: the built image stops with "no lake root configured", not with a traceback.
 - The scheduled job reads the image at run time, so a code redeploy needs no change to the job.
 
 Job environment (variables, not secrets):
@@ -284,9 +293,13 @@ job:
      sh -c "python -m lakehouse.mask -- lakehouse run --trigger schedule"
    ```
 
-   `hf jobs run` and `hf jobs scheduled run` (huggingface_hub 2.3.0) have no `--dry-run`. An unknown option before
-   the image is taken as the image name: `hf jobs run --dry-run …` starts a real job that fails with "Invalid image
-   name … docker.io/--dry-run". Check the resolved configuration with `inspect_scheduled_job` (step 5) instead.
+   Run the `hf` CLI of the v2 environment (`uv run hf …`, huggingface_hub 2.3.0). Its `hf jobs run` and
+   `hf jobs scheduled run` have `--dry-run`: the CLI prints the resolved configuration, with each secret as `***`,
+   and submits nothing ("(dry run) Job not submitted."). An older `hf` on the `PATH` has no such option (1.7.1 was
+   seen on the Windows machine). It takes an unknown option before the image as the image name:
+   `hf jobs run --dry-run …` then starts a real job that fails with "Invalid image name … docker.io/--dry-run". So
+   read `hf --version` before a dry run. After the create, check the resolved configuration with
+   `inspect_scheduled_job` (step 5).
 2. Note the new id. Resume it (`HfApi().resume_scheduled_job(...)`) only after step 5.
 3. Point the ops variable at it:
    `HfApi().add_space_variable("karstenskyt/ops", "LAKEHOUSE_HF_SCHEDULED_JOB_ID", "<new id>")`.
@@ -358,19 +371,204 @@ and a later run continues (resume across nights). The `compute` block of the sav
 |---|---|---|
 | `compute.budget_seconds` | 21300 | The run's time budget, counted from the run's start: the job `--timeout` (21600) minus the startup allowance. |
 | `compute.startup_allowance_seconds` | 300 | Job start to run start (measured 14-17 s on `cpu-basic`; the margin covers a cold image pull, which is not measured). `budget + startup_allowance` must stay within the job `--timeout` (21600). |
-| `compute.finish_reserve_seconds` | 450 | Time kept for the work after the compute: the dbt builds, maintenance, cleanup, a publish and the run-end commit (measured: a 34 s tail + `maintenance.merge_budget_seconds` 300 + one publish 6.3 s, x1.3). Raise it with the merge budget. |
-| `compute.layer2_reserve_seconds` | 7200 | Time layer 1 leaves for layer 2 (line_breaking), so both progress every night. It buys about 150 new line_breaking matches at the measured 46-52 s median, less the skip checks of done matches (median 7.9 s each on `cpu-basic`; 900 done matches take about 2 h of it). Layer 1 costs about 1.6-2.7 s per new match. |
-| `compute.worst_match_seconds` | 105 | The worst single-match compute time (line_breaking 83.3 s on `cpu-basic`, x1.25). No match starts later than this before the hard deadline. |
-| `compute.check_every_frames` | 500 | How often a scorer checks for a stop inside a match. |
+| `compute.finish_reserve_seconds` | 500 | Time kept for the work after the compute: the dbt builds, maintenance, cleanup, a publish and the run-end commit. It also holds the part of a match visit that a stop cannot interrupt: the key check and the frame build (measured: a 34 s tail + `maintenance.merge_budget_seconds` 300 + one publish 6.3 s + the largest check and frame build of a tracking visit 43.1 s, x1.3, rounded up to 50). Raise it with the merge budget. |
+| `compute.layer2_reserve_seconds` | 7200 | Time layer 1 leaves for layer 2 (line_breaking), so both progress every night. Layer 2 can start new matches for about 5,250 s of it (7200 less `worst_match_seconds`): about 220 new line_breaking matches at the measured 23.8 s median, less the skip checks of done matches (median 6.3 s each on `cpu-basic`; the 91 done matches took 446.5 s to 578.8 s in a run). A new match costs layer 1 about 1.6 to 2.7 s for SPADL. A new tracking match also costs one visit of the tracking group: a median of 258 s (skillcorner), 818 s (idsse) or 1,029 s (gradientsports). |
+| `compute.worst_match_seconds` | 1950 | The worst time of one match visit. The tracking group sets it: one visit builds the frame and runs pitch_control and shape_graphs (the slowest visit on `cpu-basic` took 1,539.7 s, a gradientsports match; x1.25, rounded up to 50). No match starts later than this before the hard deadline. One value serves both layers, so line_breaking (slowest match 37.6 s) also starts no match in the last 1,950 s before its hard deadline. |
+| `compute.check_every_frames` | 500 | Not read since 2026-11-25. A scorer checks for a stop between its waves (pitch_control) or its chunks (shape_graphs); `compute/tuning.py` holds those sizes. The key stays, so a saved config still loads. |
 
 Hard deadline = budget − finish_reserve (layer 1 also subtracts layer2_reserve); soft deadline = hard − worst_match.
 A match not reached is deferred (a `compute_deferred` warning, not a failure); the next run continues it. The
-defaults are the HF `cpu-basic` calibration of 2026-11-24 (perf plan Task 11 Step 3). In-run checkpoint publishes
-took about 2 % of the compute window, so the checkpoint defaults stay. Change a value with
-`lakehouse config set compute.<field> <n>`.
+defaults are the HF `cpu-basic` calibration of 2026-11-24 (perf plan Task 11 Step 3). `finish_reserve_seconds` and
+`worst_match_seconds` are from the calibration of 2026-11-28 (telemetry plan Task 27 Step 8), after pitch_control and
+shape_graphs came back to the default run; ADR-017 has the measurements. In-run checkpoint publishes took about 2 %
+of the compute window, so the checkpoint defaults stay. Change a value with
+`lakehouse config set compute.<field> <n>`. A lake keeps the values of its saved config: a new default does not
+change them. A lake that was saved before 2026-11-28 holds 450 and 105 until an operator sets the two values (on HF
+with a one-off job on the Job image, as in "Job image and scheduled job" above).
 
 **Rollback order.** `Settings` forbids unknown keys, so code older than ADR-017 cannot load a config that holds a
 `compute.*` key. To roll back, first restore the config without the `compute` block, then redeploy the older image.
+
+### The budget and the job's own limit (2026-11-25)
+
+HF Jobs gives a job its time limit in `HF_JOB_TIMEOUT`, in whole seconds. A run reads it at its start and compares
+it with `compute.budget_seconds` plus `compute.startup_allowance_seconds`:
+
+- No limit is given (a local run): no check, and nothing is recorded.
+- The budget fits: no change.
+- The budget does not fit: the run uses the limit less the startup allowance as its budget. The deadlines of each
+  layer follow the smaller budget. The run records one `compute_budget` warning with both values. With no time left,
+  the compute starts no match and reports the matches as deferred.
+- The value is not a whole number of seconds: one `compute_budget` warning, and the run keeps its configured budget.
+
+A run that reads a limit writes one log line, `"compute budget"`, with `limit_seconds`,
+`configured_budget_seconds` and `budget_seconds` (the budget in force). To check a scheduled run, read that line in
+its log. A `compute_budget` warning means that the saved budget and the job's `--timeout` do not agree: set one of
+the two.
+
+## Calc-layer telemetry and the AI/ML Workflows page (ADR-019, 2026-11-25)
+
+A run records what each step of the calc layer did, and the AI/ML Workflows page reads it. No setting turns it on or
+off.
+
+**What a run writes.** Three append-only tables in the catalog, beside the run history:
+
+| Table | One row for |
+|---|---|
+| `ops_card_matches` | each card of each match that the run visited: outcome, rows, the four time parts, the error type |
+| `ops_card_counts` | each item count of a visit: card, kind (`input`, `excluded`, `rejected`, `warning`), reason, items |
+| `ops_card_runs` | each finished card unit of the run: a card's part of a step run, or one dbt model build, with the platform, the instance type, the processor, the version and the rate |
+
+The run writes the rows before each catalog publish and after the last build. The run-end maintenance merges their
+small files with those of the other tables. Two gold views read them: `fct_workflow_matches` and
+`fct_workflow_runs`. A row holds keys, counts, names and times, and no data value. The tables and the page are
+operator-only.
+
+**How a run finds its platform.** The run names where it executes: `platform` (`local` or `hf_jobs`) and
+`instance_type` (the HF Jobs flavour). It reads them in this order:
+
+1. The markers that HF Jobs sets in every job: `HF_JOB_ID` (the run is on `hf_jobs`) and `HF_JOB_FLAVOR` (the
+   instance type). So the scheduled job needs no key for this.
+2. With no marker, the two keys that an operator can set: `LAKEHOUSE_EXECUTION_CONTEXT` (`local` or `hf_job`) and
+   `LAKEHOUSE_HF_FLAVOUR`.
+3. With neither: `local`, as a default. The page shows `local (default)`.
+
+The run also records the processor (architecture, model name, operating system type) and the number of CPUs that the
+process may use (`CPU_CORES` on HF Jobs). The Monitoring page prices a run with the rate of its platform and
+instance type (`RATES_USD_PER_HOUR` in `observability.py`, dated by `RATE_TABLE_DATE`). The Workflows page gives
+each compute card its share: the same rate times the card's process time. An instance type that the rate table does
+not hold gives a cost error on the Monitoring page and "unknown instance type" on the Workflows page: add the rate
+to the table.
+
+**Warnings of this part.** Each is a row of `ops_errors` with the severity `warning`. None fails a run.
+
+| Kind | Meaning | What to do |
+|---|---|---|
+| `quality_limit` | A compute card passed a limit that it declares: a rejected share, the median check time of a current match, or the median process time of a written match. The message names the card, the measure, the value and the limit. | Open the card on the Workflows page. "What changed" names a change of code, library, backend or machine. The limits are in `cards/slice.py`, each with its measurement. |
+| `telemetry_failed` | The run could not store its card rows, could not write a per-run object (`log` or `steps`), or could not finish its limit check. The message names the object and the cause. The results of the run are stored. | Read the cause. The next write tries again, so one warning with a later good run needs no action. |
+| `compute_budget` | See "The budget and the job's own limit" above. | Set the budget or the job `--timeout`. |
+
+**A run that was killed.** A killed job leaves the rows of its published visits and no `ops_card_runs` row for its
+last step. The Workflows page and the Runs page show such a run as `running` while its lease is live (at most 10
+minutes plus the 2-minute takeover grace) and as `interrupted` after that. The next run does the lost work again.
+
+**Library warnings that a card counts.** The page shows the class and the count of the warnings that a library
+raised in a card's work, never the text. These are the classes seen on the Mac lake on 2026-11-26 (264 matches).
+None of them needs an action.
+
+| Card | Class | Text of the warning | Meaning |
+|---|---|---|---|
+| `shape_graphs` | `UserWarning` | "Delaunay triangulation failed (likely collinear points)" | The middle players of a team-frame are on one line, and the library splits them by its fallback rule. The team-frame keeps the source `ok`. About 0.8 % of the Gradient Sports team-frames (63 of its 64 matches); rare for the other providers (74 warnings in 8 matches). |
+| `pitch_control` | `PlausibilityWarning` | "Plausibility guard: NaN'd N frame(s) with speed > 40.0 m/s ..." | The velocity guard of the library removed implausible speeds. One for each match. |
+| `pitch_control`, `shape_graphs`, `line_breaking` | `GoalkeeperClampWarning` | "gk position clamp: ... keeper unit(s) show a hard ceiling ..." | Gradient Sports holds a goalkeeper inside a zone of 27.5 m. One for a match, in 62 of the 64 matches of that provider. |
+| `pitch_control`, `shape_graphs`, `line_breaking` | `UserWarning` | "skillcorner.convert_to_frames: N row(s) off-pitch beyond the S1 tolerance ..." | A few positions of a SkillCorner match are outside the pitch (20 to 25 rows in 6 of 98 matches). |
+| `line_breaking` | `FutureWarning` | "The behavior of DataFrame concatenation with empty or all-NA entries is deprecated ..." | A pandas notice inside the library (2 matches). |
+| `spadl_actions:skillcorner` | `DeprecationWarning` | "Bitwise inversion '~' on bool is deprecated ..." | A Python notice inside the library, about 1000 for a match. The values are right. |
+| `spadl_actions:statsbomb`, `spadl_actions:idsse` | `UserWarning` | "... unrecognized event types dropped: {...}" | The converter's own report of the events that the card counts as `rejected` / `unrecognized_event`. StatsBomb also has one "Inferred xy_fidelity_version" line for a match. |
+
+To read the text of a warning again, convert or score one match with `warnings.simplefilter("always")` in a
+read-only session (`CatalogReader`); a run does not store the text.
+
+**Times on every page are UTC** (telemetry spec O9, 2026-11-28). Each page, each selector label and the public page
+convert a time to UTC and write `UTC` after it (`lakehouse.formats.utc_text`): the Runs, Monitoring, Settings,
+Schedule, Review and Workflows pages alike. Before this release the other pages printed the wall time of the machine
+with no zone. A duration and a cost have one form too (`duration_text`, `usd_text`).
+
+## The web process and its catalog reader (telemetry spec O15, 2026-11-28)
+
+The web process has one catalog reader for all its page services. The entry point builds it, and every page read
+goes through it.
+
+**One attachment of the current version.** A read reads `CURRENT` first. The reader attaches a version once and
+keeps that attachment for the later reads of that version. It attaches again only when `CURRENT` names a new version,
+or after a read that raised a DuckDB error (the reader does not keep an attachment that may be damaged). The instance
+has the caps of a reader: 4 threads and 3 GB. While the version changes, the old instance lives until the reads that
+use it end, so the worst case is two instances of 3 GB each.
+
+**The private folder.** Each attachment has a folder of its own in the temporary folder of the process
+(`lakehouse-reader-*`). It holds the spill of an encrypted lake (the spill is encrypted), and in HF the local copy of
+the version. The reader removes the folder when it closes the attachment.
+
+| A stop of the web process | What happens |
+|---|---|
+| a normal end of the server call | the entry point closes the reader; the folder is gone |
+| SIGTERM (a restart of the Space; `launchctl` on the Mac) | the same: SIGTERM is a normal stop of the server call |
+| SIGKILL, a loss of power, the end of a Windows console | the folder stays; no code removes the folder of another process |
+
+**The serving model.** The web process serves its requests as greenlets on one OS thread (the `gevent` mode of
+Taipy; `tests/unit/test_taipy_shape.py` holds it). A read blocks the other requests for its time, and an attach of a
+new version blocks them for the time of the attach. The exception is a read that sleeps: in this mode `time.sleep`
+lets another greenlet run, and the code sleeps in a retry (a torn `CURRENT`, a transient HTTP error). So two reads can
+overlap, and the reader waits for its lock with a try and a short sleep: a blocking wait for a lock that a sleeping
+greenlet holds would stop the one thread.
+
+**SIGTERM.** A Python signal handler runs in the greenlet that runs at that moment. The handler of the web process
+raises nothing there: it hands the stop to the main greenlet through the loop. (engineio catches an exception of a
+socket event handler with a bare `except:`, so a stop raised in such a greenlet was lost, and the server went on.)
+
+**No browser.** Taipy opens a browser when its server starts, by default. The web process turns that off
+(`run_browser=False`). Before this release the web process called `webbrowser.open("http://localhost:7860")` at each
+start; where the process runs in a session with a desktop, that opens a tab.
+
+### Rollback of this release (rehearsed on the Mac, 2026-11-26)
+
+**A redeploy of the older code alone is not a rollback of this release.** The release adds the column
+`cross_native` to the table `spadl_actions`. The table writer admits additive changes only (`bronze/evolve.py`), so
+the older code cannot write that table after the first SPADL write of the new code. Each SPADL visit of the older
+code then fails with `IntegrityError: the write no longer carries column cross_native of spadl_actions`, and each
+run ends `failed` (rehearsal: 68 of 68 visits). The rest of an older run is not affected, and the older web app
+renders the Monitoring, Runs and Workflows pages on a lake that the new code wrote. The rule is general: a release
+that adds a column to a table cannot be rolled back by a redeploy alone.
+
+**Before the deploy, record the catalog version.** Run `lakehouse verify` and keep its `current_seq`. It is the
+version that a rollback restores.
+
+**To roll back while that version is kept** (`retention.version_days`, 7 days by default, counted from the time
+the version was written):
+
+1. Stop the writers. HF: the owner suspends the scheduled job and pauses the ops Space. Local: unload the schedule
+   and stop the web app.
+2. Redeploy the older Job image and the older Space code (HF), or put the older code and its environment back
+   (local). The saved config needs no change: this release adds no settings key.
+3. With the older code, run `lakehouse restore --to <the recorded current_seq>`. Its result names the versions that
+   it removed (`dropped_seqs`).
+4. With the older code, list the files that only the removed versions hold, and check the list:
+   `lakehouse sweep --dry-run --list-file <file>`. Then delete them: `lakehouse sweep --allow-large --expect <file>`.
+   This step is needed after this release: the new code writes the actions of every match again and the rows of
+   the two scorers, so the orphans are more than 10 % of the data files. Without it each run stops at the 10 % guard
+   of its cleanup, changes nothing and ends `failed` ("the sweep would delete N of M objects ...").
+5. Run the older code once and read its result: `ok`.
+6. Start the writers again.
+
+On the HF lake the owner launches steps 3 and 4 as HF Jobs with the gateway key (`restore`, `sweep --dry-run` and
+`sweep --allow-large` write or list catalog-control objects; see "Job image and scheduled job").
+
+**What the restore removes.** `CURRENT` points at a copy of the recorded version. Every result that the new code
+wrote is gone from the catalog: the actions of silly-kicks 4.145.0, the pitch control and team shape rows of the
+default run, the three telemetry tables, and the run history after the recorded version. A match that arrived
+after the recorded version is fetched again by the next run. The per-run objects of the removed runs stay in
+storage. A restore does not change the saved config.
+
+**After the recorded version is no longer kept**, a restore is not possible. The lake is then rebuilt from a clean
+slate with the older code, by the steps of "Bronze schema rebuild", or the new code is corrected and deployed
+again. v2 lakes are not migrated in place.
+
+**After a rollback** the older code prices an HF run as a local run again (0 USD), as it did before this release.
+
+The rehearsal (two small lakes on the Mac; statsbomb, wyscout, idsse and skillcorner; 68 matches, 2 with tracking):
+
+| Step | Result |
+|---|---|
+| The older code runs on a lake that the new code built, with no other step | `failed`: 68 of 68 SPADL visits, `IntegrityError` (`cross_native`) |
+| The older web app on that lake | Monitoring, Runs and Workflows render |
+| The older code builds a lake; the new code runs on it | `ok` (the upgrade) |
+| The older code restores the version from before the upgrade | `ok`; three versions removed |
+| The older code runs, with no sweep | `failed` at the 10 % guard (97 of 635 objects); nothing changed |
+| `sweep --dry-run`, then `sweep --allow-large --expect` | 135 files deleted (654 to 519 data files) |
+| The older code runs twice | `ok`, `ok` |
+| The new code runs again with one more match in the filter | `ok`, 1 match added |
+| The older code restores the version from before that run; the two sweep commands | `ok`; 103 files deleted |
+| The older code runs twice | `ok` with 1 match added (it fetches the match again), then `ok` |
 
 ## Run-end file merge and the open-file limit (T12, 2026-11-01)
 

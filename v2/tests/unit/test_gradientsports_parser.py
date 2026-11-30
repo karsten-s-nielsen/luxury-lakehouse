@@ -177,9 +177,11 @@ def test_more_than_one_ball_fails() -> None:
 
 def test_events_and_their_objects(parsed: ParsedMatch) -> None:
     events, objects = parsed.tables[EVENTS], parsed.tables[EVENT_OBJECTS]
-    assert events.num_rows == 3
-    assert _column(events, "event_index") == [0, 1, 2]
-    assert objects.num_rows == 3 * 4 + 2  # 4 players per event, and a ball in 2 of the 3 events
+    # One event in each of the periods 1, 2 and 3, each after the kickoff game event of its period: the silly-kicks
+    # converter times an action from that kickoff (ADR-133; the fixture README).
+    assert events.num_rows == 6
+    assert _column(events, "event_index") == [0, 1, 2, 3, 4, 5]
+    assert objects.num_rows == 6 * 4 + 5  # 4 players per event, and a ball in 5 of the 6 events
     first = [r for r in objects.to_pylist() if r["event_index"] == 0]
     assert {r["object_kind"] for r in first} == {"home", "away", "ball"}
     keeper = next(r for r in first if r["player_id"] == 8001)

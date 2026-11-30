@@ -1,13 +1,9 @@
 """The pitch-control compute backend (perf spec §7.1, lever N).
 
-silly-kicks runs its Spearman TTI and influence kernels compiled with numba when numba imports, and falls back to a
-numpy broadcast path when it does not (`silly_kicks/tracking/pitch_control/_spearman.py:23-28`). The fallback is
-silent, so the lakehouse checks the backend itself: a test fails when numba is not active in the run environment, and
-the run logs the backend once per compute phase.
-
-This module is the ONE place that reads the private flag `_spearman._HAS_NUMBA` (pinned to silly-kicks 4.139.1). A
-public silly-kicks accessor would replace it (handoff `D:\\Development\\_handoffs\\2026-11-06-sk-tracking-batch-gaps-
-handoff.md`, item 1).
+silly-kicks runs its kernels compiled with numba. A consumer can force a kernel family to the numpy path with
+`SILLY_KICKS_<FAMILY>_FORCE_NUMPY=1`; a missing numba raises `NumbaUnavailableError`, and never falls back in
+silence. The lakehouse reads the backend through the public `silly_kicks.backends` (silly-kicks 4.145.0): a test fails
+when numba is not active in the run environment, and the run logs the whole backend report once per compute phase.
 
 The numpy and numba paths use a different floating-point operation order, so they are not bit-identical: switching
 backend is a *backend change* (spec §4), gated by `BACKEND_TOLERANCE` on `control_fraction`.
@@ -17,16 +13,27 @@ from __future__ import annotations
 
 from typing import Final
 
-from silly_kicks.tracking.pitch_control import (  # pyright: ignore[reportMissingTypeStubs]
-    _spearman,  # pyright: ignore[reportPrivateUsage] - the backend flag; pinned silly-kicks 4.139.1
+from silly_kicks.backends import (  # pyright: ignore[reportMissingTypeStubs]
+    NumbaUnavailableError,
+    active_backend,
+    backend_report,
 )
 
-__all__ = ["BACKEND_TOLERANCE", "numba_active"]
+__all__ = ["BACKEND_TOLERANCE", "NumbaUnavailableError", "backend_report", "numba_active", "pitch_control_backend"]
 
 #: The largest accepted absolute difference of `control_fraction` between the numba and numpy backends (spec §7.1).
 BACKEND_TOLERANCE: Final[float] = 1e-9
 
+#: The silly-kicks kernel family of the pitch-control scorer.
+_FAMILY: Final = "PITCH_CONTROL"
+
+
+def pitch_control_backend() -> str:
+    """The backend of the pitch-control kernels: `"numba"`, or `"numpy"` when it is forced. A missing numba raises
+    `NumbaUnavailableError`; the lakehouse lets it propagate (fail loud)."""
+    return str(active_backend(_FAMILY))
+
 
 def numba_active() -> bool:
-    """True when silly-kicks runs its pitch-control kernels compiled with numba (not the numpy fallback)."""
-    return bool(_spearman._HAS_NUMBA)  # pyright: ignore[reportPrivateUsage]
+    """True when silly-kicks runs its pitch-control kernels compiled with numba (not the forced numpy path)."""
+    return pitch_control_backend() == "numba"

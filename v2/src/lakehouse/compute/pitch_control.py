@@ -1,9 +1,11 @@
-"""pitch_control compute (spec D3/D8; plan Task 4; perf spec §7.3): the PURE pitch-control scorer.
+"""pitch_control compute (spec D3/D8; plan Task 4; perf spec §7.3; telemetry spec A6): the PURE pitch-control scorer.
 
-`pitch_control_values()` derives velocity via the silly-kicks preprocess seam and scores each frame with
-`compute_pitch_control` (Spearman). The per-frame summary — each team's mean controlled-area fraction over the pitch —
-is the `pitch_control_values` bronze row, keyed per `(canonical_match_key, period, frame, canonical_team_key)`. The
-layer-2 mart aggregates it to the per-player grain (spec D-open-1). `home_and_away()` is the pure home/away rule.
+`pitch_control_values()` derives velocity via the silly-kicks preprocess seam, builds the frame index of the match
+once, and scores the frames in waves of batched requests (Spearman). The values are those of one
+`compute_pitch_control` call per frame, bit for bit. The per-frame summary — each team's mean controlled-area fraction
+over the pitch — is the `pitch_control_values` bronze row, keyed per `(canonical_match_key, period, frame,
+canonical_team_key)`. The layer-2 mart aggregates it to the per-player grain (spec D-open-1). `home_and_away()` is the
+pure home/away rule.
 
 This module holds only output logic (no catalog, no bronze write): it is digested into the compute input key
 (`input_key.TRACKING_CODE_MODULES`), so any change here re-computes. The per-match driver that reads the catalog and
@@ -14,14 +16,15 @@ writes bronze is `tracking_steps.TRACKING_FRAME_METRICS`.
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import pyarrow as pa
 from silly_kicks.tracking.pitch_control import (  # pyright: ignore[reportMissingTypeStubs]
     SpearmanParams,
-    compute_pitch_control,
+    build_pitch_control_index,
+    compute_pitch_control_batch_from_index,
 )
 from silly_kicks.tracking.preprocess import (  # pyright: ignore[reportMissingTypeStubs]
     PreprocessConfig,
@@ -30,6 +33,7 @@ from silly_kicks.tracking.preprocess import (  # pyright: ignore[reportMissingTy
 )
 
 from lakehouse.compute.control import ComputeAbandoned
+from lakehouse.compute.recorder import NO_VISIT, Visit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,6 +50,8 @@ PITCH_CONTROL_SCHEMA: pa.Schema = pa.schema(
         pa.field("control_fraction", pa.float64()),
     ]
 )
+#: The card of this compute in the item counts (telemetry spec B4).
+_CARD: Final = "pitch_control"
 
 
 def pitch_control_values(
@@ -53,35 +59,64 @@ def pitch_control_values(
     *,
     home_team_id: int,
     away_team_id: int,
+    wave_frames: int,
+    max_frames_per_chunk: int,
     params: SpearmanParams | None = None,
     should_stop: Callable[[], bool] | None = None,
-    check_every: int = 500,
+    visit: Visit = NO_VISIT,
 ) -> pa.Table:
     """Score pitch control per frame and return the `pitch_control_values` rows (PURE; no catalog, no bronze write).
 
     `frame` is one match's canonical `TRACKING_FRAMES_COLUMNS` (from `build_match_frame`). Velocity is derived here via
-    the silly-kicks preprocess seam. For each frame, `compute_pitch_control` gives the home team's control surface;
-    the home fraction is its grid mean and the away fraction is its complement (control sums to 1 pointwise). Emits two
-    rows per frame — one per team — at `(canonical_match_key, period, frame, canonical_team_key, control_fraction)`.
+    the silly-kicks preprocess seam. The frame index of the match is built once. Each frame is one request for the
+    home team's control surface; the home fraction is its grid mean and the away fraction is its complement (control
+    sums to 1 pointwise). Emits two rows per frame — one per team — at `(canonical_match_key, period, frame,
+    canonical_team_key, control_fraction)`, in sorted frame order.
 
-    `should_stop` (perf spec §7.5) is called every `check_every` frames, after velocity derivation; when it returns
-    True the scorer raises `ComputeAbandoned` and returns nothing. It never changes the output of a finished call.
+    The requests go to the library in waves of `wave_frames` frames; the library scores a wave in chunks of at most
+    `max_frames_per_chunk` frames. The scorer keeps one number per surface and drops the surfaces of a wave before
+    the next one, so the two sizes bound the memory. They never change a value: each surface depends only on its own
+    frame. The caller gives both (`compute/tuning.py`).
+
+    `should_stop` (perf spec §7.5) is called once before each wave, after velocity derivation; when it returns True
+    the scorer raises `ComputeAbandoned` and returns nothing. It never changes the output of a finished call.
+
+    The number of distinct frames goes to `visit` as the card's `input` count (telemetry spec B4).
     """
+    if wave_frames < 1:
+        raise ValueError(f"wave_frames must be 1 or more, got {wave_frames}")
+    games = frame["game_id"].nunique(dropna=False)
+    if games != 1:
+        # a request names its frame by (game, period, frame); the library scores a request that names no frame as
+        # the uniform surface, in silence
+        raise ValueError(f"pitch_control: the frame holds {games} game ids; the scorer takes one match")
     cfg = PreprocessConfig.default()
     velocity: Any = derive_velocities(smooth_frames(frame, config=cfg), config=cfg)
     match_key = int(velocity["game_id"].iloc[0])
+    index = build_pitch_control_index(velocity)
+    keys: Any = velocity[["period_id", "frame_id"]].drop_duplicates().sort_values(["period_id", "frame_id"])
+    frame_keys = [(int(p), int(f)) for p, f in zip(keys["period_id"], keys["frame_id"], strict=True)]
+    visit.count(_CARD, "input", "", len(frame_keys))
+    home_fractions: list[float] = []
+    for start in range(0, len(frame_keys), wave_frames):
+        if should_stop is not None and should_stop():
+            raise ComputeAbandoned(f"pitch_control: match {match_key} stopped at frame group {start}")
+        requests = [
+            ((match_key, period_id, frame_id), home_team_id, False)
+            for period_id, frame_id in frame_keys[start : start + wave_frames]
+        ]
+        surfaces = compute_pitch_control_batch_from_index(
+            index, requests, params=params, max_frames_per_chunk=max_frames_per_chunk
+        )
+        home_fractions.extend(float(np.mean(surface.surface)) for surface in surfaces)
     periods: list[int] = []
     frames: list[int] = []
     teams: list[int] = []
     fractions: list[float] = []
-    for index, ((period_id, frame_id), grp) in enumerate(velocity.groupby(["period_id", "frame_id"], sort=True)):
-        if should_stop is not None and index % check_every == 0 and should_stop():
-            raise ComputeAbandoned(f"pitch_control: match {match_key} stopped at frame group {index}")
-        surface = compute_pitch_control(grp, attacking_team_id=home_team_id, params=params)
-        home_fraction = float(np.mean(surface.surface))
+    for (period_id, frame_id), home_fraction in zip(frame_keys, home_fractions, strict=True):
         for team, fraction in ((home_team_id, home_fraction), (away_team_id, 1.0 - home_fraction)):
-            periods.append(int(period_id))
-            frames.append(int(frame_id))
+            periods.append(period_id)
+            frames.append(frame_id)
             teams.append(int(team))
             fractions.append(fraction)
     return pa.table(
