@@ -10,10 +10,13 @@ from typing import Any, cast
 from lakehouse.observability import DependencyView, LogRecord, TaskRow
 from lakehouse.runs.run import RunCounts
 from lakehouse.services.runs import RunSummary
+from lakehouse.ui.pages import monitoring
+from lakehouse.ui.pages._monitoring_data import DBT_MODELS_TITLE, STEPS_NOTE
 from lakehouse.ui.shell import Services, anon_viewable, render_for
+from lakehouse.ui.template import Prose, Section, Table
 
 _NOW = datetime(2026, 10, 28, 9, 0, tzinfo=UTC)
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule")
+_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
 
 
 def _services(**overrides: Any) -> Services:
@@ -99,7 +102,11 @@ def test_monitoring_public_no_match_identity() -> None:
     public = render_for("monitoring", services, "public")
     operator = render_for("monitoring", services, "operator")
     assert public == operator  # anon-safe: no gating, the same content for both
-    assert "est. $0.02 at 2026-10-26 rates (process time)" in public  # the dated spend estimate
+    assert "Spend: est. 0.0200 USD at 2026-10-26 rates (process time)" in public  # the dated spend estimate
+    assert "Latest run started 2026-10-28 09:00 UTC." in public  # the one form of a time (spec O9)
+    assert "12.5 s" in public and "12.500s" not in public  # the one form of a duration
+    assert "Steps" in public and "Layer dependencies" in public  # the titles of the two sections
+    assert "**Spend" not in public  # the spend line is a plain paragraph, not a label in bold
     assert "lakehouse.run.write" in public and "bronze" in public  # steps shown
     assert "stg_x" in public and "dim_y" in public  # the silver→gold dependency
     assert "match" not in public.lower()  # no match name or id reaches the view (§6.4)
@@ -137,3 +144,43 @@ def test_run_detail_logs_authenticated_top_n() -> None:
     assert "line 0" in operator and "line 2" in operator
     assert operator.index("line 0") < operator.index("line 2")  # newest first
     assert fake.limit_seen == 200  # the most recent N (default 200)
+
+
+def test_each_title_of_the_monitoring_page_is_a_section_title() -> None:
+    """Spec C9.7: the page wrote "## Steps" and "## Layer dependencies" as Markdown inside its text values. Each is
+    the title of a `Section` now. With no run, the two sections are hidden."""
+    sections = [part for part in monitoring.CONFIG.body if isinstance(part, Section)]
+    assert [(part.subtitle, part.render_var) for part in sections] == [
+        ("Steps", "monitoring_has_run"),
+        ("Layer dependencies", "monitoring_has_run"),
+    ]
+    steps, deps = sections
+    assert [type(item).__name__ for item in steps.items] == ["Prose", "Table"]
+    assert [item.markdown for item in steps.items if isinstance(item, Prose)] == [STEPS_NOTE]
+    assert [getattr(item, "var", "") for item in deps.items] == ["monitoring_deps", "", "monitoring_note"]
+    # the label of the dbt table is the title of a nested section (the owner's 1:B; reviewer A, CALT-AM1-IMPL-A-C1)
+    [dbt] = [item for item in deps.items if isinstance(item, Section)]
+    assert dbt.subtitle == DBT_MODELS_TITLE and [getattr(item, "var", "") for item in dbt.items] == [
+        "monitoring_dbt_rows"
+    ]
+    # the State column of the step table has the marks of a state, as on the Runs and the Workflows page
+    [table] = [item for item in steps.items if isinstance(item, Table)]
+    assert (table.var, table.cell_kinds) == ("monitoring_steps_rows", (("State", "state"),))
+
+
+def test_the_monitoring_texts_are_plain_and_show_lake_text_as_it_is_written() -> None:
+    """The spend line was a paragraph in bold (spec section 20.4, item 7). A cost error, a layer name and a note come
+    from the run object of the lake: the page shows each as it is written (spec O11)."""
+    from types import SimpleNamespace
+
+    rows = [_run_row(cost_usd=None, cost_error="no rate for *cpu_x*")]
+    dep = DependencyView(run_edges=[("bronze", "silver_*x*")], dbt_edges=[], note="built with _dbt_ 1.2 <beta>")
+    state = SimpleNamespace()
+    monitoring.refresh(state, cast("Any", SimpleNamespace(runs=_FakeRuns(_history(), rows=rows, dep=dep))))
+    assert state.monitoring_top == (
+        "Latest run started 2026-10-28 09:00 UTC.\n\nSpend: not available — no rate for \\*cpu\\_x\\*"
+    )
+    assert "Run layers: bronze → silver\\_\\*x\\*" in state.monitoring_deps.splitlines()
+    assert state.monitoring_note == "> built with \\_dbt\\_ 1.2 \\<beta\\>"
+    for name in ("monitoring_top", "monitoring_deps", "monitoring_note"):
+        assert "#" not in getattr(state, name), name

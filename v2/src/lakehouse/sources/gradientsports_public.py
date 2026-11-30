@@ -22,11 +22,12 @@ import io
 import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from html.parser import HTMLParser
 from typing import Final, Literal, Protocol, cast
 from urllib.parse import urlencode
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import HttpStatusError, UnexpectedPayloadError
@@ -161,10 +162,6 @@ class _Match:
     files: dict[str, _Item] = field(default_factory=dict[str, _Item])
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _is_html(body: bytes) -> bool:
     return body[:64].lstrip().lower().startswith(_HTML_START)
 
@@ -183,7 +180,7 @@ class GradientSportsPublicAdapter:
         module: ModuleConfig,
         cache: ListingCache,
         *,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         folder_id: str = FOLDER_ID,
     ) -> None:
         if module.module_id != "gradientsports_public":

@@ -21,8 +21,12 @@ from typing import Any, Final
 import numpy as np
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import pyarrow as pa
-from silly_kicks.tracking._line_breaking import detect_line_breaking  # pyright: ignore[reportMissingTypeStubs]
-from silly_kicks.tracking.utils import link_actions_to_frames  # pyright: ignore[reportMissingTypeStubs]
+from silly_kicks.tracking import (  # pyright: ignore[reportMissingTypeStubs]
+    detect_line_breaking,
+    link_actions_to_frames,
+)
+
+from lakehouse.compute.recorder import NO_VISIT, Visit
 
 __all__ = [
     "COVERAGE_GAP_SECONDS",
@@ -44,6 +48,8 @@ MIN_LINK_RATE: Final = 0.5
 #: A gap between consecutive frames longer than this is a gap in the tracking (no coverage): real tracking runs at
 #: 10-25 fps (0.04-0.1 s per frame), so 1 s is well above a frame step and the 0.2 s link tolerance.
 COVERAGE_GAP_SECONDS: Final = 1.0
+#: The card of this compute in the item counts (telemetry spec B4).
+_CARD: Final = "line_breaking"
 
 
 class TimeBaseError(ValueError):
@@ -70,19 +76,28 @@ LINE_BREAKING_SCHEMA: pa.Schema = pa.schema(
 )
 
 
-def line_breaking_values(actions: pd.DataFrame, frame: pd.DataFrame) -> pa.Table:
+def line_breaking_values(actions: pd.DataFrame, frame: pd.DataFrame, *, visit: Visit = NO_VISIT) -> pa.Table:
     """Label each pass/cross action with its line-breaking result (PURE; no catalog, no bronze write).
 
     `actions` is one match's `fct_actions` rows shaped for the scorer — the silly-kicks action keys (`game_id`,
     `team_id`, `player_id`) taken from the canonical keys, plus `period_id`, `time_seconds`, `action_id` and the SPADL
     coords/type. `frame` is the canonical LTR `TRACKING_FRAMES_COLUMNS`. `detect_line_breaking` aligns actions to
     frames and returns per-action `line_break__ward` / `lines_broken__ward` / `line_breaking_type__ward`.
+
+    The link counts go to `visit` (telemetry spec B4): the actions read, the actions outside the frames' coverage
+    (left out by design) and the covered actions that hold no frame. They are recorded before the two link guards
+    run, so a match that a guard fails still has the counts that say why.
     """
     check_time_base(actions, frame)
     # The guard below decides on coverage; silly-kicks' own raw-rate warning would also fire on a short tracking slice.
     links, _report = link_actions_to_frames(actions, frame, min_link_rate=MIN_LINK_RATE, on_low_coverage="ignore")
-    check_link_rate(actions, frame, links)
-    check_action_keys(actions, frame, links)
+    linked = _linked_rows(actions, links)
+    covered = _covered_rows(actions, frame)
+    visit.count(_CARD, "input", "", len(actions))
+    visit.count(_CARD, "excluded", "outside_frame_coverage", int((~covered).sum()))
+    visit.count(_CARD, "rejected", "unlinked_action", int((covered & ~linked).sum()))
+    check_link_rate(actions, covered, linked)
+    check_action_keys(actions, frame, linked)
     result: Any = detect_line_breaking(actions, frame, links=links)
     return pa.table(
         {
@@ -128,41 +143,57 @@ def _covered(times: Any, frame_times: Any) -> Any:
     return inside
 
 
-def check_link_rate(actions: pd.DataFrame, frame: pd.DataFrame, links: pd.DataFrame) -> None:
-    """The coverage-aware link rate (v1 ADR-040 completeness): per period, of the actions inside the frames'
-    contiguous coverage (`_covered`), at least `MIN_LINK_RATE` must link to a frame. Actions outside it (after a short
-    tracking slice, or in a tracking gap) do not count. Raises `TimeBaseError`."""
+def _linked_rows(actions: pd.DataFrame, links: pd.DataFrame) -> Any:
+    """Per row of `actions`: does its pointer hold a frame? A pointer names its action by `action_row`, the row
+    position of the action in the frame that the linker got. The pointers are in another row order, and an
+    `action_id` is not a key: it can repeat (telemetry spec A5)."""
+    linked = np.zeros(len(actions), dtype=bool)
+    linked[links.loc[links["frame_id"].notna(), "action_row"].to_numpy(dtype="int64")] = True
+    return linked
+
+
+def _covered_rows(actions: pd.DataFrame, frame: pd.DataFrame) -> Any:
+    """Per row of `actions`: is its time inside the contiguous frame coverage of its period (`_covered`)? An action
+    of a period that has no frame is not covered."""
+    covered = np.zeros(len(actions), dtype=bool)
     if len(actions) == 0 or len(frame) == 0:
-        return
-    linked = set(links.loc[links["frame_id"].notna(), "action_id"].astype("int64"))
-    frame_times: Any = dict(iter(frame.groupby("period_id")["time_seconds"]))
-    for key, rows in actions.groupby("period_id"):
+        return covered
+    times = actions["time_seconds"].to_numpy(dtype="float64")
+    action_rows: Any = actions.groupby("period_id").indices  # the row positions of each period's actions
+    for key, frame_times in frame.groupby("period_id")["time_seconds"]:
+        rows = action_rows.get(key)
+        if rows is not None:
+            covered[rows] = _covered(times[rows], frame_times.to_numpy(dtype="float64"))
+    return covered
+
+
+def check_link_rate(actions: pd.DataFrame, covered: Any, linked: Any) -> None:
+    """The coverage-aware link rate (v1 ADR-040 completeness): per period, of the actions inside the frames'
+    contiguous coverage (`covered`, from `_covered_rows`), at least `MIN_LINK_RATE` must hold a frame (`linked`, from
+    `_linked_rows`). Actions outside the coverage (after a short tracking slice, or in a tracking gap) do not count.
+    Raises `TimeBaseError`."""
+    inside: Any = pd.DataFrame({"period_id": actions["period_id"].to_numpy()[covered], "linked": linked[covered]})
+    for key, hold_a_frame in inside.groupby("period_id")["linked"]:
         period: Any = key
-        if period not in frame_times:
-            continue
-        times = rows["time_seconds"].to_numpy(dtype="float64")
-        covered = rows[_covered(times, frame_times[period].to_numpy(dtype="float64"))]
-        if len(covered) == 0:
-            continue
-        hits = sum(int(a) in linked for a in covered["action_id"])
-        rate = hits / len(covered)
+        hits, total = int(hold_a_frame.sum()), len(hold_a_frame)
+        rate = hits / total
         if rate < MIN_LINK_RATE:
             raise TimeBaseError(
-                f"period {int(period)} link rate {rate:.2f} ({hits} of {len(covered)} covered actions) is below "
+                f"period {int(period)} link rate {rate:.2f} ({hits} of {total} covered actions) is below "
                 f"{MIN_LINK_RATE}: the frames cover these actions but do not link them"
             )
 
 
-def check_action_keys(actions: pd.DataFrame, frame: pd.DataFrame, links: pd.DataFrame) -> None:
-    """Per period: of the linked actions that carry a team key, at least one key must be a team of that period's
-    player rows. silly-kicks resolves an action's direction by the (period, team) key, so with no match every result
-    is null. A null-actor action has no team key and is not counted. Raises `FrameKeyError`."""
+def check_action_keys(actions: pd.DataFrame, frame: pd.DataFrame, linked: Any) -> None:
+    """Per period: of the linked actions (`linked`, from `_linked_rows`) that carry a team key, at least one key must
+    be a team of that period's player rows. silly-kicks resolves an action's direction by the (period, team) key, so
+    with no match every result is null. A null-actor action has no team key and is not counted. Raises
+    `FrameKeyError`."""
     if len(actions) == 0 or len(frame) == 0:
         return
-    linked = set(links.loc[links["frame_id"].notna(), "action_id"].astype("int64"))
     players: Any = frame[~frame["is_ball"].astype("boolean").fillna(False) & frame["team_id"].notna()]
     teams: Any = {p: set(g.astype("int64")) for p, g in players.groupby("period_id")["team_id"]}
-    acting: Any = actions[actions["action_id"].astype("int64").isin(sorted(linked)) & actions["team_id"].notna()]
+    acting: Any = actions[linked & actions["team_id"].notna().to_numpy()]
     for key, rows in acting.groupby("period_id"):
         period: Any = key
         if teams.get(period, set()) & set(rows["team_id"].astype("int64")):

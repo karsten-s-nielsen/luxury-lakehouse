@@ -288,6 +288,9 @@ models:
         data_type: integer
       - name: bodypart_id
         data_type: integer
+      - name: cross_native
+        data_type: boolean
+        description: The provider's own crossed label; null where the provider has none.
   - name: fct_tracking_metrics
     description: >-
       Layer-2 tracking-metrics mart (spec D3): one row per (canonical_match_key, canonical_player_key) with the
@@ -315,3 +318,262 @@ models:
         description: >-
           The match's authoritative row visibility on an encrypted-local lake (spec §6.4); null on an
           unencrypted-local or HF lake, where the bucket split enforces visibility. The read seam filters on it.
+  - name: fct_workflow_matches
+    description: >-
+      The read model of the calc-layer telemetry, by match (telemetry spec B10): one row for each card of each match
+      that a run visited, with the card's process time. A view over `ops_card_matches`; it stores no data. The rows
+      hold match keys, counts, names and times, and no data value. Operator-only.
+    columns:
+      - name: run_id
+        data_type: varchar
+        description: The id of the run that visited the match; it starts with the run's start time (UTC).
+      - name: card
+        data_type: varchar
+        description: The id of the workflow card (a compute step, or a member of a step group).
+      - name: step
+        data_type: varchar
+        description: The step of the visit; the member names joined with `+` for a step group.
+      - name: match_key
+        data_type: bigint
+        description: The match that the run visited for the card.
+      - name: visibility
+        data_type: varchar
+        description: >-
+          The visibility of the match (`public` or `private`) at the time of the visit. It is a copy of that moment.
+          No code updates it when the match changes its visibility. A reader that decides who may see a row takes
+          the visibility of the match from `ops_matches`, never from this column.
+      - name: outcome
+        data_type: varchar
+        description: >-
+          What the visit did for the card: `written` (new rows), `done` (the stored result is current, nothing to
+          do), `empty` (no input), `failed` or `abandoned` (stopped at the deadline, the next run continues). `failed`
+          is the bad value.
+      - name: rows
+        data_type: bigint
+        description: Rows that the visit wrote for the card (count). 0 for every outcome but `written`.
+      - name: check_ms
+        data_type: bigint
+        description: Milliseconds for the check whether the stored result is current. Lower is better.
+      - name: build_ms
+        data_type: bigint
+        description: >-
+          Milliseconds to read and shape the input. A build that two cards share is split between them. Lower is
+          better.
+      - name: score_ms
+        data_type: bigint
+        description: Milliseconds in the scoring library. Lower is better.
+      - name: write_ms
+        data_type: bigint
+        description: Milliseconds to write the rows to the lake. Lower is better.
+      - name: process_ms
+        data_type: bigint
+        description: >-
+          The card's process time for the match in milliseconds: the sum of the four times. The process times of the
+          cards of one visit do not overlap. Lower is better.
+      - name: error_type
+        data_type: varchar
+        description: The class name of the error of a failed visit; never its message. Null when the visit did not fail.
+      - name: started_at
+        data_type: timestamp with time zone
+        description: When the visit started (UTC).
+      - name: trace_id
+        data_type: varchar
+        description: The trace of the run (32 hex characters); the log lines of the run hold the same id.
+      - name: span_id
+        data_type: varchar
+        description: The span of the visit (16 hex characters); the log lines of the visit hold the same id.
+  - name: fct_workflow_runs
+    description: >-
+      The read model of the calc-layer telemetry, by run and card (telemetry spec B10): what the run did for the
+      card, what that cost, and what changed since the card's previous finished run. A view over the three card
+      tables; it stores no data. A card has a row for a run when the run visited a match for it, or finished a
+      step or a model build for it. Operator-only.
+    columns:
+      - name: run_id
+        data_type: varchar
+        description: The id of the run; it starts with the run's start time (UTC).
+      - name: card
+        data_type: varchar
+        description: The id of the workflow card.
+      - name: state
+        data_type: varchar
+        description: >-
+          `ok`; `partial` (the run left matches for the next run, and nothing failed); `failed` (a failed match, a
+          failed or skipped model build, or a step that failed as a whole); `open` (match rows and no finished step:
+          the step is still running, or its job was killed; the service reads the run's lease to tell which). `ok`
+          is the good value.
+      - name: started_at
+        data_type: timestamp with time zone
+        description: When the card's step or first model build started (UTC); for an `open` run, its first visit.
+      - name: duration_ms
+        data_type: bigint
+        description: >-
+          Wall time in milliseconds of the card's step, or the sum of its model builds. The cards of a step group
+          share one step, so this value must not be added over cards. Null for an `open` run. Lower is better.
+      - name: builds
+        data_type: bigint
+        description: >-
+          Finished units of the card in the run (count): 1 for a compute step, the number of builds for a dbt model,
+          0 for an `open` run.
+      - name: layer
+        data_type: bigint
+        description: The compute layer of the step (1 or 2). Null for a dbt model and for an `open` run.
+      - name: matches_written
+        data_type: bigint
+        description: Matches with new rows (count). Null for a dbt model, which visits no match.
+      - name: matches_done
+        data_type: bigint
+        description: >-
+          Matches whose stored result was current, so the run did nothing for them (count). A high share is good:
+          the run skipped work. Null for a dbt model.
+      - name: matches_empty
+        data_type: bigint
+        description: Matches with no input for the card (count). Null for a dbt model.
+      - name: matches_failed
+        data_type: bigint
+        description: Matches that failed for the card (count). 0 is good. Null for a dbt model.
+      - name: matches_deferred
+        data_type: bigint
+        description: >-
+          Matches that the run left for the next run at its deadline (count). 0 is good. Null for a dbt model and for
+          an `open` run, whose step has not told it yet.
+      - name: rows
+        data_type: bigint
+        description: Rows that the run wrote for the card (count). Null for a dbt model.
+      - name: check_ms
+        data_type: bigint
+        description: Milliseconds for the checks whether stored results are current, over the run. Lower is better.
+      - name: build_ms
+        data_type: bigint
+        description: Milliseconds to read and shape the input, over the run. Lower is better.
+      - name: score_ms
+        data_type: bigint
+        description: Milliseconds in the scoring library, over the run. Lower is better.
+      - name: write_ms
+        data_type: bigint
+        description: Milliseconds to write the rows to the lake, over the run. Lower is better.
+      - name: process_ms
+        data_type: bigint
+        description: >-
+          The card's process time in the run in milliseconds: the sum of the four times. Process times of compute
+          cards do not overlap, so they can be added over cards. The card cost is on this time. Lower is better.
+      - name: first_written_seconds
+        data_type: double
+        description: >-
+          Process seconds of the first written match of the run. It holds the one-time start cost (compiled code,
+          cold caches), so it is often above the median. Null when the run wrote no match.
+      - name: median_written_seconds
+        data_type: double
+        description: Median process seconds of a written match. Lower is better. Null when the run wrote no match.
+      - name: p90_written_seconds
+        data_type: double
+        description: >-
+          90th percentile of the process seconds of a written match: one match in ten took longer. Lower is better.
+          Null when the run wrote no match.
+      - name: median_done_check_seconds
+        data_type: double
+        description: >-
+          Median seconds of the check of a match whose stored result was current. It is what a night with no new data
+          costs for each match. Lower is better. Null when no match was current.
+      - name: items_input
+        data_type: bigint
+        description: Input items that the card read (count; events, frames or actions, by card). Null for a dbt model.
+      - name: items_excluded
+        data_type: bigint
+        description: >-
+          Input items outside the card's scope, left out by rule (count). `ops_card_counts` holds them by reason.
+          Null for a dbt model.
+      - name: items_rejected
+        data_type: bigint
+        description: >-
+          Input items that the card could not use (count). Lower is better; a rising share is a data or library
+          problem. `ops_card_counts` holds them by reason. Null for a dbt model.
+      - name: items_warning
+        data_type: bigint
+        description: Warnings that the libraries raised (count, by warning class). 0 is good. Null for a dbt model.
+      - name: backend
+        data_type: varchar
+        description: The compute backend of the step (for example `numba`). Null for a dbt model and an `open` run.
+      - name: library_versions
+        data_type: varchar
+        description: >-
+          The versions of the libraries on the scoring path. A change makes the next run compute every match again.
+          Null for a dbt model and an `open` run.
+      - name: code_digest
+        data_type: varchar
+        description: >-
+          The digest of the card's own code. A change makes the next run compute every match again. Null for a dbt
+          model and an `open` run.
+      - name: platform
+        data_type: varchar
+        description: Where the run executed (`local` or `hf_jobs`). Null for an `open` run.
+      - name: platform_source
+        data_type: varchar
+        description: >-
+          How the platform is known: `detected` (the platform's own marker), `key` (a configuration key) or `default`
+          (nothing said otherwise, so `local`). Null for an `open` run.
+      - name: instance_type
+        data_type: varchar
+        description: The machine class on the platform (an HF Jobs flavour such as `cpu-basic`); null on `local`.
+      - name: cpu_model
+        data_type: varchar
+        description: The processor's model name, as the operating system gives it; null where it gives none.
+      - name: cpu_arch
+        data_type: varchar
+        description: The processor architecture (for example `arm64`). Null for an `open` run.
+      - name: os_type
+        data_type: varchar
+        description: The operating system type (for example `linux`, `darwin`). Null for an `open` run.
+      - name: cpu_count
+        data_type: bigint
+        description: CPUs that the run could use (count). Null for an `open` run.
+      - name: service_version
+        data_type: varchar
+        description: The version of the lakehouse package that ran. Null for an `open` run.
+      - name: rate_usd_per_hour
+        data_type: double
+        description: >-
+          The dated price of the platform and instance type in USD for an hour. Null on `local` (no charge) and for an
+          instance type that the rate table does not hold.
+      - name: rate_table_date
+        data_type: varchar
+        description: The date of the rate table (`YYYY-MM-DD`) that the rate is from. Null for an `open` run.
+      - name: cost_usd
+        data_type: double
+        description: >-
+          The card's share of the run's spend in USD: the rate times the process time, to 6 places. 0 on `local` and
+          for a step that visited no match. Null when the cost is not known; `cost_note` then says why. Lower is
+          better.
+      - name: cost_note
+        data_type: varchar
+        description: >-
+          Why `cost_usd` is null or zero: `run not finished`, `not priced` (a dbt model: its time is a part of the
+          run's dbt step), `unknown instance type`, or `no match visited`. Null for a priced cost and on `local`.
+      - name: changed_library_versions
+        data_type: boolean
+        description: >-
+          True when the library versions differ from the card's previous finished run. Null for the card's first
+          finished run and for an `open` run.
+      - name: changed_backend
+        data_type: boolean
+        description: True when the compute backend differs from the card's previous finished run. Null as above.
+      - name: changed_platform
+        data_type: boolean
+        description: True when the platform differs from the card's previous finished run. Null as above.
+      - name: changed_instance_type
+        data_type: boolean
+        description: True when the instance type differs from the card's previous finished run. Null as above.
+      - name: changed_processor
+        data_type: boolean
+        description: >-
+          True when the processor differs from the card's previous finished run (model name, architecture, operating
+          system type or CPU count). It explains a run that is slower on another machine. Null as above.
+      - name: changed_service_version
+        data_type: boolean
+        description: True when the lakehouse version differs from the card's previous finished run. Null as above.
+      - name: changed_code_digest
+        data_type: boolean
+        description: >-
+          True when the card's code digest differs from the digest of the card's newest earlier finished run that
+          has one. It explains a night that computes every match again. False for a run with no digest (a dbt
+          model, or a step that failed before its digest was made). Null as above.

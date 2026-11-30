@@ -12,3 +12,17 @@ sources:
         description: One row per resolved record, with the canonical member of its cluster (ADR-004).
       - name: ops_matches
         description: One row per ingested match; `has_360_frames` for StatsBomb matches (spec §11.3, §29.13).
+      - name: ops_card_matches
+        description: One row per card per visited match per run, with the outcome, the rows and the time split of the
+          card for the match, and the ids of the visit span (telemetry spec B7).
+        columns:
+          - name: visibility
+            description: >-
+              The visibility of the match (`public` or `private`) at the time of the visit. It is a copy of that
+              moment. No code updates it when the match changes its visibility. A reader that decides who may see a
+              row takes the visibility of the match from `ops_matches`, never from this column.
+      - name: ops_card_counts
+        description: The item counts of a match visit by card, kind and reason (telemetry spec B7).
+      - name: ops_card_runs
+        description: One row per finished card unit of a run (a card's part of one step run, or one dbt model build),
+          with the platform, the processor and the rate of the run (telemetry spec B7).

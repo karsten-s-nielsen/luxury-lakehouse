@@ -7,6 +7,7 @@ copy, as the run does: detach, dbt attaches, re-attach.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -82,6 +83,8 @@ def test_gold_contracts_enforced(manifest: dict[str, Any]) -> None:
         "fct_match_params",
         "fct_actions",
         "fct_tracking_metrics",
+        "fct_workflow_matches",
+        "fct_workflow_runs",
     }
     for name, node in gold.items():
         assert node["config"]["contract"]["enforced"] is True, name
@@ -107,6 +110,14 @@ def test_project_ships_in_the_wheel() -> None:
     assert (project_dir() / "dbt_project.yml").is_file()
 
 
+def test_the_dbt_project_declares_no_version_of_its_own() -> None:
+    """One source for the version of a release: `version` in `pyproject.toml` (`v2/AGENTS.md`). dbt 1.5 and later make
+    the `version` key of `dbt_project.yml` optional, and no code reads it, so the project holds no copy that can go
+    stale (it said 0.1.0 when the package went to 0.2.0)."""
+    text = (project_dir() / "dbt_project.yml").read_text(encoding="utf-8")
+    assert not re.search(r"(?m)^version\s*:", text), "dbt_project.yml declares a version of its own"
+
+
 def test_profile_holds_the_attach_and_caps(kit: LakeKit) -> None:
     text = render_profile(catalog_path=Path("C:/work/lake.ducklake"), caps=CAPS, storage=kit.storage, env={})
     assert 'path: "ducklake:C:/work/lake.ducklake"' in text
@@ -116,9 +127,8 @@ def test_profile_holds_the_attach_and_caps(kit: LakeKit) -> None:
 
 @pytest.fixture
 def working(kit: LakeKit) -> Iterator[WorkingCatalog]:
-    cat = kit.catalog(run_id="run-dbt")
-    yield cat
-    cat.close()
+    with kit.working("run-dbt") as cat:
+        yield cat
 
 
 def _statsbomb_lake(cat: WorkingCatalog) -> tuple[int, int]:

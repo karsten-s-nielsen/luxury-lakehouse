@@ -16,7 +16,15 @@ select
     cast(end_y as double) as end_y,
     cast(type_id as integer) as type_id,
     cast(result_id as integer) as result_id,
-    cast(bodypart_id as integer) as bodypart_id
+    cast(bodypart_id as integer) as bodypart_id,
+    -- The provider's own "crossed" label (silly-kicks 4.144.0). A table that an earlier release wrote has no such
+    -- column until the first new SPADL write adds it (bronze/evolve.py), and the run's first build comes before
+    -- that write. So the column is read only when the table has it.
+    {% if lake_column_present('spadl_actions', 'cross_native') -%}
+    cast(cross_native as boolean) as cross_native
+    {%- else -%}
+    cast(null as boolean) as cross_native
+    {%- endif %}
 from {{ source('bronze_compute', 'spadl_actions') }}
 {% else %}
 select
@@ -33,6 +41,7 @@ select
     cast(null as double) as end_y,
     cast(null as integer) as type_id,
     cast(null as integer) as result_id,
-    cast(null as integer) as bodypart_id
+    cast(null as integer) as bodypart_id,
+    cast(null as boolean) as cross_native
 where false
 {% endif %}

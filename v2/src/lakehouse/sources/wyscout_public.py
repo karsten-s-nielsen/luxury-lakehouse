@@ -24,9 +24,10 @@ import zipfile
 import zlib
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import HttpStatusError, IntegrityError, UnexpectedPayloadError
@@ -105,10 +106,6 @@ class _Match:
     member: str
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _md5(data: bytes) -> str:
     return hashlib.md5(data, usedforsecurity=False).hexdigest()
 
@@ -156,7 +153,7 @@ class WyscoutPublicAdapter:
         module: ModuleConfig,
         cache: ListingCache,
         *,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         if module.module_id != "wyscout_public":
             raise ValueError("WyscoutPublicAdapter serves the wyscout_public module only")

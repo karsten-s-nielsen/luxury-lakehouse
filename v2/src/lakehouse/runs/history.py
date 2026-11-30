@@ -16,10 +16,12 @@ from typing import Any, Final, Literal, cast
 import duckdb
 
 from lakehouse.catalog.duck import insert_rows
+from lakehouse.catalog.tables import table_exists
 from lakehouse.errors import UnmappedFieldError
 from lakehouse.parsers.base import CoordinateSystem
 
 __all__ = [
+    "CARD_TABLES",
     "TABLES",
     "ErrorRow",
     "MatchFile",
@@ -29,6 +31,7 @@ __all__ = [
     "ModuleRun",
     "RunRow",
     "VisibilityChange",
+    "create_card_tables",
     "error_message",
     "read_table",
     "read_visibility_changes",
@@ -37,6 +40,7 @@ __all__ = [
     "replace_match",
     "set_match_visibility",
     "upsert_source",
+    "write_card_rows",
     "write_coordinate_systems",
     "write_errors",
     "write_module_run",
@@ -155,7 +159,67 @@ TABLES: Final[dict[str, tuple[tuple[str, str], ...]]] = {
         ("source_ref", "VARCHAR NOT NULL"),
         ("run_id", "VARCHAR NOT NULL"),
     ),
+    # --- the card tables: the calc-layer telemetry (telemetry spec B7). Append-only; `card_rows.py` makes the rows.
+    "ops_card_matches": (  # one row for each card of each match that a run visited
+        ("run_id", "VARCHAR NOT NULL"),
+        ("card", "VARCHAR NOT NULL"),
+        ("step", "VARCHAR NOT NULL"),  # the step or the step group of the visit (`a+b` for a group)
+        ("match_key", "BIGINT NOT NULL"),
+        # the visibility of the match at the time of the visit: a copy that no code updates. A reader that decides
+        # who may see a row takes the visibility from `ops_matches` (telemetry spec O16)
+        ("visibility", "VARCHAR NOT NULL"),
+        ("outcome", "VARCHAR NOT NULL"),  # written | done | empty | failed | abandoned
+        ("rows", "BIGINT NOT NULL"),
+        ("check_ms", "BIGINT NOT NULL"),
+        ("build_ms", "BIGINT NOT NULL"),
+        ("score_ms", "BIGINT NOT NULL"),
+        ("write_ms", "BIGINT NOT NULL"),
+        ("error_type", "VARCHAR"),  # the class name of the error of a failed card; never its message
+        ("started_at", "TIMESTAMPTZ NOT NULL"),
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
+    "ops_card_counts": (  # the item counts of a visit
+        ("run_id", "VARCHAR NOT NULL"),
+        ("card", "VARCHAR NOT NULL"),
+        ("match_key", "BIGINT NOT NULL"),
+        ("kind", "VARCHAR NOT NULL"),  # input | excluded | rejected | warning
+        ("reason", "VARCHAR NOT NULL"),
+        ("items", "BIGINT NOT NULL"),
+    ),
+    "ops_card_runs": (  # one row for each finished card unit of a run
+        ("run_id", "VARCHAR NOT NULL"),
+        ("card", "VARCHAR NOT NULL"),
+        ("unit", "VARCHAR NOT NULL"),  # step | dbt_model
+        ("name", "VARCHAR NOT NULL"),  # the step or step group, or the dbt model
+        ("layer", "BIGINT"),
+        ("state", "VARCHAR NOT NULL"),  # ok | failed | skipped
+        ("matches", "BIGINT"),
+        ("rows", "BIGINT"),
+        ("empty_matches", "BIGINT"),
+        ("failed_matches", "BIGINT"),
+        ("deferred_matches", "BIGINT"),
+        ("backend", "VARCHAR"),
+        ("library_versions", "VARCHAR"),
+        ("code_digest", "VARCHAR"),
+        ("started_at", "TIMESTAMPTZ NOT NULL"),
+        ("duration_ms", "BIGINT NOT NULL"),
+        ("platform", "VARCHAR NOT NULL"),
+        ("platform_source", "VARCHAR NOT NULL"),  # detected | key | default
+        ("instance_type", "VARCHAR"),
+        ("cpu_model", "VARCHAR"),
+        ("cpu_arch", "VARCHAR NOT NULL"),
+        ("os_type", "VARCHAR NOT NULL"),
+        ("cpu_count", "BIGINT NOT NULL"),
+        ("service_version", "VARCHAR NOT NULL"),
+        ("rate_usd_per_hour", "DOUBLE"),  # null: the dated rate table does not hold the platform and instance type
+        ("rate_table_date", "VARCHAR NOT NULL"),
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
 }
+#: The tables of the calc-layer telemetry (telemetry spec B7).
+CARD_TABLES: Final[tuple[str, ...]] = ("ops_card_matches", "ops_card_counts", "ops_card_runs")
 
 
 @dataclass(frozen=True)
@@ -281,15 +345,25 @@ def _insert(conn: duckdb.DuckDBPyConnection, table: str, rows: Sequence[Mapping[
     insert_rows(conn, table, names, [[row[name] for name in names] for row in rows])
 
 
+def create_card_tables(conn: duckdb.DuckDBPyConnection) -> None:
+    """Create the three card tables when they are absent. A run calls it before its first dbt build, so the views
+    over them always find their tables (telemetry spec B7)."""
+    for table in CARD_TABLES:
+        _create(conn, table)
+
+
+def write_card_rows(conn: duckdb.DuckDBPyConnection, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Append `rows` to one card table, with one statement. The table is created when it is absent."""
+    if table not in CARD_TABLES:
+        raise ValueError(f"{table!r} is not a card table ({', '.join(CARD_TABLES)})")
+    _insert(conn, table, rows)
+
+
 def read_table(conn: duckdb.DuckDBPyConnection, table: str) -> list[dict[str, Any]]:
     """Every row of one history table in insertion order of its first column; `[]` before the first write."""
     if table not in TABLES:
         raise ValueError(f"unknown history table {table!r}")
-    exists = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [table],
-    ).fetchone()
-    if exists is None or not exists[0]:
+    if not table_exists(conn, table):
         return []
     names = [name for name, _ in TABLES[table]]
     result = conn.execute(f"SELECT {', '.join(names)} FROM lake.main.{table} ORDER BY {names[0]}").fetchall()  # noqa: S608 - constant names
@@ -368,11 +442,7 @@ def record_visibility_change(conn: duckdb.DuckDBPyConnection, change: Visibility
 def read_visibility_changes(conn: duckdb.DuckDBPyConnection) -> list[VisibilityChange]:
     """Every visibility-change record, oldest first by `changed_at` (so the last per match is its latest); `[]`
     before the first flip."""
-    exists = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        ["ops_visibility_changes"],
-    ).fetchone()
-    if exists is None or not exists[0]:
+    if not table_exists(conn, "ops_visibility_changes"):
         return []
     rows = conn.execute(
         "SELECT match_key, new_visibility, changed_at, run_id FROM lake.main.ops_visibility_changes ORDER BY changed_at"

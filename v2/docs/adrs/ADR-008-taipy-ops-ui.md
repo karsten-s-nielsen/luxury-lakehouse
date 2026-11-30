@@ -48,7 +48,8 @@ and it is kept too.
 
 A page renders its data into Markdown when the Gui is built (`build_gui(services)`), so the server-side render is a
 small, fast string build. The page-latency test (`tests/e2e/test_page_latency.py`) measures it well under the budget
-(first load ≤ 3 s, cached interaction ≤ 500 ms, spec §19.4). The client-side render on HF is measured in Task 33.
+(first load ≤ 3 s, cached interaction ≤ 500 ms, spec §19.5; corrected 2026-11-30: this said §19.4, the preview
+mock). The client-side render on HF is measured in Task 33.
 
 ## Consequences
 

@@ -66,7 +66,8 @@ def test_public_page_anon_no_identity(kit: LakeKit) -> None:
 
     assert reply.status_code == 200
     body = reply.get_data(as_text=True)
-    assert "est. $0.02 at 2026-10-26 rates (process time)" in body  # the dated spend estimate
+    assert "Spend: est. 0.0200 USD at 2026-10-26 rates (process time)" in body  # the dated spend estimate
+    assert "<td>12.5 s</td>" in body and "12.500s" not in body  # the one form of a duration (spec O9)
     assert "stg_x" in body and "dim_y" in body  # the silver -> gold dependency
     assert "Sign in" in body
     assert 'class="sidebar"' in body and "ll-nav-active" in body  # the shared sidebar chrome, Monitoring active

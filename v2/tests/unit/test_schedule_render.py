@@ -135,6 +135,36 @@ def test_render_systemd() -> None:
     assert "OnCalendar=*-*-01 00:00:00" in both and "OnCalendar=Wed *-*-* 00:00:00" in both
 
 
+@pytest.mark.parametrize(
+    ("start_monotonic", "result", "last_result"),
+    [
+        ("0", "success", None),
+        ("", "success", None),
+        ("123456789", "success", "success"),
+        ("98765", "exit-code", "exit-code"),
+    ],
+    ids=["never-started", "no-start-time", "started-ok", "started-failed"],
+)
+def test_a_systemd_unit_that_never_started_has_no_last_result(
+    tmp_path: Path, start_monotonic: str, result: str, last_result: str | None
+) -> None:
+    """systemd gives `Result=success` also for a service that never started (reviewer A, CALT-AM1-IMPL-A-r2 C7), so
+    a fresh install showed "ok" for a schedule that had not run. The start time of the main process says whether it
+    ran: 0 (or none) is never."""
+    SystemdBackend(command=COMMAND, run=Recorder(), tool=str, home=tmp_path).install("0 3 * * *", system=False, env=ENV)
+    show = ("systemctl", "--user", "show", "-p")
+    run = Recorder(
+        {
+            ("systemctl", "--user", "is-enabled"): (0, "enabled\n"),
+            (*show, "Result"): (0, f"{result}\n"),
+            (*show, "ExecMainStartTimestampMonotonic"): (0, f"{start_monotonic}\n"),
+        }
+    )
+    status = SystemdBackend(command=COMMAND, run=run, tool=str, home=tmp_path).status()
+    assert (status.installed, status.enabled, status.cron) == (True, True, "0 3 * * *")
+    assert status.last_result == last_result
+
+
 def test_stop_grace_is_explicit() -> None:
     """A stopped run publishes its pending work at the run end (T3 spec D1). launchd's own ExitTimeOut is
     "system-defined" (launchd.plist(5)), so the rendered plist and systemd unit name the grace explicitly: 60 s

@@ -13,9 +13,10 @@ import hashlib
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import IntegrityError, UnexpectedPayloadError
@@ -59,10 +60,6 @@ class _Match:
 _MATCH_LIST: Final = "data/matches.json"
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()  # noqa: S324 - git's own blob hash
 
@@ -76,7 +73,7 @@ class SkillCornerPublicAdapter:
         module: ModuleConfig,
         cache: ListingCache,
         *,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
         ref: str = REF,
     ) -> None:
         if module.module_id != "skillcorner_public":

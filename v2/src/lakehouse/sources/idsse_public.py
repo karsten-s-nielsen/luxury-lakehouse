@@ -14,13 +14,14 @@ import json
 import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Final, Literal, Protocol, cast
 from urllib.parse import quote
 
 import defusedxml
 import defusedxml.ElementTree
 
+from lakehouse.clock import utc_now
 from lakehouse.config.model import ModuleConfig
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import HttpStatusError, IntegrityError, UnexpectedPayloadError
@@ -67,10 +68,6 @@ class _Match:
     files: dict[str, _HfFile]
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 def _git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()  # noqa: S324 - git's own blob hash
 
@@ -84,7 +81,7 @@ class IdssePublicAdapter:
         module: ModuleConfig,
         cache: ListingCache,
         *,
-        clock: Callable[[], datetime] = _utc_now,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         if module.module_id != "idsse_public":
             raise ValueError("IdssePublicAdapter serves the idsse_public module only")

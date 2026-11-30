@@ -16,7 +16,7 @@ import duckdb
 from lakehouse.config.model import AllClause, CompetitionClause, ModuleConfig, ModuleId
 from lakehouse.config.store import ConfigStore
 from lakehouse.runs.history import read_table
-from lakehouse.services.catalog import read_catalog
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.runs import RunSummary, run_counts
 from lakehouse.sources.pining import PUBLIC_MARKER
 from lakehouse.storage.base import Storage
@@ -74,8 +74,9 @@ def filter_summary(module: ModuleConfig) -> str:
 
 
 class ModuleService:
-    def __init__(self, storage: Storage, *, env: Mapping[str, str]) -> None:
+    def __init__(self, storage: Storage, *, env: Mapping[str, str], catalog: CatalogReads) -> None:
         self._storage = storage
+        self._reads = catalog
         self._env = env
 
     def _token_status(self, module_id: str) -> TokenStatus | None:
@@ -103,7 +104,7 @@ class ModuleService:
             last = {module: runs[row["run_id"]] for module, row in latest.items() if row["run_id"] in runs}
             return {m: len(keys) for m, keys in matches.items()}, last, errors
 
-        return read_catalog(self._storage, read, empty=({}, {}, {}))
+        return self._reads.read(read, empty=({}, {}, {}))
 
     def list_modules(self) -> list[ModuleStatus]:
         settings, _ = ConfigStore(self._storage).load()

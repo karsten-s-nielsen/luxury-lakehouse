@@ -32,6 +32,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, TextIO, cast, get_args
 
+from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.cleanup import CleanupPreview, CleanupReport, sweep_now, sweep_preview
 from lakehouse.catalog.publish import roots_record
 from lakehouse.catalog.relocate import relocate as relocate_lake
@@ -48,6 +49,7 @@ from lakehouse.parsers.base import ProviderParser
 from lakehouse.runs.run import ReparseTarget, RunResult, Trigger, exit_code, new_run_id, reparse_matches, run_ingestion
 from lakehouse.schedule.base import ScheduleBackend, backend_for_host
 from lakehouse.services.account import AccountService
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.review import ReviewService
 from lakehouse.services.schedule import ScheduleService
 from lakehouse.services.settings import SettingsService
@@ -242,29 +244,69 @@ def _init(ctx: _Context) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class ObservedRun:
+    """What `observe_run` gives its caller to hand to the run (telemetry spec B7, B9)."""
+
+    #: The exporter fills it with the rows of the card spans; the run drains it before each catalog publish.
+    card_rows: CardRowBuffer
+    #: The per-run objects (`log`, `steps`) whose last write failed, each with its cause.
+    write_failures: Callable[[], Mapping[str, str]]
+
+
 @contextmanager
-def observe_run(storage: Any, run_id: str, env: Mapping[str, str]) -> Generator[None, None, None]:
+def observe_run(storage: Any, run_id: str, env: Mapping[str, str]) -> Generator[ObservedRun, None, None]:
     """Install a run's observability for the duration of one run (plan Task 10): secret masking, the OTel export
     provider that writes finished spans to the run's observability object, and the log collector that writes its
     masked log copy. ONLY the run entrypoints call this — never the web app, so the Space has no path to write the
-    object (OBS-B32). The Space installs the `off`/read path only (it never runs ingestion, §17.1)."""
-    import logging as _logging
+    object (OBS-B32). The Space installs the `off`/read path only (it never runs ingestion, §17.1).
 
-    from lakehouse.logging import install_secret_masking, remove_secret_masking
-    from lakehouse.observability import ObservabilityWriter, collect_logs
-    from lakehouse.telemetry import install_providers
+    It gives the run's card row buffer (telemetry spec B7): the exporter fills it with the rows of the card spans,
+    and the run, which gets the same buffer, drains it into the lake before each catalog publish. It also gives the
+    question that the run asks before each publish: which per-run object could not be written (spec B9).
+
+    The log collector is the holder of the run's log lines: the compute match loop holds and ticks it (spec B8).
+
+    A run writes both per-run objects after its last catalog publish too. So at the end this tries each failed write
+    once more, and it tells what still fails in one log line on stdout: no `ops_errors` row can hold it then."""
+    import logging as _logging
+    from importlib.metadata import version
+
+    from lakehouse.logging import get_logger, install_secret_masking, remove_secret_masking
+    from lakehouse.observability import (
+        RATE_TABLE_DATE,
+        ObservabilityWriter,
+        collect_logs,
+        platform_rate,
+        retry_failed_writes,
+        telemetry_write_failures,
+    )
+    from lakehouse.platform_info import read_processor, resolve_platform, resource_attributes
+    from lakehouse.telemetry import install_providers, set_log_holder
     from lakehouse.telemetry_export import LakeSpanExporter
 
     install_secret_masking(env)
-    install_providers("export", exporter=LakeSpanExporter(ObservabilityWriter(storage, run_id)))
+    # the resource names where the run executes and on what processor, once for every span (telemetry spec B12)
+    where = resolve_platform(env)
+    resource = resource_attributes(where, read_processor(env), service_version=version("lakehouse"))
+    # the rate of the run's platform and instance type; a rate that the dated table does not hold is stored as null
+    rate, _unknown = platform_rate(where.platform, where.instance_type)
+    cards = CardRowBuffer(rate_usd_per_hour=rate, rate_table_date=RATE_TABLE_DATE)
+    writer = ObservabilityWriter(storage, run_id)
+    install_providers("export", exporter=LakeSpanExporter(writer, cards=cards), resource=resource)
     handler = collect_logs(storage, run_id)
     root = _logging.getLogger("lakehouse")
     root.addHandler(handler)
+    set_log_holder(handler)
     try:
-        yield
+        yield ObservedRun(card_rows=cards, write_failures=lambda: telemetry_write_failures(handler, writer))
     finally:
+        set_log_holder(None)
         root.removeHandler(handler)
         install_providers("off")
+        # after the collector has left the logger: the line below goes to stdout only
+        for name, cause in retry_failed_writes(handler, writer).items():
+            get_logger(__name__).warning("telemetry failed", extra={"run_id": run_id, "object": name, "cause": cause})
         remove_secret_masking()
 
 
@@ -275,7 +317,7 @@ def _run(ctx: _Context) -> int:
     run_id = new_run_id(datetime.now(UTC))
     work = _work_dir(run_id)
     try:
-        with observe_run(ctx.storage, run_id, ctx.env):
+        with observe_run(ctx.storage, run_id, ctx.env) as observed:
             result = ctx.deps.run(
                 storage=ctx.storage,
                 trigger=trigger,
@@ -287,6 +329,8 @@ def _run(ctx: _Context) -> int:
                 env=ctx.env,
                 settings=settings,
                 compute=DEFAULT_COMPUTE_STEPS,  # a CLI run executes the calc layer (spec D9); library default stays ()
+                card_rows=observed.card_rows,  # the run stores the card rows that its exporter gathers (spec B7)
+                write_failures=observed.write_failures,  # and it records a per-run object that was not written (B9)
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)  # a scratch folder: the run has published or kept nothing in it
@@ -308,7 +352,7 @@ def _reparse(ctx: _Context) -> int:
     run_id = new_run_id(datetime.now(UTC))
     work = _work_dir(run_id)
     try:
-        with observe_run(ctx.storage, run_id, ctx.env):
+        with observe_run(ctx.storage, run_id, ctx.env) as observed:
             result = ctx.deps.reparse(
                 storage=ctx.storage,
                 parsers=ctx.deps.parsers(),
@@ -318,6 +362,8 @@ def _reparse(ctx: _Context) -> int:
                 work_dir=work,
                 env=ctx.env,
                 compute=DEFAULT_COMPUTE_STEPS,  # a CLI reparse executes the calc layer too (spec D9)
+                card_rows=observed.card_rows,
+                write_failures=observed.write_failures,
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)  # a scratch folder, as for a run
@@ -534,12 +580,14 @@ def _config(ctx: _Context) -> int:
 
 
 def _decisions(ctx: _Context) -> int:
-    review = ReviewService(ctx.storage)
     path = Path(ctx.args.file)
-    if ctx.args.action == "export":
-        ctx.emit({"command": "decisions", "status": "ok", "exported": review.export(path), "file": ctx.args.file})
-    else:
-        ctx.emit({"command": "decisions", "status": "ok", "imported": review.import_(path), "file": ctx.args.file})
+    # the command builds the reader of its service, so it closes it; the reader gets the environment of the command
+    with CatalogReads(ctx.storage, env=ctx.env) as catalog:
+        review = ReviewService(ctx.storage, catalog=catalog)
+        if ctx.args.action == "export":
+            ctx.emit({"command": "decisions", "status": "ok", "exported": review.export(path), "file": ctx.args.file})
+        else:
+            ctx.emit({"command": "decisions", "status": "ok", "imported": review.import_(path), "file": ctx.args.file})
     return 0
 
 

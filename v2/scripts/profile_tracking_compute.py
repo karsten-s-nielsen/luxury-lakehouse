@@ -33,7 +33,7 @@ import duckdb
 
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.compute import input_key as ik
-from lakehouse.compute import line_breaking, pitch_control, shape_graphs, tracking_steps
+from lakehouse.compute import line_breaking, pitch_control, shape_graphs, tracking_steps, tuning
 from lakehouse.compute.backend import numba_active
 from lakehouse.compute.frames import FRAME_INPUT_READS, build_match_frame
 from lakehouse.storage.roots import default_bootstrap_file, open_storage, resolve_roots
@@ -120,14 +120,20 @@ def _work(step: str, cat: WorkingCatalog, match_key: int, provider: str) -> Call
         if row is None or row[0] is None:
             raise SystemExit(f"no fct_match_params.home_team_key for match {match_key}")
         home, away = pitch_control.home_and_away(frame, int(row[0]))
-        pitch_control.pitch_control_values(frame, home_team_id=home, away_team_id=away)
+        pitch_control.pitch_control_values(
+            frame,
+            home_team_id=home,
+            away_team_id=away,
+            wave_frames=tuning.WAVE_FRAMES,
+            max_frames_per_chunk=tuning.MAX_FRAMES_PER_CHUNK,
+        )
         return frames_of(frame)
 
     def run_shape_graphs() -> int:
         record_keys = ik.match_record_keys(cat.conn, match_key)
         tracking_steps.match_keys(cat.conn, match_key, provider, record_keys)
         frame = build_match_frame(cat, match_key, provider=provider, record_keys=record_keys)
-        shape_graphs.shape_graph_values(frame)
+        shape_graphs.shape_graph_values(frame, chunk_frames=tuning.SHAPE_CHUNK_FRAMES)
         return frames_of(frame)
 
     def run_line_breaking() -> int:
@@ -183,17 +189,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     resolved = resolve_roots(
         cli_lake=args.lake, cli_restricted=args.restricted, env=env, bootstrap_file=default_bootstrap_file(env)
     )
-    reader = CatalogReader(open_storage(resolved, env))
     steps: tuple[str, ...] = (args.step,) if args.step else DEFAULT_STEPS
     args.out.mkdir(parents=True, exist_ok=True)
-    with reader.session() as conn:
-        match_key = args.match_key if args.match_key is not None else _largest_match(conn, args.provider)
-        cat = cast("WorkingCatalog", _ReadOnlyCatalog(conn))
-        for step in steps:
-            result = profile_step(step, cat, match_key, args.provider)
-            target = args.out / f"{step}-{args.provider}-{match_key}.json"
-            target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(json.dumps({"written": str(target), "total_s": round(result["total_s"], 2)}))
+    reader = CatalogReader(open_storage(resolved, env), env=env)
+    try:  # the builder of a reader closes it (spec O15), also when a step fails
+        with reader.session() as conn:
+            match_key = args.match_key if args.match_key is not None else _largest_match(conn, args.provider)
+            cat = cast("WorkingCatalog", _ReadOnlyCatalog(conn))
+            for step in steps:
+                result = profile_step(step, cat, match_key, args.provider)
+                target = args.out / f"{step}-{args.provider}-{match_key}.json"
+                target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                print(json.dumps({"written": str(target), "total_s": round(result["total_s"], 2)}))
+    finally:
+        reader.close()
     return 0
 
 

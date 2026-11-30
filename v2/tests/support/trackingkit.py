@@ -8,6 +8,7 @@ teams of three players (one keeper each) and a ball, moving +x over `n_frames` f
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Final
 
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
@@ -31,22 +32,35 @@ _PLAYERS: Final = (
 )
 
 
-def canonical_frame(n_frames: int = 10) -> pd.DataFrame:
-    """One match's canonical `TRACKING_FRAMES_COLUMNS` frame (gradientsports, LTR), `n_frames` frames long."""
+def canonical_frame(
+    n_frames: int = 10,
+    *,
+    players: Sequence[tuple[int, int, int, int]] = _PLAYERS,
+    match_key: int = MATCH_KEY,
+    step_mm: int = 400,
+    absent: frozenset[tuple[int, int]] = frozenset(),
+) -> pd.DataFrame:
+    """One match's canonical `TRACKING_FRAMES_COLUMNS` frame (gradientsports, LTR), `n_frames` frames long.
+
+    `players` gives each player as (key, team, x, y) at the first frame; the keepers are `HOME_GK` and `AWAY_GK`.
+    Each player and the ball move `step_mm` along x in each frame. `absent` names the (frame, player) rows that
+    tracking lost."""
     frame_rows: list[dict[str, object]] = []
     ball_rows: list[dict[str, object]] = []
     for frame_id in range(n_frames):
-        for pid, team, x_mm, y_mm in _PLAYERS:
+        for pid, team, x_mm, y_mm in players:
+            if (frame_id, pid) in absent:
+                continue
             frame_rows.append(
                 {
-                    "canonical_match_key": MATCH_KEY,
+                    "canonical_match_key": match_key,
                     "canonical_player_key": pid,
                     "team_key": team,
                     "canonical_team_key": team,
                     "provider": "gradientsports",
                     "period": 1,
                     "frame": frame_id,
-                    "x_mm": x_mm + frame_id * 400,
+                    "x_mm": x_mm + frame_id * step_mm,
                     "y_mm": y_mm,
                     "is_visible": True,
                     "_visibility": "visible",
@@ -54,10 +68,10 @@ def canonical_frame(n_frames: int = 10) -> pd.DataFrame:
             )
         ball_rows.append(
             {
-                "canonical_match_key": MATCH_KEY,
+                "canonical_match_key": match_key,
                 "period": 1,
                 "frame": frame_id,
-                "ball_x_mm": frame_id * 400,
+                "ball_x_mm": frame_id * step_mm,
                 "ball_y_mm": 0,
                 "ball_detected": True,
                 "possession_team_key": None,

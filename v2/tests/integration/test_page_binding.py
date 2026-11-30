@@ -5,6 +5,7 @@ a dispatched action refreshes the active page. One built Gui is shared (serve is
 from __future__ import annotations
 
 import tempfile
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 from lakekit import LakeKit, lake_roots
+from pagekit import built_app
 from runkit import active, save_settings
 
 from lakehouse.services.account import AccountService
@@ -37,15 +39,14 @@ def built() -> Iterator[Any]:
     kit = LakeKit(base=base, roots=roots, storage=storage)
     save_settings(storage, [active("idsse_public")])
     AccountService(storage).create("ops", "correct horse battery staple")
-    from lakehouse.web import main
-
     env = {
         "LAKEHOUSE_LAKE_ROOT": str(roots.lake.local_path),
         "LAKEHOUSE_RESTRICTED_ROOT": str(roots.restricted.local_path),
         "LAKEHOUSE_SESSION_SECRET": SECRET,
     }
-    app, gui = main.serve(env, run=False)
+    app, gui = built_app(kit, env)
     yield SimpleNamespace(app=app, gui=gui, kit=kit)
+    kit.close()  # the reader of the app, and the reader of the kit
 
 
 def test_every_page_var_binds(built: Any) -> None:
@@ -99,6 +100,28 @@ def test_collect_inputs_declared_per_page() -> None:
             assert not missing, f"{page_name}.{action} reads undeclared vars {missing}"
             checked += 1
     assert checked >= 2  # at least the modules page's two actions are guarded
+
+
+def test_a_navigation_fills_the_schedule_of_the_settings_page_in_its_own_context(built: Any) -> None:
+    """Taipy binds a state name in the module of the function that reads or writes it (`taipy/gui/state.py`,
+    `_set_context`); a module with no page has no context of its own, so its write lands in the context that is
+    current. The navigation hook runs before Taipy renders the page, in the shell's context. So the schedule that the
+    page-less `ui/pages/schedule.py` wrote never reached the Settings page: no status table and an empty draft, with
+    four Taipy warnings (`Variable 'schedule_rows' is not available ...`), seen in the screenshots of telemetry plan
+    Task 37. This test drives the Gui's real `State` as a navigation does; the other tests here use a namespace."""
+    gui = built.gui
+    client = "client-of-the-settings-test"
+    with built.app.test_request_context("/"), warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gui._bindings()._get_or_create_scope(client)  # a client, as its first message makes it
+        gui._Gui__set_client_id_in_context(client)
+        assert gui._get_navigated_page("settings") == "settings"  # the hook, with the real State
+        with gui._set_locals_context("lakehouse.ui.pages.settings"):  # read as the Settings page binds its names
+            state = gui._Gui__get_state()
+            rows, version = state.schedule_rows, state.schedule_version
+    unbound = [str(warning.message).splitlines()[0] for warning in caught if "is not available" in str(warning.message)]
+    assert unbound == []
+    assert rows.get("Backend") and version >= 1, (rows, version)  # the status row and the version of the saved config
 
 
 def test_nav_refresh_fills_display(built: Any) -> None:
@@ -176,7 +199,8 @@ def test_filter_save_writes_picked_module_clauses(built: Any) -> None:
         request.sid = "sid-f"  # type: ignore[attr-defined]
         built.gui.on_action(state, "save", {"action": "on_save_filter"})
     assert str(state.ll_action_notice).startswith("Done")
-    services = build_services(built.kit.storage, ResolvedRoots(roots=built.kit.roots, source="bootstrap"), env={})
+    resolved = ResolvedRoots(roots=built.kit.roots, source="bootstrap")
+    services = build_services(built.kit.storage, resolved, env={}, catalog=built.kit.reads)
     settings, _ = services.settings.load()
     module = next(m for m in settings.modules if m.module_id == "statsbomb_public")
     assert module.filter == [clause]  # the picked module got the edited clauses
@@ -358,6 +382,24 @@ def test_taipy_resolves_the_control_change_callback_by_name(built: Any) -> None:
     gui = SimpleNamespace(_lakehouse_on_change=_dispatcher)
     shell.ll_on_control_change(SimpleNamespace(get_gui=lambda: gui), "filter_module", "idsse_public")
     assert forwarded == [("filter_module", "idsse_public")]  # it forwards to the state's own Gui's dispatcher
+
+
+def test_taipy_resolves_each_cell_callback_by_name(built: Any) -> None:
+    """A marked table column names its callback in the markup (`cell_class_name[Status]=ll_cell_state`), and Taipy
+    finds a callback BY NAME (`_get_user_function`), as it does for the change callback. So each callback must be in
+    the default module. This drives Taipy's own lookup, and it calls what the lookup gives as Taipy calls it: the
+    class of the cell comes back. Seen to fail: remove `ll_cell_state` from the shell, and the lookup gives the bare
+    name, which is not a callable."""
+    from lakehouse.ui.template import CELL_CALLBACKS
+
+    cells = {"type": ("compute", "ll-cell-type-compute"), "state": ("failed", "ll-cell-status-failed")}
+    cells["freshness"] = ("fresh (3 h old, limit 36 h)", "ll-cell-fresh-fresh")
+    with built.app.test_request_context():
+        for kind, name in CELL_CALLBACKS.items():
+            resolved = built.gui._get_user_function(name)  # pyright: ignore[reportAttributeAccessIssue]
+            assert resolved is getattr(shell, name), f"Taipy does not find the callback {name!r}"
+            value, expected = cells[kind]
+            assert resolved(None, value, 0, 0, "Column") == expected
 
 
 def test_every_marked_control_names_the_shared_callback() -> None:

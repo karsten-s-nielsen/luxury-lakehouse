@@ -41,11 +41,12 @@ import re
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import Final
+from datetime import datetime, timedelta
+from typing import Final, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
+from lakehouse.clock import utc_now
 from lakehouse.errors import (
     IntegrityError,
     LeaseLedgerError,
@@ -69,14 +70,19 @@ __all__ = [
     "Clock",
     "Lease",
     "LeaseState",
+    "LeaseStatus",
     "RunAnchor",
     "SkipRecord",
+    "UnendedState",
     "anchor_intervals",
     "anchor_key",
     "fold_skip_records",
     "lease_key",
     "marker_key",
     "remove_anchors",
+    "run_lease_status",
+    "run_lease_statuses",
+    "unended_run_states",
     "write_skip_record",
 ]
 
@@ -96,12 +102,12 @@ _RUN_ID: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 _RUN_IN_PROGRESS: Final = "skipped: run in progress"
 
 Clock = Callable[[], datetime]
+#: Whether a run still holds the lease (`run_lease_statuses`).
+LeaseStatus = Literal["live", "ended", "unknown"]
+#: The state of a run that has no end: it holds the lease, or it stopped before it wrote its end.
+UnendedState = Literal["running", "interrupted"]
 
 _log = get_logger(__name__)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def lease_key(generation: int) -> str:
@@ -213,7 +219,7 @@ def _skip_key(run_id: str) -> str:
 
 
 def write_skip_record(
-    storage: Storage, *, run_id: str, reason: str, blocking_run_id: str | None, clock: Clock = _utc_now
+    storage: Storage, *, run_id: str, reason: str, blocking_run_id: str | None, clock: Clock = utc_now
 ) -> None:
     """Write `runs/skipped/<run_id>.json` in the lake root. It is outside the catalog, so no lease is needed."""
     record = SkipRecord(run_id=run_id, reason=reason, at=clock(), blocking_run_id=blocking_run_id)
@@ -292,6 +298,61 @@ def _held_until(storage: Storage, generation: int, state: LeaseState | None) -> 
     return state.expires_at + TAKEOVER_GRACE
 
 
+def run_lease_statuses(storage: Storage, run_ids: Iterable[str], *, clock: Clock = utc_now) -> dict[str, LeaseStatus]:
+    """Whether each of `run_ids` still holds the single-writer lease, read from the generation objects of the lake
+    (telemetry spec B10).
+
+    - `live`: the newest generation names the run, it is not released, and the moment at which another run may take
+      the lease (`expires_at + TAKEOVER_GRACE`) has not passed. This is the rule of `Lease.acquire`: a run reads
+      `live` exactly as long as it blocks the next run. So a killed job, which never releases, reads `live` for at
+      most the lease time and the grace.
+    - `ended`: the run's generation is released or expired, or a newer generation exists (the lease has one holder).
+    - `unknown`: no generation object names the run. It is pruned, it is not parsable, or the run wrote none.
+
+    It reads the lake only, so the web app can call it. A page asks for a run that has no history row: a killed job
+    leaves its progress object at `running` for ever, and the lease tells the two cases apart.
+
+    One listing, and one read for each generation from the newest one down to the last run that is asked for. With
+    no run id it reads nothing.
+
+    Only a missing object (`FileNotFoundError`, the storage contract) reads as "names no run". Every other error of
+    a read propagates: on the Space a read is an HTTP request, and a timeout or an HTTP error is an `OSError` too.
+    It says nothing of the run, so it must not become a run state (a page would show a live run as interrupted)."""
+    wanted = set(run_ids)
+    found: dict[str, LeaseStatus] = {}
+    if wanted:
+        for position, generation in enumerate(reversed(_generations(storage))):
+            if len(found) == len(wanted):
+                break
+            try:
+                state = _read_state(storage, generation)
+            except FileNotFoundError:  # pruned between the listing and this read: it names no run
+                continue
+            if state is None or state.run_id not in wanted or state.run_id in found:
+                continue
+            held = position == 0 and not state.released and clock() <= _held_until(storage, generation, state)
+            found[state.run_id] = "live" if held else "ended"
+    return {run_id: found.get(run_id, "unknown") for run_id in wanted}
+
+
+def run_lease_status(storage: Storage, run_id: str, *, clock: Clock = utc_now) -> LeaseStatus:
+    """The lease status of one run (see `run_lease_statuses`)."""
+    return run_lease_statuses(storage, [run_id], clock=clock)[run_id]
+
+
+def unended_run_states(storage: Storage, run_ids: Iterable[str], *, clock: Clock = utc_now) -> dict[str, UnendedState]:
+    """The state of each of `run_ids`, for runs that have no end: `running` while the run holds a live lease, and
+    `interrupted` when its lease is released, expired or gone (telemetry spec B10).
+
+    A run has no end when its progress object says `running` and it has no history row, or when a card of it has
+    match rows and no run row. Both are true for a live run and for a killed job, and the lease tells the two apart.
+    This is the one home of that rule: the run service and the page service ask here (telemetry spec O2). The reads
+    and the errors are those of `run_lease_statuses`."""
+    wanted = list(run_ids)
+    statuses = run_lease_statuses(storage, wanted, clock=clock)
+    return {run_id: ("running" if statuses[run_id] == "live" else "interrupted") for run_id in wanted}
+
+
 def _read_head(ledger: LeaseLedger, when: str) -> LedgerHead:
     """The ledger head; any failure stops the acquisition loudly (an outage or an unreadable entry is never a free
     lease, T6 spec D1)."""
@@ -351,7 +412,7 @@ class Lease:
         return self._state.run_id
 
     @classmethod
-    def acquire(cls, storage: Storage, *, holder_id: str, run_id: str, clock: Clock = _utc_now) -> Lease | None:
+    def acquire(cls, storage: Storage, *, holder_id: str, run_id: str, clock: Clock = utc_now) -> Lease | None:
         """Take the next generation, or write a skip record and return `None`."""
         _skip_key(run_id)  # validate the run id before any write
         ledger = storage.lease_ledger()

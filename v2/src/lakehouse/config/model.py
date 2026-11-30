@@ -186,14 +186,17 @@ class ComputeConfig(_Frozen):
     stay within the scheduled job's `--timeout` (21,600 s, `docs/ops/deploy.md`). The compute stops at its own
     deadline: a layer's hard deadline is `budget - finish_reserve` (layer 1 also leaves `layer2_reserve` for layer 2);
     its soft deadline, after which no new match starts, is the hard deadline minus `worst_match_seconds`.
-    `check_every_frames` is how often a scorer checks for a stop inside a match. The defaults are the HF `cpu-basic`
-    calibration (perf plan Task 11 Step 3, 2026-11-24), each with a margin of 25 % or more: see `docs/ops/deploy.md`."""
+    No scorer reads `check_every_frames` since 2026-11-25: a scorer checks for a stop before each wave or chunk
+    (`compute/tuning.py`). The key stays, because a saved config holds it and unknown keys are refused. The defaults
+    are the HF `cpu-basic` calibration, each with a margin of 25 % or more: perf plan Task 11 Step 3 (2026-11-24),
+    and telemetry plan Task 27 Step 8 (2026-11-28) for `finish_reserve_seconds` and `worst_match_seconds`, which
+    cover the tracking group since then. See `docs/ops/deploy.md`."""
 
     budget_seconds: int = Field(default=21300, ge=60)
     startup_allowance_seconds: int = Field(default=300, ge=0)
-    finish_reserve_seconds: int = Field(default=450, ge=0)
+    finish_reserve_seconds: int = Field(default=500, ge=0)
     layer2_reserve_seconds: int = Field(default=7200, ge=0)
-    worst_match_seconds: int = Field(default=105, ge=0)
+    worst_match_seconds: int = Field(default=1950, ge=0)
     check_every_frames: int = Field(default=500, ge=1)
 
     @model_validator(mode="after")

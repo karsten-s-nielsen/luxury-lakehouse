@@ -163,7 +163,15 @@ class SystemdBackend:
             enabled = (
                 self._systemctl(base, "is-enabled", f"{self._name}.timer", check=False).stdout.strip() == "enabled"
             )
-            result = self._systemctl(base, "show", "-p", "Result", "--value", f"{self._name}.service", check=False)
+            service = f"{self._name}.service"
+            result = self._systemctl(base, "show", "-p", "Result", "--value", service, check=False)
+            # systemd gives `Result=success` also for a service that never started; the start time of its main
+            # process (0, or none) says that it has not run, so there is no last result yet
+            started = self._systemctl(
+                base, "show", "-p", "ExecMainStartTimestampMonotonic", "--value", service, check=False
+            )
+            ran = started.stdout.strip() not in ("", "0")
+            last = (result.stdout.strip() or None) if ran else None
             upcoming = next_run(parse_cron(cron), datetime.now().astimezone()) if cron and enabled else None
-            return ScheduleStatus("systemd", True, enabled, cron, upcoming, result.stdout.strip() or None)
+            return ScheduleStatus("systemd", True, enabled, cron, upcoming, last)
         return ScheduleStatus("systemd", False, False, None, None, None)

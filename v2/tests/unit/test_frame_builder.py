@@ -271,6 +271,34 @@ def test_build_match_frame_skillcorner() -> None:
     assert frame["x"].between(0, 105).all() and frame["y"].between(0, 68).all()
 
 
+@pytest.mark.parametrize("provider", ["gradientsports", "idsse", "skillcorner"])
+def test_the_frame_is_the_same_whatever_order_the_lake_gives_its_rows(provider: str) -> None:
+    """A read with no ORDER BY gives its rows in an order that can differ between two runs (DuckDB scans in
+    parallel). A scorer takes the players of a frame in row order, and the shape graph breaks a tie by that order.
+    On the largest gradientsports match of the Mac lake two scorings gave different labels (2026-11-26). So the
+    builder gives ONE row order: period, frame, the players before the ball, team, player."""
+    frames, ball = _v2_views()
+    built = build_match_frame(_fake_cat(frames, ball), 1, provider=provider, record_keys=(1,))
+    for seed in (3, 7):
+        mixed = frames.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+        mixed_ball = ball.sample(frac=1.0, random_state=seed + 1).reset_index(drop=True)
+        again = build_match_frame(_fake_cat(mixed, mixed_ball), 1, provider=provider, record_keys=(1,))
+        pd.testing.assert_frame_equal(again, built)
+    order = list(
+        zip(
+            built["period_id"].tolist(),
+            built["frame_id"].tolist(),
+            built["is_ball"].tolist(),
+            built["team_id"].astype("Int64").fillna(0).tolist(),
+            built["player_id"].astype("Int64").fillna(0).tolist(),
+            strict=True,
+        )
+    )
+    assert order == sorted(order)
+    assert list(built.index) == list(range(len(built)))  # a plain index: a scorer may read rows by position
+    assert len(built) == 8 * 5 and int(built["is_ball"].sum()) == 8  # 4 players and the ball, in each of 8 frames
+
+
 @pytest.mark.parametrize("provider", ["gradientsports", "skillcorner"])
 def test_build_match_frame_needs_a_frame_rate(provider: str) -> None:
     """A null `fct_match_params.frame_rate` fails loud here, not deep in silly-kicks (2026-11-06 Mac run: smooth_frames

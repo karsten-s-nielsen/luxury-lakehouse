@@ -7,25 +7,11 @@ any exception (a 5xx/timeout) as a denial, which these pin against.
 
 from __future__ import annotations
 
-import importlib.util
-import sys
-from pathlib import Path
-from types import ModuleType
 from typing import Any
 
-V2_ROOT = Path(__file__).resolve().parents[2]
+from sourcekit import load_script
 
-
-def _load() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("v2_check_hf_token", V2_ROOT / "scripts" / "check_hf_token.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-chk = _load()
+chk = load_script("check_hf_token")
 
 
 class _Resp:

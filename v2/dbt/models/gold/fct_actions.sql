@@ -15,5 +15,6 @@ select
     end_y,
     type_id,
     result_id,
-    bodypart_id
+    bodypart_id,
+    cross_native
 from {{ ref('stg__spadl_actions') }}

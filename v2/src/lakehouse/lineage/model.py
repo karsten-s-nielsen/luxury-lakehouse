@@ -15,6 +15,7 @@ from typing import Final, Literal, cast
 
 import duckdb
 
+from lakehouse.catalog.tables import table_exists
 from lakehouse.hashing import Wrapper
 from lakehouse.ids.native import Channel, Provider
 
@@ -81,11 +82,7 @@ def write_lineage(conn: duckdb.DuckDBPyConnection, rows: Sequence[LineageRow]) -
 
 def read_lineage(conn: duckdb.DuckDBPyConnection) -> list[LineageRow]:
     """Every lineage row, ordered by match, channel, artifact and content hash; `[]` before the first write."""
-    exists = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [LINEAGE_TABLE],
-    ).fetchone()
-    if exists is None or not exists[0]:
+    if not table_exists(conn, LINEAGE_TABLE):
         return []
     rows = conn.execute(
         f"SELECT {_NAMES} FROM lake.main.{LINEAGE_TABLE} "  # noqa: S608 - constant names

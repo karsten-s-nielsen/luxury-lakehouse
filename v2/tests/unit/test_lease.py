@@ -31,6 +31,9 @@ from lakehouse.storage.lease import (
     lease_key,
     marker_key,
     remove_anchors,
+    run_lease_status,
+    run_lease_statuses,
+    unended_run_states,
     write_skip_record,
 )
 from lakehouse.storage.local import LocalStorage
@@ -606,3 +609,182 @@ def test_confirm_ignores_a_renew_after_takeover(tmp_path: Path) -> None:
     old.renew()  # a plain put: it succeeds although generation 2 exists
     with pytest.raises(LeaseLostError, match="generation 2"):
         old.confirm()
+
+
+# --- the lease status of a run, for "running or interrupted" (telemetry spec B10) -------------------------------------
+
+
+def test_a_held_lease_is_live(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    assert Lease.acquire(storage, holder_id="h", run_id="r1") is not None
+    assert run_lease_status(storage, "r1") == "live"
+
+
+def test_a_released_lease_is_ended(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    lease = Lease.acquire(storage, holder_id="h", run_id="r1")
+    assert lease is not None
+    lease.release()
+    assert run_lease_status(storage, "r1") == "ended"
+
+
+def test_an_expired_lease_is_live_inside_the_grace_and_ended_after_it(tmp_path: Path) -> None:
+    # A killed job: no heartbeat and no release. Its lease reads `live` for the lease time and the takeover grace.
+    storage = _lake(tmp_path)
+    clock = Clock(datetime.now(UTC))
+    assert Lease.acquire(storage, holder_id="h", run_id="r1", clock=clock) is not None
+    expires_at = clock.now + LEASE_TTL
+    clock.now = expires_at + timedelta(minutes=1)
+    assert run_lease_status(storage, "r1", clock=clock) == "live"
+    clock.now = expires_at + timedelta(minutes=3)
+    assert run_lease_status(storage, "r1", clock=clock) == "ended"
+
+
+def test_the_grace_ends_at_the_moment_a_new_run_can_take_the_lease(tmp_path: Path) -> None:
+    # One rule for the reader and for `Lease.acquire`: a run reads `live` exactly as long as it blocks the next run.
+    storage = _lake(tmp_path)
+    clock = Clock(datetime.now(UTC))
+    assert Lease.acquire(storage, holder_id="h", run_id="r1", clock=clock) is not None
+    clock.advance(LEASE_TTL + TAKEOVER_GRACE)
+    assert run_lease_status(storage, "r1", clock=clock) == "live"
+    assert Lease.acquire(storage, holder_id="h", run_id="r2", clock=clock) is None
+    clock.advance(timedelta(seconds=1))
+    assert run_lease_status(storage, "r1", clock=clock) == "ended"
+    assert Lease.acquire(storage, holder_id="h", run_id="r3", clock=clock) is not None
+
+
+def test_a_run_with_no_generation_is_unknown(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    assert run_lease_status(storage, "r1") == "unknown"  # a lake with no lease
+    assert Lease.acquire(storage, holder_id="h", run_id="r1") is not None
+    assert run_lease_status(storage, "r2") == "unknown"  # a run that no generation names
+
+
+def test_an_older_generation_is_ended_and_the_newest_decides_by_its_own_state(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    first = Lease.acquire(storage, holder_id="h", run_id="r1")
+    assert first is not None
+    first.release()
+    assert Lease.acquire(storage, holder_id="h", run_id="r2") is not None
+    assert (run_lease_status(storage, "r1"), run_lease_status(storage, "r2")) == ("ended", "live")
+
+
+def test_a_newer_generation_ends_an_older_one_whatever_the_readers_clock_says(tmp_path: Path) -> None:
+    # The lease has one holder. A reader whose clock is behind the taker's (the grace tolerates such a skew) must
+    # not read two live runs: a newer generation proves that the older one has ended.
+    storage = _lake(tmp_path)
+    start = datetime.now(UTC)
+    assert Lease.acquire(storage, holder_id="h", run_id="r1", clock=Clock(start)) is not None  # killed: no release
+    taker = Clock(start + LEASE_TTL + TAKEOVER_GRACE + timedelta(seconds=1))
+    assert Lease.acquire(storage, holder_id="h", run_id="r2", clock=taker) is not None
+    reader = Clock(start + timedelta(minutes=1))
+    assert run_lease_statuses(storage, ["r1", "r2"], clock=reader) == {"r1": "ended", "r2": "live"}
+
+
+def test_an_unparsable_generation_names_no_run(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    first = Lease.acquire(storage, holder_id="h", run_id="r1")
+    assert first is not None
+    first.release()
+    storage.put("lake", lease_key(2), b"{partial")  # the next run's generation object, half written
+    assert run_lease_status(storage, "r1") == "ended"
+    assert run_lease_status(storage, "r2") == "unknown"
+
+
+class _CountingReads(LocalStorage):
+    """Counts the listings and the reads of the lease objects. It can lose one object after it was listed, and it
+    can fail the read of one object as a bucket does that does not answer."""
+
+    def __init__(self, roots: RootMap) -> None:
+        super().__init__(roots)
+        self.listings = 0
+        self.reads: list[str] = []
+        self.lost: str | None = None
+        self.unanswered: str | None = None
+
+    def list(self, root: Root, prefix: str) -> Iterator[ObjectInfo]:
+        self.listings += 1
+        return super().list(root, prefix)
+
+    def get(self, root: Root, key: str) -> bytes:
+        self.reads.append(key)
+        if key == self.lost:
+            raise FileNotFoundError(key)
+        if key == self.unanswered:
+            raise ConnectionError(f"the bucket did not answer for {key}")  # an `OSError`, as an HTTP error is
+        return super().get(root, key)
+
+
+def _three_runs(tmp_path: Path) -> _CountingReads:
+    """Generations 1 to 3: `r1` and `r2` released, `r3` held."""
+    init_lake(ResolvedRoots(roots=_roots(tmp_path), source="cli"), bootstrap_file=tmp_path / "boot.json")
+    storage = _CountingReads(_roots(tmp_path))
+    for run_id in ("r1", "r2"):
+        lease = Lease.acquire(storage, holder_id="h", run_id=run_id)
+        assert lease is not None
+        lease.release()
+    assert Lease.acquire(storage, holder_id="h", run_id="r3") is not None
+    storage.listings, storage.reads = 0, []
+    return storage
+
+
+def test_the_statuses_of_several_runs_come_from_one_pass_over_the_generations(tmp_path: Path) -> None:
+    storage = _three_runs(tmp_path)
+    assert run_lease_statuses(storage, ["r3", "r2", "gone"]) == {"r3": "live", "r2": "ended", "gone": "unknown"}
+    assert storage.listings == 1
+    assert storage.reads == [lease_key(3), lease_key(2), lease_key(1)]  # `gone` is in no generation: all are read
+    storage.listings, storage.reads = 0, []
+    assert run_lease_statuses(storage, ["r3"]) == {"r3": "live"}
+    assert (storage.listings, storage.reads) == (1, [lease_key(3)])  # the newest run: one read
+    storage.listings, storage.reads = 0, []
+    assert run_lease_statuses(storage, []) == {}
+    assert (storage.listings, storage.reads) == (0, [])  # nothing is asked: nothing is read
+
+
+def test_a_generation_that_is_pruned_after_the_listing_names_no_run(tmp_path: Path) -> None:
+    storage = _three_runs(tmp_path)
+    storage.lost = lease_key(2)
+    assert run_lease_statuses(storage, ["r1", "r2"]) == {"r1": "ended", "r2": "unknown"}
+
+
+def test_a_read_that_fails_is_not_taken_for_a_pruned_generation(tmp_path: Path) -> None:
+    # Review finding SKTI-B-01. On the Space a read is an HTTP request, and a timeout or an HTTP error is an
+    # `OSError` too. It says nothing of the run: if it read as "no generation names the run", a page would show a
+    # live run as interrupted, with no trace of the failed read.
+    storage = _three_runs(tmp_path)
+    assert run_lease_statuses(storage, ["r3"]) == {"r3": "live"}
+    storage.unanswered = lease_key(3)
+    with pytest.raises(ConnectionError, match="did not answer"):
+        run_lease_statuses(storage, ["r3"])
+    storage.unanswered = lease_key(1)  # also for an older generation: the run that it names would read `unknown`
+    with pytest.raises(ConnectionError, match="did not answer"):
+        run_lease_statuses(storage, ["r1"])
+
+
+# --- the state of a run with no end, for both services (telemetry spec O2) --------------------------------------------
+
+
+def test_a_run_with_no_end_is_running_under_a_live_lease_and_interrupted_under_each_other(tmp_path: Path) -> None:
+    """A run with no end is `running` while it holds the lease, and `interrupted` when its lease is released, expired
+    or gone. The run service and the page service each wrote this rule themselves (review finding SKTI-R-B05). It has
+    one home now, beside the lease status that it reads."""
+    storage = _three_runs(tmp_path)
+    assert unended_run_states(storage, ["r3", "r2", "gone"]) == {
+        "r3": "running",
+        "r2": "interrupted",
+        "gone": "interrupted",
+    }
+    assert storage.listings == 1  # one pass over the generations for all the runs, as for the lease statuses
+    storage.listings = 0
+    assert unended_run_states(storage, []) == {}
+    assert storage.listings == 0  # nothing is asked: nothing is read
+
+
+def test_a_killed_job_is_running_until_another_run_can_take_its_lease(tmp_path: Path) -> None:
+    storage = _lake(tmp_path)
+    clock = Clock(datetime.now(UTC))
+    assert Lease.acquire(storage, holder_id="h", run_id="r1", clock=clock) is not None
+    clock.advance(LEASE_TTL + TAKEOVER_GRACE)
+    assert unended_run_states(storage, ["r1"], clock=clock) == {"r1": "running"}
+    clock.advance(timedelta(seconds=1))
+    assert unended_run_states(storage, ["r1"], clock=clock) == {"r1": "interrupted"}

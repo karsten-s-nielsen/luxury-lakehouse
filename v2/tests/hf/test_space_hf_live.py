@@ -39,6 +39,7 @@ from lakehouse.ids.keys import match_key
 from lakehouse.runs.history import read_table
 from lakehouse.schedule.hf_jobs import JOBS_TOKEN_ENV, SCHEDULED_JOB_ID_ENV, HfJobsSchedule
 from lakehouse.services.account import AccountService
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.settings import SettingsService
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.roots import HF_TOKEN_ENV, default_bootstrap_file, resolve_roots
@@ -51,9 +52,11 @@ from lakehouse.wiring import build_services
 pytestmark = [pytest.mark.hf, pytest.mark.hf_space]
 
 _TEST_SCHED_ENV = "LAKEHOUSE_HF_TEST_SCHEDULED_JOB_ID"
-_LAKE_PAGES = frozenset({"monitoring", "runs", "review", "modules"})  # §19.5: ≤ 500 ms cached
+# §19.5: ≤ 500 ms cached. `workflows` reads the card telemetry of every run (telemetry spec C1), so it is a lake
+# page with the same budget; the offline latency test holds it on a seeded lake of thirty runs.
+_LAKE_PAGES = frozenset({"monitoring", "runs", "review", "modules", "workflows"})
 # Data sources loads its editor on demand (audit D1), so navigate is a lake read; Settings reads the schedule backend.
-_EXTERNAL_PAGES = frozenset({"settings"})  # network / HF-jobs API; §19.4 page-load bound: ≤ 3 s
+_EXTERNAL_PAGES = frozenset({"settings"})  # network / HF-jobs API; §19.5 page-load bound: ≤ 3 s
 _SIGNIN_NOTICE_MARK = "Sign in to view this page."
 
 
@@ -171,27 +174,34 @@ def test_space_token_cannot_touch_the_control_repo(space: HfStorage) -> None:
     assert write.value.response.status_code in (401, 403, 404), f"write: HTTP {write.value.response.status_code}"
 
 
-def test_every_page_renders_for_both_scopes_and_lake_pages_are_cached_fast(space: HfStorage) -> None:
-    """item 16 + item 3 / §19.4 + §19.5. Every Ops page renders for an operator (full content) and for a public caller
-    (the sign-in notice, unless the page is anon-viewable). Each route's first render meets the §19.4 page-load bound
+def test_every_page_renders_for_both_scopes_and_lake_pages_are_cached_fast(
+    space: HfStorage, request: pytest.FixtureRequest
+) -> None:
+    """item 16 + item 3 / §19.5 (first page load within 3 s, cached interaction within 500 ms). Every Ops page
+    renders for an operator (full content) and for a public caller (the sign-in notice, unless the page is
+    anon-viewable). Each route's first render meets the §19.5 page-load bound
     (≤ 3 s). "Cold" here (review V2UI-IMPL-28): the TRUE cold start is the first route's first render — the Space's
     object cache is empty then; later routes' first renders are partly warm (shared catalog version), so their ≤ 3 s
-    check is weaker than a cold-start check — only the first route measures a true cold start. The six lake-read pages
+    check is weaker than a cold-start check — only the first route measures a true cold start. The five lake-read pages
     meet the §19.5 500 ms
-    cached-interaction budget on the warm second render (authoritative here — HF's object cache warms the re-render; the
-    offline test gives `review` a 1.0 s local carve-out, §29.19); the two external pages (`filters`, `schedule`) meet
-    the 3 s bound on both renders (§29.18). A Flask test client confirms the sign-in guard redirects an anonymous
-    caller."""
+    cached-interaction budget on the warm second render (authoritative here: the one catalog reader of the page
+    services keeps its attachment, telemetry spec O15, and the object cache of the storage keeps the small objects;
+    the offline test gives `review` a 1.0 s local carve-out, §29.19); the two external pages (`filters`, `schedule`)
+    meet the 3 s bound on both renders (§29.18). A Flask test client confirms the sign-in guard redirects an
+    anonymous caller."""
     env = {**os.environ, SCHEDULED_JOB_ID_ENV: os.environ.get(_TEST_SCHED_ENV, "")}
     resolved = resolve_roots(cli_lake=None, cli_restricted=None, env=env, bootstrap_file=default_bootstrap_file(env))
-    services = build_services(space, resolved, env=env)
+    # the one reader of the page services, as the web entry point builds it (O15): with the environment of the services
+    catalog = CatalogReads(space, env=env)
+    request.addfinalizer(catalog.close)
+    services = build_services(space, resolved, env=env, catalog=catalog)
     for route in PAGE_MODULES:
         assert route in _LAKE_PAGES or route in _EXTERNAL_PAGES, f"unclassified page {route}"
         start = time.monotonic()
-        operator = render_for(route, services, "operator")  # the COLD first render of this route (§19.4 page load)
+        operator = render_for(route, services, "operator")  # the COLD first render of this route (§19.5 page load)
         cold_ms = (time.monotonic() - start) * 1000
         assert operator.strip(), f"the {route} page rendered empty for an operator"
-        assert cold_ms <= 3000, f"the {route} cold first render took {cold_ms:.0f} ms (budget 3000 ms, §19.4)"
+        assert cold_ms <= 3000, f"the {route} cold first render took {cold_ms:.0f} ms (budget 3000 ms, §19.5)"
         public = render_for(route, services, "public")
         if anon_viewable(route):
             assert public.strip() and _SIGNIN_NOTICE_MARK not in public, f"{route} is anon-viewable but was hidden"

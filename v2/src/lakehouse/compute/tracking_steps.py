@@ -25,6 +25,7 @@ import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import pyarrow as pa
 
 from lakehouse.compute import input_key as ik
+from lakehouse.compute import tuning
 from lakehouse.compute.base import (
     ComputeOutcome,
     GroupMember,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from lakehouse.bronze.writers import BronzeWriter
     from lakehouse.catalog.working import WorkingCatalog
     from lakehouse.compute.reads import InputRead
+    from lakehouse.compute.recorder import Visit
     from lakehouse.config.model import ResourceCaps
     from lakehouse.runs._common import ErrorSink
 
@@ -135,6 +137,11 @@ class TrackingFrameMetrics:
     shape_scorer: Callable[..., pa.Table] = field(default=shape_graph_values)
     writer: BronzeWriter | None = None
 
+    @property
+    def code_modules(self) -> Mapping[str, tuple[str, ...]]:
+        """Each member's name -> the modules whose code its skip key digests."""
+        return {_PITCH.step: PITCH_CODE_MODULES, _SHAPE.step: SHAPE_CODE_MODULES}
+
     def __call__(
         self,
         cat: WorkingCatalog,
@@ -150,26 +157,31 @@ class TrackingFrameMetrics:
         pitch_static = ik.static_part(PITCH_CODE_MODULES)
         shape_static = ik.static_part(SHAPE_CODE_MODULES)
 
-        def produce(row: Any, match_key: int) -> dict[str, GroupResult]:
+        def produce(row: Any, match_key: int, visit: Visit) -> dict[str, GroupResult]:
             provider = str(row[1])
-            # one record-key lookup per match feeds the key reads AND the frame build (perf spec §7.4a item 6)
-            record_keys = ik.match_record_keys(conn, match_key)
-            hashes = _read_hashes(conn, _PITCH_READS, match_key, provider, record_keys)
-            keys = _frame_metric_keys(hashes, pitch_static, shape_static)
             results: dict[str, GroupResult] = {}
-            for member in (_PITCH, _SHAPE):
-                if _already_computed(conn, member.output_table, match_key, keys[member.step]):
-                    results[member.step] = SkipReason.DONE
+            # the key reads serve both members, so their time is split between the two cards (telemetry spec B3)
+            with visit.phase("check", _PITCH.step, _SHAPE.step):
+                # one record-key lookup per match feeds the key reads AND the frame build (perf spec §7.4a item 6)
+                record_keys = ik.match_record_keys(conn, match_key)
+                hashes = _read_hashes(conn, _PITCH_READS, match_key, provider, record_keys)
+                keys = _frame_metric_keys(hashes, pitch_static, shape_static)
+                for member in (_PITCH, _SHAPE):
+                    if _already_computed(conn, member.output_table, match_key, keys[member.step]):
+                        results[member.step] = SkipReason.DONE
             stale = [m for m in (_PITCH, _SHAPE) if m.step not in results]
             if not stale:
                 return results
-            frame = self.frame_builder(cat, match_key, provider=provider, record_keys=record_keys)
+            # one frame build for the stale members: its time is split among the cards that use it
+            with visit.phase("build", *(m.step for m in stale)):
+                frame = self.frame_builder(cat, match_key, provider=provider, record_keys=record_keys)
             for member in stale:
                 if len(frame) == 0:
                     results[member.step] = SkipReason.EMPTY
                     continue
                 try:
-                    arrow = self._score(member, frame, conn, match_key, provider, control)
+                    with visit.phase("score", member.step):
+                        arrow = self._score(member, frame, conn, match_key, provider, control, visit)
                 except (*FATAL, ComputeAbandoned):
                     raise  # a control error, or the hard deadline/stop: the whole match is deferred, nothing written
                 except Exception as exc:  # noqa: BLE001 - this scorer fails alone; the other stands (perf spec §7.3)
@@ -182,6 +194,7 @@ class TrackingFrameMetrics:
 
         return run_per_match_group(
             cat,
+            step="+".join(self.names),
             members=(_PITCH, _SHAPE),
             matches=matches,
             match_key_of=lambda r: int(r[0]),
@@ -201,6 +214,7 @@ class TrackingFrameMetrics:
         match_key: int,
         provider: str,
         control: ComputeControl,
+        visit: Visit,
     ) -> pa.Table:
         if member is _PITCH:
             home, away = home_and_away(frame, _home_team(conn, match_key, provider))
@@ -208,10 +222,14 @@ class TrackingFrameMetrics:
                 frame,
                 home_team_id=home,
                 away_team_id=away,
+                wave_frames=tuning.WAVE_FRAMES,
+                max_frames_per_chunk=tuning.MAX_FRAMES_PER_CHUNK,
                 should_stop=control.should_stop,
-                check_every=control.check_every,
+                visit=visit,
             )
-        return self.shape_scorer(frame, should_stop=control.should_stop, check_every=control.check_every)
+        return self.shape_scorer(
+            frame, chunk_frames=tuning.SHAPE_CHUNK_FRAMES, should_stop=control.should_stop, visit=visit
+        )
 
 
 @dataclass(frozen=True)
@@ -225,6 +243,11 @@ class LineBreaking:
     frame_builder: Callable[..., pd.DataFrame] = field(default=build_match_frame)
     scorer: Callable[..., pa.Table] = field(default=line_breaking_values)
     writer: BronzeWriter | None = None
+
+    @property
+    def code_modules(self) -> Mapping[str, tuple[str, ...]]:
+        """The step's name -> the modules whose code its skip key digests."""
+        return {self.name: LINE_BREAKING_CODE_MODULES}
 
     def __call__(
         self,
@@ -240,20 +263,24 @@ class LineBreaking:
         matches = conn.execute(ik.LINE_BREAKING_DISCOVERY_SQL).fetchall()
         static = ik.static_part(LINE_BREAKING_CODE_MODULES)
 
-        def produce(row: Any, match_key: int) -> MatchBronze | SkipReason:
+        def produce(row: Any, match_key: int, visit: Visit) -> MatchBronze | SkipReason:
             provider = str(row[1])
-            # one record-key lookup per match feeds the key reads AND the frame build (perf spec §7.4a item 6)
-            record_keys = ik.match_record_keys(conn, match_key)
-            hashes = _read_hashes(conn, _LINE_BREAKING_READS, match_key, provider, record_keys)
-            key = _key(hashes, _LINE_BREAKING_READS, static)
-            if _already_computed(conn, self.output_table, match_key, key):
+            with visit.phase("check", self.name):
+                # one record-key lookup per match feeds the key reads AND the frame build (perf spec §7.4a item 6)
+                record_keys = ik.match_record_keys(conn, match_key)
+                hashes = _read_hashes(conn, _LINE_BREAKING_READS, match_key, provider, record_keys)
+                key = _key(hashes, _LINE_BREAKING_READS, static)
+                done = _already_computed(conn, self.output_table, match_key, key)
+            if done:
                 return SkipReason.DONE
-            read = ik.ACTIONS_INPUT_READ
-            fct_actions: Any = conn.execute(read.sql, read.params(match_key, provider)).df()
-            frame = self.frame_builder(cat, match_key, provider=provider, record_keys=record_keys)
+            with visit.phase("build", self.name):
+                read = ik.ACTIONS_INPUT_READ
+                fct_actions: Any = conn.execute(read.sql, read.params(match_key, provider)).df()
+                frame = self.frame_builder(cat, match_key, provider=provider, record_keys=record_keys)
             if len(fct_actions) == 0 or len(frame) == 0:
                 return SkipReason.EMPTY
-            arrow = self.scorer(actions_for_scorer(fct_actions), frame)
+            with visit.phase("score", self.name):
+                arrow = self.scorer(actions_for_scorer(fct_actions), frame, visit=visit)
             if arrow.num_rows == 0:
                 return SkipReason.EMPTY
             return MatchBronze(data=arrow, source_hash=key)

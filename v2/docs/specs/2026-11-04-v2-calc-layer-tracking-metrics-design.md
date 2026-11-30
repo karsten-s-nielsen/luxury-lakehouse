@@ -39,6 +39,13 @@ compute, SPADL, or line_breaking code is built; Tasks 1–3b (green) stand.
 the silly-kicks batch upgrade, and idsse SPADL ships marked as known incomplete. Where the text above or D3/D8/D9
 lists pitch_control and shape_graphs as steps of the default run, D10 governs.
 
+**AMENDMENT 2026-11-26 (the silly-kicks upgrade cycle; spec
+`docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md`).** Section D10 is closed: its re-entry (item 6) is
+done, pitch_control and shape_graphs are in the default run again, idsse SPADL holds every action, and no card is
+`excluded` or `incomplete`. Section D4 is replaced by section 6 of that spec: the AI/ML Workflows page shows what
+each card did in its last run, from the card rows of the lake (ADR-019). Where D4 or D10 differ from that spec, that
+spec governs.
+
 ## Intent and why
 
 v2 has an ingestion layer (bronze), entity resolution (dimensions), and a thin cross-provider tracking view. It has
@@ -226,6 +233,12 @@ player. A `§9` manifest/coverage test is extended to cover the new mart. Exact 
 (D-open-1); the grain, the single-gold-view shape, and the `ref()`-only rule are fixed here.
 
 ## D4 — the AI/ML Workflows page in v2
+
+**Replaced 2026-11-26** by section 6 of `docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md` and by
+ADR-019. The typed card model of this section stays (`cards/model.py`, `cards/slice.py`). The page no longer shows
+a static graph only: it shows the state, the times, the cost estimate and the limits of each card's last run, from
+the card tables of the lake. The graph is static SVG with no script (ADR-016), not the Cytoscape rendering that
+the text below names.
 
 v1 renders the DAG from `workflow-cards/*.yaml` (each card: `id`, `name`, `type`, `status`, `depends_on`, `inputs`,
 `outputs`) as a Cytoscape/dagre graph with a detail drill-down (`hf_taipy_app/src/pages/workflows.py`,
@@ -552,6 +565,30 @@ when the computes land. This amendment revises D1/D2/D3 (the computed-metric pat
 builder and the SPADL actions sub-layer; line_breaking's inputs change) and the layer-1 table in D3.
 
 ## D10 — pitch_control and shape_graphs leave the default run; idsse SPADL ships known incomplete (owner ruling, 2026-11-23)
+
+**Closed 2026-11-26** by the silly-kicks upgrade cycle (silly-kicks 4.145.0). The re-entry of item 6, with the
+evidence of each point (Mac lake, 264 matches, 169 with tracking; the plan's ledger holds each command):
+
+- pitch_control uses the batch scorer (`compute_pitch_control_batch_from_index`), and shape_graphs uses
+  `compute_shape_graphs` and writes the players of a team-frame whose source is `ok`. Every one of 34 434 404
+  team-frames had that source.
+- idsse SPADL uses the DFL derive: 8581 actions for the 7 matches, with no difference from the silly-kicks parser
+  path on the raw files (type, result, body part, period, time, coordinates, player, team). The 18 to 27 figure is
+  gone.
+- The gradientsports action time is the converter's `eventTime` derive: each of 90 831 actions is within 1 ms of
+  the event time less the kick-off time (the gap was 0.8 s). SPADL and line_breaking were computed again.
+- The pin is `silly-kicks[parse-dfl]==4.145.0`, and the group is in `DEFAULT_COMPUTE_STEPS`
+  (`EXCLUDED_COMPUTE_STEPS` is empty).
+- The real-scale gates ran on the new scorers: the lever S oracle (no value differs, on the largest match of each
+  provider), the pitch_control backend bench, and the line_breaking chunk gate (4.25 s for the largest match, the
+  gate is 30 s). ADR-017 has the numbers (amendment of 2026-11-26).
+- The cards `pitch_control`, `shape_graphs`, `spadl_actions:idsse`, `spadl_actions:gradientsports`, `fct_actions`,
+  `line_breaking` and `fct_tracking_metrics` are `active`. Only the planned publish sink is not.
+- The `cpu-basic` calibration of `worst_match_seconds` and `finish_reserve_seconds` with the two scorers and the
+  full idsse action set is done on the HF lake (the upgrade plan's Task 27 Step 8, 2026-11-28): 1950 and 500.
+  ADR-017 has the measurements (amendment of 2026-11-26).
+
+The text below is the ruling as it stood from 2026-11-23 to 2026-11-26.
 
 **Status:** owner ruling 2026-11-23; A/B delta review round 1 answered (reports
 `D:\Development\_reviews\2026-11-23-v2-calc-d10-default-run-amendment-plan-{A,B}.md`). **D10 governs** where earlier

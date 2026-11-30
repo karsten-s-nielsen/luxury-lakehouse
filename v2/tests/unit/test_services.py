@@ -6,7 +6,9 @@ return a raw id or a token value, and every list has a limit.
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import re
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +20,9 @@ from lakekit import LakeKit, lake_roots
 from piningkit import FakePining
 from piningkit import adapter as pining_adapter
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
+from sourcekit import docstring_nodes
 
+import lakehouse
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.config.model import ModuleConfig, ScheduleConfig
 from lakehouse.config.store import ConfigStore
@@ -31,14 +35,16 @@ from lakehouse.runs.progress import write_progress
 from lakehouse.runs.run import run_ingestion
 from lakehouse.schedule.base import ScheduleStatus
 from lakehouse.services.account import AccountService
+from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.filters import FilterDiff, FilterService
 from lakehouse.services.modules import ModuleService
 from lakehouse.services.review import ReviewService
 from lakehouse.services.runs import HfRunTrigger, LocalRunTrigger, RunService
-from lakehouse.services.schedule import ScheduleService
+from lakehouse.services.schedule import ScheduleService, last_result_text
 from lakehouse.services.settings import SettingsService
 from lakehouse.sources.pining import PUBLIC_MARKER, PiningToken
 from lakehouse.storage.keys import Root
+from lakehouse.storage.lease import Lease
 from lakehouse.storage.local import LocalStorage
 from lakehouse.storage.roots import ResolvedRoots, init_lake
 
@@ -151,7 +157,7 @@ def test_storage_roots_shown_with_source(kit: LakeKit) -> None:
 def test_list_modules(kit: LakeKit) -> None:
     adapter = _idsse(kit)
     _run(kit, adapter)
-    statuses = {m.module_id: m for m in ModuleService(kit.storage, env={}).list_modules()}
+    statuses = {m.module_id: m for m in ModuleService(kit.storage, env={}, catalog=kit.reads).list_modules()}
     idsse = statuses["idsse_public"]
     assert (idsse.display_name, idsse.active, idsse.match_count) == ("IDSSE", True, 2)
     assert idsse.last_run is not None and idsse.last_run.status == "ok"
@@ -166,14 +172,16 @@ def test_list_modules(kit: LakeKit) -> None:
 def test_token_value_never_returned(kit: LakeKit) -> None:
     save_settings(kit.storage, [active("idsse_public")])
     for env in ({"PINING_FOR_THE_DATA_TOKEN": OWNER_SECRET}, {"PINING_LIST_TOKEN": OWNER_SECRET}):
-        statuses = ModuleService(kit.storage, env=env).list_modules()
+        statuses = ModuleService(kit.storage, env=env, catalog=kit.reads).list_modules()
         assert {m.token_status for m in statuses if m.module_id.endswith("_pining")} == {"present"}
         assert all(OWNER_SECRET not in text for text in _strings(statuses))
 
 
 def test_empty_filter_is_a_warning(kit: LakeKit) -> None:
     save_settings(kit.storage, [ModuleConfig(module_id="idsse_public", active=True, filter=[])])
-    [idsse] = [m for m in ModuleService(kit.storage, env={}).list_modules() if m.module_id == "idsse_public"]
+    [idsse] = [
+        m for m in ModuleService(kit.storage, env={}, catalog=kit.reads).list_modules() if m.module_id == "idsse_public"
+    ]
     assert idsse.warning == "no tournament selected: the next run downloads nothing for this module"
 
 
@@ -187,7 +195,7 @@ def _objects(kit: LakeKit) -> list[tuple[Root, str]]:
 def test_preview_never_ingests(kit: LakeKit) -> None:
     adapter = _idsse(kit)
     before = _objects(kit)
-    result = FilterService(kit.storage, _factory({"idsse_public": adapter})).preview("idsse_public")
+    result = FilterService(kit.storage, _factory({"idsse_public": adapter}), catalog=kit.reads).preview("idsse_public")
     assert result.fetched_at == NOW
     assert _objects(kit) == before  # no storage write
     assert adapter.fetched == [] and adapter.listed == 0
@@ -198,7 +206,7 @@ def test_pining_preview_public_only_marker(kit: LakeKit) -> None:
     save_settings(kit.storage, [active("idsse_pining")])
     http = FakePining("idsse", [], {})
     public = pining_adapter(http, token=PiningToken.of("test-token-pining-for-the-data", "public"))
-    result = FilterService(kit.storage, lambda module: public).preview("idsse_pining")  # type: ignore[arg-type, return-value]
+    result = FilterService(kit.storage, lambda module: public, catalog=kit.reads).preview("idsse_pining")  # type: ignore[arg-type, return-value]
     assert PUBLIC_MARKER in result.notes
 
 
@@ -219,7 +227,7 @@ def test_diff_with_360_option(kit: LakeKit) -> None:
     """Turning `statsbomb_360_only` on stops updating the ingested matches without 360 data; nothing is added."""
     adapter = _statsbomb(kit, only_360=False)
     _run(kit, adapter)
-    service = FilterService(kit.storage, _factory({"statsbomb_public": adapter}))
+    service = FilterService(kit.storage, _factory({"statsbomb_public": adapter}), catalog=kit.reads)
     settings, _ = ConfigStore(kit.storage).load()
     [module] = [m for m in settings.modules if m.module_id == "statsbomb_public"]
     diff = service.diff("statsbomb_public", module.filter, statsbomb_360_only=True)
@@ -234,7 +242,7 @@ def test_diff_widened_resumes(kit: LakeKit) -> None:
     save_settings(kit.storage, [active("statsbomb_public", statsbomb_360_only=True)])
     adapter.entries.append(adapter.later)  # type: ignore[attr-defined]  # a new match without 360 data appears
     _run(kit, adapter)  # 7526 is excluded now, 7527 is never fetched
-    service = FilterService(kit.storage, _factory({"statsbomb_public": adapter}))
+    service = FilterService(kit.storage, _factory({"statsbomb_public": adapter}), catalog=kit.reads)
     settings, _ = ConfigStore(kit.storage).load()
     [module] = [m for m in settings.modules if m.module_id == "statsbomb_public"]
     diff = service.diff("statsbomb_public", module.filter, statsbomb_360_only=False)
@@ -262,7 +270,8 @@ def test_history_and_progress(kit: LakeKit) -> None:
         message=None,
     )
     write_progress(kit.storage, running)
-    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None))
+    assert Lease.acquire(kit.storage, holder_id="host", run_id="run-live") is not None  # a live run holds the lease
+    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
     history = service.history()
     assert [(r.run_id, r.status) for r in history][:2] == [("run-live", "running"), (first.run_id, "ok")]
     assert history[1].trigger == "button" and history[1].counts.added == 2 and history[1].error_count == 0
@@ -272,6 +281,43 @@ def test_history_and_progress(kit: LakeKit) -> None:
     _no_raw_ids(history, progress)
 
 
+def _running(run_id: str, started: datetime) -> RunProgress:
+    return RunProgress(
+        run_id=run_id,
+        trigger="schedule",
+        status="running",
+        step="compute",
+        module_id=None,
+        done=0,
+        total=None,
+        started_at=started,
+        updated_at=started,
+        message=None,
+    )
+
+
+def _statuses(kit: LakeKit) -> list[tuple[str, str]]:
+    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+    return [(run.run_id, run.status) for run in service.history()]
+
+
+def test_a_run_with_no_history_row_is_running_only_while_its_lease_is_live(kit: LakeKit) -> None:
+    # A killed job leaves its progress object at `running` for ever. The lease tells what the progress cannot: the
+    # run is `running` under a live lease, and `interrupted` once that lease is released or expired (spec B10).
+    write_progress(kit.storage, _running("r1", datetime.now(UTC)))
+    lease = Lease.acquire(kit.storage, holder_id="host", run_id="r1")
+    assert lease is not None
+    assert _statuses(kit) == [("r1", "running")]
+    lease.release()
+    assert _statuses(kit) == [("r1", "interrupted")]
+
+
+def test_a_run_that_no_lease_generation_names_is_interrupted(kit: LakeKit) -> None:
+    # The generation of an old run is pruned, or the job died before it wrote one: `unknown` is not `live`.
+    write_progress(kit.storage, _running("r-old", datetime.now(UTC)))
+    assert _statuses(kit) == [("r-old", "interrupted")]
+
+
 def test_trigger_local_and_refused_on_hf(kit: LakeKit) -> None:
     started: list[Sequence[str]] = []
 
@@ -279,7 +325,7 @@ def test_trigger_local_and_refused_on_hf(kit: LakeKit) -> None:
         del kwargs
         started.append(args)
 
-    local = RunService(kit.storage, trigger=LocalRunTrigger(popen=popen))
+    local = RunService(kit.storage, trigger=LocalRunTrigger(popen=popen), catalog=kit.reads)
     result = local.trigger()
     assert result.started and started and list(started[0])[-2:] == ["--trigger", "button"]
 
@@ -287,14 +333,14 @@ def test_trigger_local_and_refused_on_hf(kit: LakeKit) -> None:
         def trigger(self) -> str:
             raise HttpStatusError(409, "https://huggingface.co/api/scheduled-jobs/sched-1/trigger")
 
-    refused = RunService(kit.storage, trigger=HfRunTrigger(Refusing())).trigger()  # type: ignore[arg-type]
+    refused = RunService(kit.storage, trigger=HfRunTrigger(Refusing()), catalog=kit.reads).trigger()  # type: ignore[arg-type]
     assert (refused.started, refused.run_id, refused.message) == (False, None, "not started: a run is already active")
 
     class Accepting:
         def trigger(self) -> str:
             return "job-77"
 
-    accepted = RunService(kit.storage, trigger=HfRunTrigger(Accepting())).trigger()  # type: ignore[arg-type]
+    accepted = RunService(kit.storage, trigger=HfRunTrigger(Accepting()), catalog=kit.reads).trigger()  # type: ignore[arg-type]
     assert accepted.started and accepted.message.startswith("started")
 
 
@@ -305,7 +351,7 @@ def test_trigger_refused_shown(kit: LakeKit) -> None:
         def trigger(self) -> str:
             raise HttpStatusError(409, "https://huggingface.co/api/scheduled-jobs/sched-1/trigger")
 
-    result = RunService(kit.storage, trigger=HfRunTrigger(Busy())).trigger()  # type: ignore[arg-type]
+    result = RunService(kit.storage, trigger=HfRunTrigger(Busy()), catalog=kit.reads).trigger()  # type: ignore[arg-type]
     assert result.started is False and result.message == "not started: a run is already active"
 
 
@@ -313,11 +359,11 @@ def test_limits_applied(kit: LakeKit) -> None:
     adapter = _idsse(kit)
     for _ in range(3):
         _run(kit, adapter)
-    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None))
+    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
     assert len(service.history(limit=2)) == 2
     with pytest.raises(ValueError, match="2000"):
         service.history(limit=2001)  # a timeline: at most 2000
-    review = ReviewService(kit.storage)
+    review = ReviewService(kit.storage, catalog=kit.reads)
     with pytest.raises(ValueError, match="500"):
         review.queue(limit=501)  # a ranking: at most 500
 
@@ -343,7 +389,7 @@ def _queued(kit: LakeKit) -> None:
 def test_review_queue_decide_and_requests(kit: LakeKit) -> None:
     save_settings(kit.storage, [active("idsse_public")])
     _queued(kit)
-    review = ReviewService(kit.storage)
+    review = ReviewService(kit.storage, catalog=kit.reads)
     queue = review.queue()
     assert {(i.left.name, i.right.name) for i in queue} == {("Germany", "Germany"), ("Barcelona", "Barcelona A")}
     germany = next(i for i in queue if i.left.name == "Germany")
@@ -362,6 +408,9 @@ def test_review_queue_decide_and_requests(kit: LakeKit) -> None:
     assert set(review.pending_requests()) == {accept, undo}  # no run has applied them yet
     batch_ids = [batch_id for batch_id, _label in review.recent_batches()]
     assert accept in batch_ids  # recent_batches surfaces the accept batch for the undo selector (audit F4)
+    # the label of a batch has the one form of a time (spec O9): it had "2026-10-28 09:00", with no zone
+    [label] = [label for batch_id, label in review.recent_batches() if batch_id == accept]
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC · team · all", label), label
     assert review.unreviewed_count() == 0
     with pytest.raises(KeyError):
         review.decide("team-0000000000000000", "confirm", operator="karsten", reason="x")
@@ -372,7 +421,7 @@ def test_decisions_export_and_import(kit: LakeKit, tmp_path: Path) -> None:
     stay behind, and a second import adds nothing."""
     save_settings(kit.storage, [active("idsse_public")])
     _queued(kit)
-    review = ReviewService(kit.storage)
+    review = ReviewService(kit.storage, catalog=kit.reads)
     queue = review.queue()
     germany = next(i for i in queue if i.left.name == "Germany")
     barcelona = next(i for i in queue if i.left.name == "Barcelona")
@@ -383,9 +432,10 @@ def test_decisions_export_and_import(kit: LakeKit, tmp_path: Path) -> None:
     assert review.export(file) == 2
     roots = lake_roots(tmp_path / "other")
     init_lake(ResolvedRoots(roots=roots, source="cli"), bootstrap_file=tmp_path / "other-boot.json")
-    other = ReviewService(LocalStorage(roots))
-    assert other.import_(file) == 2
-    assert other.import_(file) == 0
+    with CatalogReads(LocalStorage(roots)) as reads_of_the_other_lake:
+        other = ReviewService(LocalStorage(roots), catalog=reads_of_the_other_lake)
+        assert other.import_(file) == 2
+        assert other.import_(file) == 0
     copied = DecisionStore(LocalStorage(roots)).load()
     assert [(d.decided_by, d.reason) for d in copied.must_links] == [("karsten", "same national team")]
     assert [d.reason for d in copied.cannot_links] == ["B team"]
@@ -515,12 +565,15 @@ def test_services_without_restricted_access(kit: LakeKit) -> None:
     _queued(kit)
     storage = NoRestricted(kit.storage)
     roots = ResolvedRoots(roots=kit.roots, source="env")
-    ModuleService(storage, env={}).list_modules()  # type: ignore[arg-type]
-    RunService(storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None)).history()  # type: ignore[arg-type]
-    review = ReviewService(storage)  # type: ignore[arg-type]
-    review.queue()
-    review.pending_requests()
-    review.unreviewed_count()
+    # the reader is on the storage with no restricted root too: no catalog read needs that root
+    with CatalogReads(storage) as limited:  # type: ignore[arg-type]
+        ModuleService(storage, env={}, catalog=limited).list_modules()  # type: ignore[arg-type]
+        runs = RunService(storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=limited)  # type: ignore[arg-type]
+        runs.history()
+        review = ReviewService(storage, catalog=limited)  # type: ignore[arg-type]
+        review.queue()
+        review.pending_requests()
+        review.unreviewed_count()
     SettingsService(storage, roots).load()  # type: ignore[arg-type]
     with pytest.raises(PermissionError):
         storage.get("restricted", "data/x")  # the guard itself works
@@ -531,7 +584,7 @@ def test_stale_reader_after_move_shows_error(kit: LakeKit, monkeypatch: pytest.M
     the next call reads the new `CURRENT`."""
     adapter = _idsse(kit)
     _run(kit, adapter)
-    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None))
+    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
     original = CatalogReader.session
 
     class Broken:
@@ -548,7 +601,7 @@ def test_stale_reader_after_move_shows_error(kit: LakeKit, monkeypatch: pytest.M
     with pytest.raises(StaleCatalogError, match="changed while"):
         service.history()
     monkeypatch.setattr(CatalogReader, "session", original)
-    assert service.history()  # a fresh reader on the current version
+    assert service.history()  # the kept reader, on the current version
 
 
 def test_no_raw_ids_in_outputs(kit: LakeKit) -> None:
@@ -556,15 +609,161 @@ def test_no_raw_ids_in_outputs(kit: LakeKit) -> None:
     adapter = _idsse(kit)
     first = _run(kit, adapter)
     _queued(kit)
-    runs = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None))
-    review = ReviewService(kit.storage)
+    runs = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+    review = ReviewService(kit.storage, catalog=kit.reads)
     outputs: list[object] = [
-        ModuleService(kit.storage, env={}).list_modules(),
+        ModuleService(kit.storage, env={}, catalog=kit.reads).list_modules(),
         runs.history(),
         runs.progress(first.run_id),
         review.queue(),
         review.unreviewed_count(),
-        FilterService(kit.storage, _factory({"idsse_public": adapter})).diff("idsse_public", []),
+        FilterService(kit.storage, _factory({"idsse_public": adapter}), catalog=kit.reads).diff("idsse_public", []),
     ]
     _no_raw_ids(*outputs)
     assert any("Germany" in text for text in _strings(outputs))  # names, not ids, reach the page
+
+
+def test_the_state_of_an_unended_run_comes_from_one_function() -> None:
+    """Spec O2: the run service and the page service ask the one function of the lease module for the state of a run
+    with no end. Neither reads a lease status, and neither writes the rule itself (`running` under a live lease,
+    `interrupted` under each other)."""
+    import inspect
+
+    from lakehouse.services import runs as runs_service
+    from lakehouse.services import workflows as workflows_service
+
+    for module in (runs_service, workflows_service):
+        source = inspect.getsource(module)
+        assert "unended_run_states(" in source, module.__name__
+        assert "run_lease_statuses" not in source, module.__name__
+        assert '"live"' not in source, module.__name__
+
+
+# --- one reader for the page services (telemetry spec O15, rule 1) ----------------------------------------------------
+
+
+def test_build_services_gives_each_page_service_the_one_reader(
+    kit: LakeKit, attaches: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The composition root gives the one reader of the process to each page service, and no page service builds a
+    reader. So the reads of all five page services make one attachment. Before, each read made one."""
+    from lakehouse import wiring
+
+    adapter = _idsse(kit)
+    assert _run(kit, adapter).status == "ok"
+
+    # the source listing of the filter diff is faked: the test is offline. Its catalog read is the real one.
+    def adapters_of_the_test(settings: object, *, env: object) -> dict[str, FakeAdapter]:
+        return {"idsse_public": adapter}
+
+    monkeypatch.setattr(wiring, "build_adapters", adapters_of_the_test)
+    attaches.clear()  # the run of the set-up attached the catalog too
+    resolved = ResolvedRoots(roots=kit.roots, source="bootstrap")
+    services = wiring.build_services(kit.storage, resolved, env={}, catalog=kit.reads)
+    assert services.modules.list_modules()
+    assert isinstance(services.filters.diff("idsse_public", []), FilterDiff)
+    assert services.runs.history()
+    services.review.queue()
+    services.review.unreviewed_count()
+    assert services.workflows.records()
+    services.workflows.timeline()
+    assert len(attaches) == 1, attaches
+    assert kit.reads.attach_count == 1
+
+
+def _builders(sources: Iterable[tuple[str, str]]) -> dict[str, list[str]]:
+    """For each of the two reader classes: the files that build one."""
+    built: dict[str, list[str]] = {"CatalogReader": [], "CatalogReads": []}
+    for name, source in sources:
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Call):
+                continue
+            called = node.func
+            made = (
+                called.id if isinstance(called, ast.Name) else called.attr if isinstance(called, ast.Attribute) else ""
+            )
+            if made in built and name not in built[made]:
+                built[made].append(name)
+    return built
+
+
+def test_only_the_seam_and_the_builders_name_a_reader() -> None:
+    """Rule 1: the seam of `services/catalog.py` is the only user of a `CatalogReader` in the services layer (the
+    restore has its own, for a run of the CLI), and only an entry point builds the seam: the web entry point and
+    the CLI. A page service takes its reader; it never builds one."""
+    src = Path(lakehouse.__file__).resolve().parent
+    sources = (
+        (path.relative_to(src).as_posix(), path.read_text(encoding="utf-8")) for path in sorted(src.rglob("*.py"))
+    )
+    assert _builders(sources) == {
+        "CatalogReader": ["catalog/restore.py", "services/catalog.py"],
+        "CatalogReads": ["cli.py", "web/main.py"],
+    }
+    # the scan on sources that are made for this test: a service that builds a reader of each kind, and one that
+    # takes its reader
+    builds_a_reader = "class Service:\n    def read(self):\n        return CatalogReader(self._storage).session()\n"
+    builds_the_seam = (
+        "class Service:\n    def __init__(self, storage):\n        self._reads = catalog.CatalogReads(storage)\n"
+    )
+    takes_its_reader = (
+        "class Service:\n    def __init__(self, storage, *, catalog: CatalogReads):\n        self._reads = catalog\n"
+    )
+    scratch = [("a.py", builds_a_reader), ("b.py", builds_the_seam), ("c.py", takes_its_reader)]
+    assert _builders(scratch) == {"CatalogReader": ["a.py"], "CatalogReads": ["b.py"]}
+
+
+def _markdown_in_texts(source: str) -> list[str]:
+    """Each text of a source (not a docstring) that holds a backtick, the code mark of Markdown."""
+    tree = ast.parse(source)
+    skipped = docstring_nodes(tree)
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skipped
+        if "`" in node.value
+    ]
+
+
+def test_no_text_of_the_services_layer_holds_markdown() -> None:
+    """A service gives a page plain words, and a page puts each one through `plain` (spec O11), which escapes
+    Markdown. So a backtick in a service text reaches the reader as a backtick: the cost note "no charge on the
+    platform `local`" showed both of its backticks in the cards table and in the cost section of a card (seen in the
+    screenshots of telemetry plan Task 37)."""
+    src = Path(lakehouse.__file__).resolve().parent
+    found = {
+        path.name: texts
+        for path in sorted((src / "services").glob("*.py"))
+        if (texts := _markdown_in_texts(path.read_text(encoding="utf-8")))
+    }
+    assert found == {}
+    # the scan on a source that is made for this test: a text with a code mark, a docstring with one, a plain text
+    scratch = 'def note():\n    """The note of `local`."""\n    return "no charge on `local`", "no charge"\n'
+    assert _markdown_in_texts(scratch) == ["no charge on `local`"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "raw", "words"),
+    [
+        ("launchd", "0", "ok"),
+        ("launchd", "1", "failed (exit 1)"),
+        ("launchd", "2", "failed (exit 2)"),
+        ("launchd", "3", "skipped (exit 3)"),  # `lakehouse run` gives 3 when another run held the lease
+        ("launchd", "(never", "no run yet"),  # `launchctl print` says `last exit code = (never exited)`
+        ("launchd", None, "no run yet"),
+        ("windows", "0", "ok"),
+        ("windows", "267011", "no run yet"),  # SCHED_S_TASK_HAS_NOT_RUN
+        ("windows", "267009", "running"),  # SCHED_S_TASK_RUNNING
+        ("windows", "2147942402", "failed (exit 2147942402)"),
+        ("windows", "-2147024894", "failed (exit -2147024894)"),
+        ("systemd", "success", "ok"),
+        ("systemd", "exit-code", "failed (exit-code)"),
+        ("hf_jobs", "COMPLETED", "COMPLETED"),
+        ("hf_jobs", None, "no run yet"),
+        ("cron", None, "not kept by cron"),
+    ],
+)
+def test_the_last_result_of_the_schedule_is_in_words(backend: Any, raw: str | None, words: str) -> None:
+    """The owner's decision after the A/B review (CALT-AM1-IMPL-A-03): the Settings schedule showed the raw exit code
+    of the last start (`2`), which needs outside knowledge. A backend keeps its raw result; the service gives the page
+    words: ok, failed with the exit code (systemd gives a word of its own), the stage of the last HF job, no run yet."""
+    assert last_result_text(ScheduleStatus(backend, True, True, "0 3 * * *", None, raw)) == words

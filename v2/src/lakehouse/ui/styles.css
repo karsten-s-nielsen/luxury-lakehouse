@@ -150,6 +150,34 @@
     margin: 1rem 0 !important;
 }
 
+/* A section inside a section (a part of the detail view of a card) has no frame of its own: the frame of the top
+   section holds the view together. A line closes the inner section, as the v1 detail section. */
+.ll-section .ll-section {
+    border: none !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+    border-radius: 0 !important;
+    padding: 0 0 0.75rem 0 !important;
+    margin: 0.75rem 0 !important;
+}
+
+.ll-section .ll-section:last-child {
+    border-bottom: none !important;
+    padding-bottom: 0 !important;
+}
+
+/* The third level is a label with its list (telemetry spec C9.6): no line, and a title in the form of a label. */
+.ll-section .ll-section .ll-section {
+    border-bottom: none !important;
+    padding-bottom: 0 !important;
+    margin: 0.5rem 0 !important;
+}
+
+.ll-section .ll-section .ll-section .ll-subtitle {
+    font-size: 0.85rem !important;
+    color: rgba(255, 255, 255, 0.6) !important;
+    margin: 0.5rem 0 0.25rem 0 !important;
+}
+
 /* The amber primary button (Apply / Save / Run now / Accept): the emphasis colour on a dark page. */
 .ll-primary.taipy-button,
 .ll-primary {
@@ -201,6 +229,12 @@
 
 /* A native Ops table marker; the row styling comes from .taipy-table below. */
 .ll-table { width: 100% !important; }
+
+/* A table of one-line rows (`Table(one_line=True)`): no cell wraps, as in the v1 rows, so the box of the table shows
+   about ten rows; a row wider than the box scrolls sideways inside it. */
+.ll-table-one-line td {
+    white-space: nowrap !important;
+}
 
 .ll-help {
     cursor: help;
@@ -419,6 +453,13 @@ img {
     max-width: 100%;
 }
 
+/* A word that does not fit on its line breaks inside, so a text keeps the width of its column. The list of the library
+   versions of a card is one word of about 1300 px in a code span; without this rule it made the Workflows page wider
+   than a window of 768 px. */
+.taipy-text-markdown {
+    overflow-wrap: anywhere;
+}
+
 /* ── 9. Table styling ─────────────────────────────────────────────────────────────────────── */
 
 .taipy-table .MuiTableContainer-root,
@@ -475,6 +516,164 @@ nav[class*="taipy"],
 .taipy-watermark {
     display: none !important;
 }
+
+/* ── 10. Stats bar, panel that opens, cell marks (telemetry spec §20.3, C9.1 to C9.4) ─────────────── */
+
+/* The stats bar: a row of cards between the page header and the body. The form is that of v1 (style_v2.css,
+   section 9): a label in small capitals with its info icon, the value as a level-3 heading, a detail line. */
+.ll-stats-bar {
+    display: flex !important;
+    gap: 1rem !important;
+    margin-bottom: 1.5rem !important;
+    flex-wrap: wrap !important;
+}
+
+.ll-stat-card {
+    flex: 1 1 200px !important;
+    background: rgba(255, 255, 255, 0.04) !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    border-radius: 8px !important;
+    padding: 1rem !important;
+}
+
+.ll-stat-card h3 {
+    font-size: 1.5rem !important;
+    font-weight: 700 !important;
+    color: #ffffff !important;
+    margin: 0 0 0.25rem 0 !important;
+}
+
+.ll-stat-label {
+    font-size: 0.75rem !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.05em !important;
+    color: rgba(255, 255, 255, 0.5) !important;
+    margin: 0 !important;
+}
+
+.ll-stat-detail {
+    font-size: 0.8rem !important;
+    color: rgba(255, 255, 255, 0.6) !important;
+    margin-top: 0.25rem !important;
+}
+
+/* MUI gives a text control 16px; the detail line is smaller. */
+.ll-stat-detail .taipy-text {
+    font-size: 0.8rem !important;
+}
+
+/* A panel that opens (the help of the columns of a table). It is closed at load. */
+.ll-expandable {
+    margin: 1rem 0 !important;
+    border: 1px solid rgba(255, 255, 255, 0.1) !important;
+    border-radius: 8px !important;
+    background: transparent !important;
+    box-shadow: none !important;
+}
+
+/* Cell marks. A callback gives a cell of a marked column its class (`Table.cell_kinds`; ui/cells.py), and Taipy
+   puts the class on the td. The selectors start with `.taipy-table td` to win over the table rules of section 9
+   (the same specificity, later in the file). The word of the cell says the type, the state or the freshness. The
+   mark before it helps the eye find a row. As in v1 (`style_v2.css`, the cell rules), the word and the mark have one
+   colour, they stay on one line, and the word is smaller and bolder than the text of the other cells. The colour is
+   a variable of the palette (ui/palette.py), so no rule here holds a colour of its own. A type has a square, a state
+   a dot, a freshness a ring: the three kinds differ in shape, not only in colour. */
+.taipy-table td.ll-cell-type-source,
+.taipy-table td.ll-cell-type-compute,
+.taipy-table td.ll-cell-type-view,
+.taipy-table td.ll-cell-type-mart,
+.taipy-table td.ll-cell-type-sink {
+    font-size: 0.75rem !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.02em !important;
+    white-space: nowrap !important;
+}
+
+.taipy-table td.ll-cell-status-ok,
+.taipy-table td.ll-cell-status-partial,
+.taipy-table td.ll-cell-status-running,
+.taipy-table td.ll-cell-status-failed,
+.taipy-table td.ll-cell-status-interrupted,
+.taipy-table td.ll-cell-status-skipped,
+.taipy-table td.ll-cell-status-none {
+    font-size: 0.75rem !important;
+    font-weight: 600 !important;
+    white-space: nowrap !important;
+}
+
+.taipy-table td.ll-cell-fresh-fresh,
+.taipy-table td.ll-cell-fresh-stale,
+.taipy-table td.ll-cell-fresh-never,
+.taipy-table td.ll-cell-fresh-none {
+    font-size: 0.8rem !important;
+    font-weight: 500 !important;
+    white-space: nowrap !important;
+}
+
+.taipy-table td.ll-cell-type-source::before,
+.taipy-table td.ll-cell-type-compute::before,
+.taipy-table td.ll-cell-type-view::before,
+.taipy-table td.ll-cell-type-mart::before,
+.taipy-table td.ll-cell-type-sink::before,
+.taipy-table td.ll-cell-status-ok::before,
+.taipy-table td.ll-cell-status-partial::before,
+.taipy-table td.ll-cell-status-running::before,
+.taipy-table td.ll-cell-status-failed::before,
+.taipy-table td.ll-cell-status-interrupted::before,
+.taipy-table td.ll-cell-status-skipped::before,
+.taipy-table td.ll-cell-status-none::before,
+.taipy-table td.ll-cell-fresh-fresh::before,
+.taipy-table td.ll-cell-fresh-stale::before,
+.taipy-table td.ll-cell-fresh-never::before,
+.taipy-table td.ll-cell-fresh-none::before {
+    content: '' !important;
+    display: inline-block !important;
+    box-sizing: border-box !important;
+    width: 8px !important;
+    height: 8px !important;
+    margin-right: 6px !important;
+    vertical-align: middle !important;
+}
+
+/* The word: the colour of its mark. */
+.taipy-table td.ll-cell-type-source { color: var(--color-type-source) !important; }
+.taipy-table td.ll-cell-type-compute { color: var(--color-type-compute) !important; }
+.taipy-table td.ll-cell-type-view { color: var(--color-type-view) !important; }
+.taipy-table td.ll-cell-type-mart { color: var(--color-type-mart) !important; }
+.taipy-table td.ll-cell-type-sink { color: var(--color-type-sink) !important; }
+.taipy-table td.ll-cell-status-ok { color: var(--color-state-good) !important; }
+.taipy-table td.ll-cell-status-partial { color: var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-status-running { color: var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-status-failed { color: var(--color-state-bad) !important; }
+.taipy-table td.ll-cell-status-interrupted { color: var(--color-state-bad) !important; }
+.taipy-table td.ll-cell-status-skipped { color: var(--color-state-muted) !important; }
+.taipy-table td.ll-cell-status-none { color: var(--color-state-muted) !important; }
+.taipy-table td.ll-cell-fresh-fresh { color: var(--color-state-good) !important; }
+.taipy-table td.ll-cell-fresh-stale { color: var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-fresh-never { color: var(--color-state-muted) !important; }
+.taipy-table td.ll-cell-fresh-none { color: var(--color-state-muted) !important; }
+
+/* A type: a square in the fill of that type in the graph. */
+.taipy-table td.ll-cell-type-source::before { border-radius: 1px !important; background: var(--color-type-source) !important; }
+.taipy-table td.ll-cell-type-compute::before { border-radius: 1px !important; background: var(--color-type-compute) !important; }
+.taipy-table td.ll-cell-type-view::before { border-radius: 1px !important; background: var(--color-type-view) !important; }
+.taipy-table td.ll-cell-type-mart::before { border-radius: 1px !important; background: var(--color-type-mart) !important; }
+.taipy-table td.ll-cell-type-sink::before { border-radius: 1px !important; background: var(--color-type-sink) !important; }
+
+/* A state: a dot. Good, to watch, bad, or muted for a state that is none of them. */
+.taipy-table td.ll-cell-status-ok::before { border-radius: 50% !important; background: var(--color-state-good) !important; }
+.taipy-table td.ll-cell-status-partial::before { border-radius: 50% !important; background: var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-status-running::before { border-radius: 50% !important; background: var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-status-failed::before { border-radius: 50% !important; background: var(--color-state-bad) !important; }
+.taipy-table td.ll-cell-status-interrupted::before { border-radius: 50% !important; background: var(--color-state-bad) !important; }
+.taipy-table td.ll-cell-status-skipped::before { border-radius: 50% !important; background: var(--color-state-muted) !important; }
+.taipy-table td.ll-cell-status-none::before { border-radius: 50% !important; background: var(--color-state-muted) !important; }
+
+/* A freshness: a ring. */
+.taipy-table td.ll-cell-fresh-fresh::before { border-radius: 50% !important; border: 2px solid var(--color-state-good) !important; }
+.taipy-table td.ll-cell-fresh-stale::before { border-radius: 50% !important; border: 2px solid var(--color-state-watch) !important; }
+.taipy-table td.ll-cell-fresh-never::before { border-radius: 50% !important; border: 2px solid var(--color-state-muted) !important; }
+.taipy-table td.ll-cell-fresh-none::before { border-radius: 50% !important; border: 2px solid var(--color-state-muted) !important; }
 
 /* ── 12. Public page (non-Taipy Flask HTML) ───────────────────────────────────────────────── */
 

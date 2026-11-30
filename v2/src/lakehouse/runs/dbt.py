@@ -11,15 +11,18 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
 import jinja2
 
 from lakehouse.bronze.writer import BRONZE_COMMENT
+from lakehouse.cards import SLICE_CARDS
 from lakehouse.catalog.duck import EXTENSION_DIR_ENV, writer_data_path
 from lakehouse.catalog.working import WorkingCatalog, catalog_extensions
 from lakehouse.config.model import ResourceCaps
@@ -27,6 +30,7 @@ from lakehouse.logging import get_logger
 from lakehouse.observability import dbt_manifest_key
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
+from lakehouse.telemetry import AttributeName, AttributeValue, record_span
 
 __all__ = [
     "NATIVE_TABLE_ALLOWLIST",
@@ -35,6 +39,7 @@ __all__ = [
     "allowed_native_table",
     "parse_manifest",
     "project_dir",
+    "record_model_spans",
     "render_profile",
     "run_dbt",
     "run_results_key",
@@ -65,9 +70,14 @@ _log = get_logger(__name__)
 
 @dataclass(frozen=True)
 class DbtNodeResult:
+    """One node of a dbt build. `started_at` and `completed_at` are the times of the node's `execute` phase, as dbt
+    recorded them; a node that dbt did not execute (a skipped model) has none."""
+
     unique_id: str
     status: str
     message: str | None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -200,10 +210,63 @@ def _results(target: Path) -> tuple[list[DbtNodeResult], bytes]:
     raw = path.read_bytes()
     document = cast("dict[str, Any]", json.loads(raw))
     results = [
-        DbtNodeResult(str(r["unique_id"]), str(r["status"]), None if r.get("message") is None else str(r["message"]))
+        DbtNodeResult(
+            str(r["unique_id"]),
+            str(r["status"]),
+            None if r.get("message") is None else str(r["message"]),
+            *_execute_times(r),
+        )
         for r in cast("list[dict[str, Any]]", document.get("results", []))
     ]
     return results, raw
+
+
+def _execute_times(node: Mapping[str, Any]) -> tuple[datetime | None, datetime | None]:
+    """The start and the end of a node's `execute` phase from its `timing` list. dbt writes UTC instants."""
+    for entry in cast("list[dict[str, Any]]", node.get("timing") or []):
+        if entry.get("name") == "execute":
+            return _instant(entry.get("started_at")), _instant(entry.get("completed_at"))
+    return None, None
+
+
+def _instant(text: object) -> datetime | None:
+    """An ISO 8601 text of dbt as a UTC datetime; None for a missing text or one that cannot be read (a time that
+    cannot be read must not fail a build that succeeded)."""
+    if not isinstance(text, str) or not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+#: The card ids of the AI/ML Workflows page: a model whose name is one of them is a card of the page.
+_CARD_IDS: Final[frozenset[str]] = frozenset(card.id for card in SLICE_CARDS)
+_MODEL_PREFIX: Final = "model."
+#: The state of a model span by the status of dbt; every other status of a model is a failure.
+_MODEL_STATE: Final[Mapping[str, str]] = {"success": "ok", "skipped": "skipped"}
+
+
+def record_model_spans(results: Sequence[DbtNodeResult], *, log: logging.Logger) -> None:
+    """Record one `lakehouse.dbt.model` span for each model of a build that dbt timed, with dbt's own start and end
+    (telemetry spec B2). The caller is inside the run's `lakehouse.run.dbt` span, which becomes the parent. A span
+    names its model, its state (`ok`, `failed` or `skipped`) and, when the model is a card of the page, that card.
+    A model with no times gets no span and one warning line. A node that is not a model (a dbt test) gets neither."""
+    for result in results:
+        if not result.unique_id.startswith(_MODEL_PREFIX):
+            continue
+        model = result.unique_id.rsplit(".", 1)[-1]
+        if result.started_at is None or result.completed_at is None:
+            log.warning("dbt model without timing", extra={"model": model, "status": result.status})
+            continue
+        attributes: dict[AttributeName, AttributeValue] = {
+            "lakehouse.model": model,
+            "lakehouse.state": _MODEL_STATE.get(result.status, "failed"),
+        }
+        if model in _CARD_IDS:
+            attributes["lakehouse.card"] = model
+        record_span("lakehouse.dbt.model", attributes, start=result.started_at, end=result.completed_at, log=log)
 
 
 def run_dbt(

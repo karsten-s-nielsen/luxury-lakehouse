@@ -3,26 +3,14 @@
 from __future__ import annotations
 
 import cProfile
-import importlib.util
 import pstats
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
-from types import ModuleType
 
 import pytest
-
-V2_ROOT = Path(__file__).resolve().parents[2]
-
-
-def _load_profiler() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "v2_profile_tracking_compute", V2_ROOT / "scripts" / "profile_tracking_compute.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from sourcekit import load_script
 
 
 def b() -> None:
@@ -45,7 +33,7 @@ def test_summarise_profile_sums_named_functions() -> None:
     profiler.disable()
     stats = pstats.Stats(profiler)
 
-    result = _load_profiler().summarise_profile(stats, {"x": ("b",)})
+    result = load_script("profile_tracking_compute").summarise_profile(stats, {"x": ("b",)})
 
     assert set(result) == {"x"}
     assert result["x"] >= 0.01
@@ -59,7 +47,7 @@ def test_summarise_profile_subtracts_a_child_called_from_its_parent() -> None:
     profiler.disable()
     stats = pstats.Stats(profiler)
 
-    result = _load_profiler().summarise_profile(stats, {"gross": ("a",), "net": ("a", "-b<a")})
+    result = load_script("profile_tracking_compute").summarise_profile(stats, {"gross": ("a",), "net": ("a", "-b<a")})
 
     assert result["gross"] >= 0.01
     assert 0.0 <= result["net"] < 0.005
@@ -88,7 +76,7 @@ def test_shape_phase_counts_nested_shape_graphs_once() -> None:
     work()
     profiler.disable()
     stats = pstats.Stats(profiler)
-    module = _load_profiler()
+    module = load_script("profile_tracking_compute")
     whole = module.summarise_profile(stats, {"work": ("work",)})["work"]
 
     shape = module.summarise_profile(stats, module.PHASES)["shape"]
@@ -100,14 +88,65 @@ def test_shape_phase_counts_nested_shape_graphs_once() -> None:
 def test_profile_reports_the_backend_from_the_one_backend_reader(
     monkeypatch: pytest.MonkeyPatch, active: bool, expected: str
 ) -> None:
-    # `lakehouse.compute.backend.numba_active` is the one reader of the private silly-kicks flag (backend.py).
+    # `lakehouse.compute.backend.numba_active` is the one reader of the silly-kicks backend (backend.py).
     def no_work(*_args: object) -> Callable[[], int]:
         return lambda: 0
 
-    module = _load_profiler()
+    module = load_script("profile_tracking_compute")
     monkeypatch.setattr(module, "_work", no_work)
     monkeypatch.setattr(module, "numba_active", lambda: active, raising=False)
 
     result = module.profile_step("pitch_control", object(), 1, "idsse")
 
     assert result["backend"] == expected
+
+
+@pytest.mark.parametrize("step_fails", [False, True], ids=["a-normal-end", "a-failed-step"])
+def test_the_script_closes_its_catalog_reader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, step_fails: bool
+) -> None:
+    """Each builder of a reader closes it (spec O15). The script built a `CatalogReader` and never closed it (reviewer
+    B, outside the round of plan Task 38): with a normal end, and with a step that fails."""
+    script = load_script("profile_tracking_compute")
+    closed: list[str] = []
+
+    class Reader:
+        """A catalog reader of the script that records its close; its session gives no real connection."""
+
+        def __init__(self, storage: object, *, env: Mapping[str, str] | None = None) -> None:
+            self.storage = storage
+            self.env = env
+
+        @contextmanager
+        def session(self) -> Generator[object, None, None]:
+            yield object()
+
+        def close(self) -> None:
+            closed.append("closed")
+
+    def profile(step: str, cat: object, match_key: int, provider: str) -> dict[str, float]:
+        if step_fails:
+            raise RuntimeError("the step failed")
+        return {"total_s": 1.0}
+
+    def roots(**_given: object) -> object:
+        return object()
+
+    def bootstrap_file(_env: object) -> None:
+        return None
+
+    def storage(_resolved: object, _env: object) -> object:
+        return object()
+
+    monkeypatch.setattr(script, "CatalogReader", Reader)
+    monkeypatch.setattr(script, "resolve_roots", roots)
+    monkeypatch.setattr(script, "default_bootstrap_file", bootstrap_file)
+    monkeypatch.setattr(script, "open_storage", storage)
+    monkeypatch.setattr(script, "profile_step", profile)
+    argv = ["--provider", "idsse", "--match-key", "1", "--step", "pitch_control", "--out", str(tmp_path)]
+    if step_fails:
+        with pytest.raises(RuntimeError, match="the step failed"):
+            script.main(argv)
+    else:
+        assert script.main(argv) == 0
+    assert closed == ["closed"]

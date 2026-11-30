@@ -43,6 +43,7 @@ __all__ = [
     "FRAME_INPUT_READS",
     "InputRead",
     "build_match_frame",
+    "in_row_order",
     "resolve_roster_goalkeepers",
     "shape_long_input",
     "shape_skillcorner_input",
@@ -152,7 +153,7 @@ def build_match_frame(
             output_convention="ltr",
             home_team_start_left=start_left,
         )
-        return frame
+        return in_row_order(frame)
 
     raw = shape_long_input(frames, ball, frame_rate=float(p["frame_rate"]))
     raw = resolve_roster_goalkeepers(raw, goalkeeper_keys)
@@ -166,7 +167,27 @@ def build_match_frame(
         home_team_start_left_extratime=None if et_left is None or pd.isna(et_left) else bool(et_left),
         output_convention="ltr",
     )
-    return frame
+    return in_row_order(frame)
+
+
+def in_row_order(frame: pd.DataFrame) -> pd.DataFrame:
+    """The frame in ONE row order: period, frame, the players before the ball, team, player.
+
+    The frame reads have no ORDER BY, and DuckDB scans in parallel, so two runs can get the same rows in another
+    order. The gradientsports and sportec converters keep the order of their input. A scorer takes the players of a
+    frame in row order, and the shape graph breaks a tie between two edges by that order: on the largest
+    gradientsports match of the Mac lake, two scorings of the same rows gave different position labels (2026-11-26).
+    With one row order the output is a function of the rows only. The sort is by the key values, never by a
+    category order, and a missing id (the ball row) sorts as 0 behind `is_ball`.
+    """
+
+    def key(column: str) -> Any:
+        return frame[column].astype("Int64").fillna(0).to_numpy(dtype="int64")
+
+    order = np.lexsort(
+        (key("player_id"), key("team_id"), frame["is_ball"].to_numpy(dtype=bool), key("frame_id"), key("period_id"))
+    )
+    return frame.iloc[order].reset_index(drop=True)
 
 
 def shape_long_input(

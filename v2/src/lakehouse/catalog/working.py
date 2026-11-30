@@ -18,7 +18,7 @@ import shutil
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -45,6 +45,7 @@ from lakehouse.catalog.publish import (
     roots_record,
     version_key,
 )
+from lakehouse.clock import utc_now
 from lakehouse.config.model import Settings
 from lakehouse.errors import IntegrityError, LeaseLostError, StorageLimitError
 from lakehouse.logging import get_logger
@@ -85,10 +86,6 @@ class VersionInfo:
 def catalog_extensions(storage: Storage) -> tuple[str, ...]:
     """The DuckDB extensions a catalog connection needs: `httpfs` too when the lake is on HF."""
     return ("ducklake", "httpfs") if storage.roots.lake.hf_bucket is not None else ("ducklake",)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 def _sha256(data: bytes) -> str:
@@ -189,7 +186,7 @@ class WorkingCatalog:
             next_seq=next_seq,
             path=path,
             owns_folder=owns_folder,
-            clock=clock if clock is not None else _utc_now,
+            clock=clock if clock is not None else utc_now,
             encryption_key=key,
         )
         catalog.attach()

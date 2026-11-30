@@ -202,6 +202,26 @@ def test_code_modules_cover_the_import_closure(code_modules: tuple[str, ...]) ->
     assert not missing, f"lakehouse imports on the shaping/scoring path are neither digested nor infra: {missing}"
 
 
+def test_no_digested_module_imports_the_telemetry_seam() -> None:
+    """A telemetry edit must never re-key a match (telemetry spec B5): no module that a skip key digests imports the
+    seam. The test reads the module lists themselves, so it cannot go stale."""
+    from lakehouse.compute import tracking_steps
+
+    lists = (
+        ik.TRACKING_CODE_MODULES,
+        ik.SPADL_CODE_MODULES,
+        tracking_steps.PITCH_CODE_MODULES,
+        tracking_steps.SHAPE_CODE_MODULES,
+        tracking_steps.LINE_BREAKING_CODE_MODULES,
+    )
+    offenders = sorted(
+        module
+        for module in {name for names in lists for name in names}
+        if any(target.split(".")[:2] == ["lakehouse", "telemetry"] for target in _runtime_imports(module))
+    )
+    assert offenders == []
+
+
 def _normalise(name: str) -> str:
     return name.lower().replace("_", "-").replace(".", "-")
 
@@ -273,9 +293,8 @@ CAPS = ResourceCaps(threads=1, memory_limit="1GB", arrow_cpus=1)
 
 @pytest.fixture
 def working(kit: LakeKit) -> Iterator[WorkingCatalog]:
-    cat = kit.catalog(run_id="run-ik")
-    yield cat
-    cat.close()
+    with kit.working("run-ik") as cat:
+        yield cat
 
 
 def _seed_idsse_match(cat: WorkingCatalog) -> int:

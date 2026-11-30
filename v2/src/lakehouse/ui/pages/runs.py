@@ -5,6 +5,9 @@ run's logs are read beside its steps for that same run, not on a page pinned to 
 
 "Run now" calls `RunService.trigger()`, which starts a detached local process or triggers the owner-created HF job and
 returns at once; the page never runs the ingestion itself.
+
+The titles of the run detail are `Section`s of the template, and its texts hold no heading (telemetry spec C9.7). A
+time and a duration have the one form of `lakehouse.formats` (spec O9).
 """
 
 from __future__ import annotations
@@ -13,10 +16,20 @@ from typing import TYPE_CHECKING, Any
 
 from taipy.gui import Markdown  # pyright: ignore[reportMissingTypeStubs]
 
+from lakehouse.formats import duration_text, utc_text
 from lakehouse.observability import LogRecord
 from lakehouse.services.runs import RunSummary, TriggerResult
 from lakehouse.ui.pages._logs_data import filtered_records, log_table_cols
-from lakehouse.ui.pages._monitoring_data import DBT_HEADERS, STEP_HEADERS, spend_line, step_dict
+from lakehouse.ui.pages._monitoring_data import (
+    DBT_HEADERS,
+    DBT_MODELS_TITLE,
+    STEP_HEADERS,
+    STEPS_NOTE,
+    dependency_note,
+    dependency_text,
+    spend_line,
+    step_dict,
+)
 from lakehouse.ui.template import (
     Button,
     Control,
@@ -29,6 +42,7 @@ from lakehouse.ui.template import (
     build_page,
     table_columns,
 )
+from lakehouse.ui.text import plain
 
 if TYPE_CHECKING:
     from lakehouse.ui.shell import Services
@@ -60,14 +74,32 @@ CONFIG = PageConfig(
         Text("runs_progress"),
         Prose(
             "The run history. Pick a run in the sidebar to see its steps, spend, dependencies and logs. Written is the "
-            "rows added or changed; any errors is worse than none; Status is ok, running, failed or skipped."
+            "rows added or changed; any errors is worse than none; Status is ok, running, failed, skipped or "
+            "interrupted. An interrupted run stopped before it ended (its job was killed, or it crashed); the next "
+            "run does again what it did not publish."
         ),
-        Table("runs_rows"),
-        Text("runs_detail_header"),
-        Table("runs_detail_steps", render_var="runs_has_detail"),
-        Text("runs_detail_summary"),
-        Table("runs_detail_dbt", render_var="runs_has_detail"),
-        Text("runs_detail_note"),
+        Table("runs_rows", cell_kinds=(("Status", "state"),)),
+        # The detail of the selected run. Its two inner sections are hidden on a lake with no run.
+        Section(
+            "Run detail",
+            (
+                Text("runs_detail_header"),
+                Section(
+                    "Steps",
+                    (Prose(STEPS_NOTE), Table("runs_detail_steps", cell_kinds=(("State", "state"),))),
+                    render_var="runs_has_detail",
+                ),
+                Section(
+                    "Layer dependencies",
+                    (
+                        Text("runs_detail_summary"),
+                        Section(DBT_MODELS_TITLE, (Table("runs_detail_dbt"),)),
+                        Text("runs_detail_note"),
+                    ),
+                    render_var="runs_has_detail",
+                ),
+            ),
+        ),
         Section(
             "Logs",
             (
@@ -85,9 +117,9 @@ CONFIG = PageConfig(
                     help="Show only lines whose message or logger contains this text.",
                     on_change="on_log_filter",
                 ),
+                Table("runs_logs_rows", render_var="runs_has_detail"),
             ),
         ),
-        Table("runs_logs_rows", render_var="runs_has_detail"),
     ),
     sidebar_widgets=(
         Control(
@@ -116,7 +148,7 @@ runs_logs_rows: dict[str, list[str]] = {}
 runs_log_cache: list[LogRecord] = []  # the selected run's records, filtered client-side by on_log_filter
 runs_log_level: str = ""
 runs_log_text: str = ""
-runs_has_detail: bool = False  # gates the detail tables (the table control ignores render; a part wrapper hides them)
+runs_has_detail: bool = False  # gates the two detail sections and the log table: a lake with no run has none
 
 _RUN_HEADERS = ("Started", "Trigger", "Status", "Written", "Errors", "Duration")
 
@@ -126,52 +158,49 @@ def run_now(services: Services) -> TriggerResult:
     return services.runs.trigger()
 
 
-def _duration_text(run: RunSummary) -> str:
-    """How long the run took: wall-clock elapsed (ended minus started), or "in flight" while it is still running.
+def _run_duration(run: RunSummary) -> str:
+    """How long the run took: wall-clock elapsed (ended minus started), or "in flight" while it is still running,
+    or "not known" for an interrupted run, which has no end time.
     Stated as a duration so the operator reads elapsed time directly, not an end clock time they must subtract."""
+    if run.status == "interrupted":
+        return "not known"  # the run stopped before it wrote its end: it is not in flight
     if run.ended_at is None:
         return "in flight"
-    seconds = max(0.0, (run.ended_at - run.started_at).total_seconds())
-    if seconds < 60:
-        return f"{seconds:.0f}s"
-    minutes, secs = divmod(int(seconds), 60)
-    if minutes < 60:
-        return f"{minutes}m {secs}s"
-    hours, mins = divmod(minutes, 60)
-    return f"{hours}h {mins}m"
+    return duration_text(max(0.0, (run.ended_at - run.started_at).total_seconds()))
 
 
 def _run_dict(run: RunSummary) -> dict[str, str]:
     """One run as a native-table row dict."""
     written = run.counts.added + run.counts.changed
     return {
-        "Started": f"{run.started_at:%Y-%m-%d %H:%M}",
+        "Started": utc_text(run.started_at),
         "Trigger": run.trigger,
         "Status": run.status,
         "Written": f"{written} written",
         "Errors": f"{run.error_count} errors" if run.error_count else "no errors",
-        "Duration": _duration_text(run),
+        "Duration": _run_duration(run),
     }
 
 
 def _run_label(run: RunSummary) -> str:
     """The Run selector label: the started time and the status, so the operator picks a run by when it ran."""
-    return f"{run.started_at:%Y-%m-%d %H:%M} · {run.status}"
+    return f"{utc_text(run.started_at)} · {run.status}"
 
 
 def _progress_text(services: Services, history: list[RunSummary]) -> str:
-    """The in-flight progress line, or empty when nothing is running."""
+    """The in-flight progress line, or empty when nothing is running. The name of the source and of the step come
+    from the progress object of the lake, so each is made inert."""
     running = [run for run in history if run.status == "running"]
     if not running:
         return ""
     step = services.runs.progress(running[0].run_id)
     where = step.module_id or "starting"
     total = "?" if step.total is None else str(step.total)
-    return f"**In flight:** {where} — {step.step} ({step.done} of {total})\n"
+    return f"**In flight:** {plain(where)} — {plain(step.step)} ({step.done} of {total})\n"
 
 
 def _clear_detail(state: Any) -> None:
-    """No run to show (an empty lake): clear the detail and hide its tables."""
+    """No run to show (an empty lake): clear the detail and hide its sections."""
     state.runs_detail_header = "No runs yet."
     state.runs_detail_steps = table_columns([], STEP_HEADERS)
     state.runs_detail_summary = ""
@@ -186,26 +215,14 @@ def _fill_detail(state: Any, services: Services, summary: RunSummary) -> None:
     """Fill the selected run's steps, spend, dependencies and logs."""
     rows = services.runs.task_rows(summary.run_id)
     dependency = services.runs.dependency(summary.run_id)
-    run_edges = " · ".join(f"{src} → {dst}" for src, dst in dependency.run_edges) or "—"
-    state.runs_detail_header = (
-        f"## Run detail\n\n"
-        f"Started {summary.started_at:%Y-%m-%d %H:%M}.\n\n"
-        f"**{spend_line(rows)}**\n\n"
-        "### Steps\n\n"
-        "The duration is measured process time; higher means that step took longer.\n"
-    )
+    # the spend line can hold an error text of the run object: the page shows it as it is written
+    state.runs_detail_header = f"Started {utc_text(summary.started_at)}.\n\n{plain(spend_line(rows))}"
     state.runs_detail_steps = table_columns([step_dict(row) for row in rows], STEP_HEADERS)
-    state.runs_detail_summary = (
-        "### Layer dependencies\n\n"
-        "These edges are containment and run order, not data dependencies.\n\n"
-        "Layers: bronze is the raw ingest, silver is cleaned, gold is the published marts.\n\n"
-        f"Run layers: {run_edges}\n\n"
-        "dbt models (silver feeds gold):\n"
-    )
+    state.runs_detail_summary = dependency_text(dependency)
     state.runs_detail_dbt = table_columns(
         [{"From (silver)": src, "To (gold)": dst} for src, dst in dependency.dbt_edges], DBT_HEADERS
     )
-    state.runs_detail_note = f"> {dependency.note}" if dependency.note else ""
+    state.runs_detail_note = dependency_note(dependency)
     records = services.runs.logs(summary.run_id, limit=DEFAULT_N)
     state.runs_log_cache = records
     shown = filtered_records(records, getattr(state, "runs_log_level", ""), getattr(state, "runs_log_text", ""))

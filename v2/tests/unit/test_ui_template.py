@@ -8,15 +8,19 @@ from typing import Any
 import pytest
 
 from lakehouse.ui.template import (
+    CELL_CALLBACKS,
+    CONTENT_FRAME_CHROME,
     Button,
     Content,
     Control,
+    Expandable,
     NavSection,
     PageConfig,
     PageEntry,
     Prose,
     RawHtml,
     Section,
+    StatCard,
     Table,
     Text,
     action_names,
@@ -27,6 +31,7 @@ from lakehouse.ui.template import (
     build_sidebar_section,
     control_var_names,
     escape_label,
+    frame_height,
     iter_controls,
 )
 
@@ -69,6 +74,7 @@ def test_content_element_renders_a_content_provider_part() -> None:
     Taipy's Markdown->JSX host-tag whitelist. An inline `<svg>` in `Prose` is dropped as "Component svg is not
     registered" (verified live on the Mac Space 2026-11-05); a content provider renders it verbatim. The content part
     does not auto-size, so it carries a fixed `height` (the v1 `<|part|content=…|height=Npx|>` shape)."""
+    assert CONTENT_FRAME_CHROME == 2 * 8 + 2 * 2  # the margin above and below the content, the border of the frame
     md = build_page(_cfg(body=(Content("dag_html", height="560px"),)))
     assert "<|part|content={dag_html}|height=560px|>" in md  # the content-provider part, bound to the RawHtml var
     assert "{dag_html}|text" not in md  # NOT a text control (that would escape the HTML)
@@ -228,3 +234,112 @@ def test_duplicate_control_var_is_rejected() -> None:
     assert_unique_control_vars([one])  # a single page with distinct vars is fine
     with pytest.raises(ValueError, match="duplicate control variable 'dup'"):
         assert_unique_control_vars([one, two])
+
+
+# --- the stats bar, the panel, the cell marks and the frame height (telemetry spec §20.3, C9.1 to C9.5) --------------
+
+
+def _stats() -> tuple[StatCard, ...]:
+    return (
+        StatCard("Workflows", "stat_cards", "The number of workflow cards.", detail_var="stat_cards_detail"),
+        StatCard("Limits breached", "stat_breaches", "The limits that the last run broke. None is good."),
+    )
+
+
+@pytest.mark.parametrize("blank", ["", "  ", "\n"])
+def test_a_stat_card_with_a_blank_help_text_is_refused(blank: str) -> None:
+    with pytest.raises(ValueError, match="help text"):
+        StatCard("Workflows", "stat_cards", blank)
+
+
+def test_the_stats_bar_has_the_v1_classes_and_a_help_icon() -> None:
+    md = build_page(_cfg(stats=_stats(), body=(Text("x"),)))
+    assert md.count("<|part|class_name=ll-stats-bar|") == 1
+    assert md.count("<|part|class_name=ll-stat-card|") == 2
+    assert md.count("<|part|class_name=ll-stat-label|") == 2
+    # the label, with the help text as the title of the info icon (the v1 form)
+    assert 'Workflows <span class="ll-help material-symbols-outlined" title="The number of workflow cards.">' in md
+    # the value is a bound text; the detail is there only for a card that names one, and it hides while it is empty
+    assert "<|{stat_cards}|text|>" in md and "<|{stat_breaches}|text|>" in md
+    assert md.count("class_name=ll-stat-detail|") == 1
+    assert "<|part|render={len(stat_cards_detail) > 0}|class_name=ll-stat-detail|" in md
+    assert "<|{stat_cards_detail}|text|>" in md
+
+
+def test_the_stats_bar_is_after_the_header_and_before_the_body() -> None:
+    md = build_page(_cfg(description="The runs.", stats=_stats(), body=(Text("first_text"),)))
+    header, bar, body = md.index("ll-reference"), md.index("ll-stats-bar"), md.index("{first_text}")
+    assert header < bar < body
+
+
+def test_a_page_with_no_stats_has_no_stats_bar() -> None:
+    md = build_page(_cfg(body=(Text("x"),)))
+    assert "ll-stats-bar" not in md and "ll-stat-card" not in md
+
+
+def test_a_help_text_with_a_quote_a_pipe_or_a_brace_does_not_break_the_markup() -> None:
+    card = StatCard("Cost", "stat_cost", 'An estimate, "not a bill" | in USD {30 days} <b>')
+    md = build_page(_cfg(stats=(card,)))
+    title = md.split('title="', 1)[1].split('">info</span>', 1)[0]
+    assert title  # the title ends at its own quote
+    for mark in ('"', "|", "{", "}", "<", ">"):
+        assert mark not in title, f"the help text keeps {mark!r} in the title"
+    assert "An estimate, " in title and "not a bill" in title and "30 days" in title  # the words stay
+
+
+def test_an_expandable_is_a_closed_panel_with_its_items() -> None:
+    md = build_page(_cfg(body=(Expandable("What the columns show", (Text("help_text"), Table("rows"))),)))
+    opened = md.index("<|What the columns show|expandable|expanded=False|class_name=ll-expandable|")
+    text, table = md.index("<|{help_text}|text|mode=markdown|>"), md.index("<|{rows}|table|")
+    assert opened < text < table
+    assert md[table:].index("|>") > 0  # the panel closes after its last item
+
+
+def test_an_expandable_is_open_when_asked() -> None:
+    md = build_page(_cfg(body=(Expandable("Details", (Text("t"),), expanded=True),)))
+    assert "<|Details|expandable|expanded=True|class_name=ll-expandable|" in md
+
+
+def test_a_section_can_hold_a_section() -> None:
+    md = build_page(_cfg(body=(Section("Pitch control", (Section("Monitoring", (Text("measures"),)),)),)))
+    assert md.count("<|part|class_name=ll-section|") == 2
+    outer, inner, text = md.index("Pitch control"), md.index("Monitoring"), md.index("{measures}")
+    assert outer < inner < text
+
+
+def test_a_table_names_a_cell_callback_for_each_marked_column() -> None:
+    table = Table("rows", cell_kinds=(("Type", "type"), ("Status", "state"), ("Freshness", "freshness")))
+    md = build_page(_cfg(body=(table, Table("plain_rows"))))
+    marked = md.split("<|{rows}|table|", 1)[1].split("|>", 1)[0]
+    assert "cell_class_name[Type]=ll_cell_type" in marked
+    assert "cell_class_name[Status]=ll_cell_state" in marked
+    assert "cell_class_name[Freshness]=ll_cell_freshness" in marked
+    plain = md.split("<|{plain_rows}|table|", 1)[1].split("|>", 1)[0]
+    assert "cell_class_name" not in plain  # a table with no marked column names no callback
+    assert CELL_CALLBACKS == {"type": "ll_cell_type", "state": "ll_cell_state", "freshness": "ll_cell_freshness"}
+
+
+def test_a_table_of_one_line_rows_has_the_class_of_its_form() -> None:
+    """The cards table of Workflows has 14 columns, and its cells wrapped into rows of three or four lines, so about
+    four of its 18 rows showed in the box that holds about ten (the screenshots of telemetry plan Task 37). The owner
+    decided for rows of one line, as in v1: a table may ask for them, and its rows then scroll sideways in the box."""
+    md = build_page(_cfg(body=(Table("rows", one_line=True), Table("plain_rows"))))
+    assert "<|{rows}|table|show_all|height=24rem|class_name=ll-table ll-table-one-line|>" in md
+    assert "<|{plain_rows}|table|show_all|height=24rem|class_name=ll-table|>" in md  # a table wraps by default
+
+
+def test_a_content_with_a_height_var_binds_the_height() -> None:
+    md = build_page(_cfg(body=(Content(var="timeline_html", height_var="timeline_height"), Content(var="dag_html"))))
+    assert "<|part|content={timeline_html}|height={timeline_height}|>" in md
+    assert "<|part|content={dag_html}|height=400px|>" in md  # with no variable, the fixed height
+
+
+def test_the_frame_height_adds_the_frame_chrome() -> None:
+    assert frame_height(612) == f"{612 + CONTENT_FRAME_CHROME}px" == "632px"
+    assert frame_height(0) == "20px"
+
+
+def test_controls_and_actions_walk_an_expandable() -> None:
+    cfg = _cfg(body=(Expandable("More", (Control("input", "note", label="Note"), Button("Save", "on_save"))),))
+    assert control_var_names(cfg) == ["note"]
+    assert action_names(cfg) == ("on_save",)

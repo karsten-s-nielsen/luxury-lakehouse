@@ -1,7 +1,6 @@
 # The v2 dbt project (spec §11; plan Task 23). `lakehouse.runs.dbt.run_dbt` renders the profile from
 # profiles.yml.j2 and runs `dbt build` against the run's working copy, attached as `lake`.
 name: lakehouse
-version: "0.1.0"
 config-version: 2
 profile: lakehouse
 require-dbt-version: [">=1.12.0", "<2.0.0"]

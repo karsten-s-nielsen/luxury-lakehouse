@@ -3,67 +3,147 @@
     "mb_per_match": 23.811,
     "measured": {
       "frame_rows": 146211,
-      "mb_per_match": 19.048495,
-      "parse_s": 30.11943187500583,
-      "peak_rss_mb": 8488.861696,
+      "mb_per_match": 19.048521,
+      "parse_s": 35.16146587498952,
+      "peak_rss_mb": 8492.138496,
       "player_rows": 3216642,
-      "total_s": 30.675738959005685
+      "total_s": 35.88738808396738
     },
-    "parse_s": 37.649,
-    "peak_rss_mb": 10611.077
+    "parse_s": 43.952,
+    "peak_rss_mb": 10615.173
   },
   "skillcorner": {
-    "mb_per_match": 3.163,
+    "mb_per_match": 3.164,
     "measured": {
       "frame_rows": 60530,
-      "mb_per_match": 2.530693,
-      "parse_s": 1.7976834169967333,
-      "peak_rss_mb": 485.425152,
+      "mb_per_match": 2.531237,
+      "parse_s": 2.119041792000644,
+      "peak_rss_mb": 488.423424,
       "player_rows": 894982,
-      "total_s": 1.9569690839998657
+      "total_s": 2.3385108749498613
     },
-    "parse_s": 2.247,
-    "peak_rss_mb": 606.781
+    "parse_s": 2.649,
+    "peak_rss_mb": 610.529
   },
   "tracking_compute": {
     "gradientsports": {
-      "line_breaking_ms_per_frame": 0.211,
+      "line_breaking_ms_per_frame": 0.085,
       "measured": {
         "frames": 254242,
-        "line_breaking_ms_per_frame": 0.1689902940230125,
+        "line_breaking_ms_per_frame": 0.06794230808426993,
         "match_key": 5854690524724772064,
-        "peak_rss_mb": 10405.904384,
-        "skip_check_s": 2.787452499,
-        "total_s": 42.964430332998745
+        "peak_rss_mb": 10312.761344,
+        "skip_check_s": 2.882275125,
+        "total_s": 17.273788291960955
       },
-      "peak_rss_mb": 13007.38,
-      "skip_check_s": 3.484
+      "peak_rss_mb": 12890.952,
+      "skip_check_s": 3.603
     },
     "idsse": {
-      "line_breaking_ms_per_frame": 0.194,
+      "line_breaking_ms_per_frame": 0.098,
       "measured": {
         "frames": 145967,
-        "line_breaking_ms_per_frame": 0.1551560244232904,
+        "line_breaking_ms_per_frame": 0.07867979777618703,
         "match_key": 4203055498971744044,
-        "peak_rss_mb": 5716.099072,
-        "skip_check_s": 1.781994083,
-        "total_s": 22.64765941699443
+        "peak_rss_mb": 5662.031872,
+        "skip_check_s": 1.802100917,
+        "total_s": 11.484654041996691
       },
-      "peak_rss_mb": 7145.124,
-      "skip_check_s": 2.227
+      "peak_rss_mb": 7077.54,
+      "skip_check_s": 2.253
     },
     "skillcorner": {
-      "line_breaking_ms_per_frame": 0.245,
+      "line_breaking_ms_per_frame": 0.137,
       "measured": {
         "frames": 62595,
-        "line_breaking_ms_per_frame": 0.196232752216555,
+        "line_breaking_ms_per_frame": 0.1096838671783699,
         "match_key": 6619791913853594692,
-        "peak_rss_mb": 3241.984,
-        "skip_check_s": 1.124280417,
-        "total_s": 12.28318912499526
+        "peak_rss_mb": 3201.67936,
+        "skip_check_s": 1.271213584,
+        "total_s": 6.865661666030064
       },
-      "peak_rss_mb": 4052.48,
-      "skip_check_s": 1.405
+      "peak_rss_mb": 4002.099,
+      "skip_check_s": 1.589
+    }
+  },
+  "tracking_scorers": {
+    "gradientsports": {
+      "pitch_control": {
+        "measured": {
+          "backend": "numba",
+          "frames": 254242,
+          "match_key": 5854690524724772064,
+          "ms_per_frame": 0.5560650303964059,
+          "peak_rss_mb": 10336.059392,
+          "total_s": 141.37508545804303
+        },
+        "ms_per_frame": 0.695,
+        "peak_rss_mb": 12920.074
+      },
+      "shape_graphs": {
+        "measured": {
+          "backend": "numba",
+          "frames": 254242,
+          "match_key": 5854690524724772064,
+          "ms_per_frame": 2.622226489919033,
+          "peak_rss_mb": 10270.539776,
+          "total_s": 666.6801072499948
+        },
+        "ms_per_frame": 3.278,
+        "peak_rss_mb": 12838.175
+      }
+    },
+    "idsse": {
+      "pitch_control": {
+        "measured": {
+          "backend": "numba",
+          "frames": 145967,
+          "match_key": 4203055498971744044,
+          "ms_per_frame": 0.6535659387052645,
+          "peak_rss_mb": 5720.031232,
+          "total_s": 95.39905937499134
+        },
+        "ms_per_frame": 0.817,
+        "peak_rss_mb": 7150.039
+      },
+      "shape_graphs": {
+        "measured": {
+          "backend": "numba",
+          "frames": 145967,
+          "match_key": 4203055498971744044,
+          "ms_per_frame": 2.5976836799274294,
+          "peak_rss_mb": 5753.765888,
+          "total_s": 379.1760937079671
+        },
+        "ms_per_frame": 3.247,
+        "peak_rss_mb": 7192.207
+      }
+    },
+    "skillcorner": {
+      "pitch_control": {
+        "measured": {
+          "backend": "numba",
+          "frames": 62595,
+          "match_key": 6619791913853594692,
+          "ms_per_frame": 0.6719698751175215,
+          "peak_rss_mb": 3210.93632,
+          "total_s": 42.06195433298126
+        },
+        "ms_per_frame": 0.84,
+        "peak_rss_mb": 4013.67
+      },
+      "shape_graphs": {
+        "measured": {
+          "backend": "numba",
+          "frames": 62595,
+          "match_key": 6619791913853594692,
+          "ms_per_frame": 2.59542450210062,
+          "peak_rss_mb": 3191.27552,
+          "total_s": 162.4605967089883
+        },
+        "ms_per_frame": 3.244,
+        "peak_rss_mb": 3989.094
+      }
     }
   }
 }

@@ -19,7 +19,7 @@ from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import load_defaults
 from lakehouse.resolve.links import run_resolution
 from lakehouse.runs.dbt import parse_manifest, run_dbt
-from lakehouse.runs.history import MatchRow, replace_match
+from lakehouse.runs.history import MatchRow, create_card_tables, replace_match
 from lakehouse.services.authz import Principal, Role, scoped_reads
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
 from lakehouse.storage.local import LocalStorage
@@ -82,6 +82,7 @@ def test_operator_sees_a_private_tracking_row_and_anon_does_not(
     cat.commit("run_end")
 
     run_resolution(cat.conn, storage=storage, settings=settings, run_id="r")
+    create_card_tables(cat.conn)  # as a run does before its first build: two gold views read them
     result = run_dbt(cat, run_id="r", caps=settings.caps)
     assert result.success, [r for r in result.results if r.status not in ("success", "pass")]
 

@@ -15,18 +15,21 @@ from typing import Any
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from silly_kicks.spadl import config as spadlconfig  # pyright: ignore[reportMissingTypeStubs]
-from silly_kicks.tracking.gradientsports import convert_to_frames  # pyright: ignore[reportMissingTypeStubs]
+from trackingkit import canonical_frame
 
-from lakehouse.compute.frames import resolve_roster_goalkeepers, shape_long_input
+from lakehouse.compute import line_breaking
 from lakehouse.compute.line_breaking import (
     LINE_BREAKING_SCHEMA,
+    MIN_LINK_RATE,
     FrameKeyError,
     TimeBaseError,
     line_breaking_values,
 )
+from lakehouse.compute.recorder import ItemCount, Visit
 
 HOME, AWAY = 100, 200
 HOME_GK, AWAY_GK = 1, 11
+CARD = "line_breaking"
 _PLAYERS = [
     (HOME_GK, HOME, -50_000, 0),
     (2, HOME, -20_000, 12_000),
@@ -40,42 +43,7 @@ _PLAYERS = [
 
 
 def _frame() -> pd.DataFrame:
-    frame_rows: list[dict[str, object]] = []
-    ball_rows: list[dict[str, object]] = []
-    for frame_id in range(6):
-        for pid, team, x_mm, y_mm in _PLAYERS:
-            frame_rows.append(
-                {
-                    "canonical_match_key": 5,
-                    "canonical_player_key": pid,
-                    "team_key": team,
-                    "canonical_team_key": team,
-                    "provider": "gradientsports",
-                    "period": 1,
-                    "frame": frame_id,
-                    "x_mm": x_mm + frame_id * 200,
-                    "y_mm": y_mm,
-                    "is_visible": True,
-                    "_visibility": "visible",
-                }
-            )
-        ball_rows.append(
-            {
-                "canonical_match_key": 5,
-                "period": 1,
-                "frame": frame_id,
-                "ball_x_mm": frame_id * 200,
-                "ball_y_mm": 0,
-                "ball_detected": True,
-                "possession_team_key": None,
-                "time_seconds": frame_id / 25.0,
-            }
-        )
-    frames = pd.DataFrame(frame_rows).astype({"canonical_player_key": "Int64", "canonical_team_key": "Int64"})
-    raw = shape_long_input(frames, pd.DataFrame(ball_rows), frame_rate=25.0)
-    raw = resolve_roster_goalkeepers(raw, {(HOME, HOME_GK), (AWAY, AWAY_GK)})
-    frame, _ = convert_to_frames(raw, home_team_id=HOME, home_team_start_left=True, output_convention="ltr")
-    return frame
+    return canonical_frame(6, players=_PLAYERS, match_key=5, step_mm=200)
 
 
 def _actions() -> pd.DataFrame:
@@ -211,3 +179,91 @@ def test_a_null_actor_alone_does_not_fail_the_match() -> None:
     actions.loc[0, "team_id"] = pd.NA
     table = line_breaking_values(actions, _frame())
     assert table.num_rows == 2
+
+
+# --- the pointers join to the actions on `action_row`; the link counts (telemetry spec A5, B4) -----------------------
+
+
+def _two_period_frame() -> pd.DataFrame:
+    first = _frame()
+    return pd.concat([first, first.assign(period_id=2)], ignore_index=True)
+
+
+def _passes(times: list[float]) -> pd.DataFrame:
+    """One pass per time, in period 1, with the action ids 0, 1, ..."""
+    rows = pd.concat([_actions().iloc[[0]]] * len(times), ignore_index=True)
+    rows["action_id"] = range(len(times))
+    rows["time_seconds"] = times
+    return rows
+
+
+def test_the_pointers_join_on_action_row() -> None:
+    # Two actions hold one `action_id` in two periods. The first links to a frame. The second is after the tracking
+    # slice of its period, so it has no frame, and its team key is in no frame row. A join on `action_id` takes the
+    # second for a linked action and fails the match on its key. The join on `action_row` keeps the two rows apart.
+    actions = _actions()
+    actions["action_id"] = [0, 0]
+    actions["period_id"] = [1, 2]
+    actions.loc[1, "time_seconds"] = 1000.0
+    actions.loc[1, "team_id"] = HOME + 1
+    table = line_breaking_values(actions, _two_period_frame())
+    assert table.num_rows == 2
+
+
+def test_the_link_rate_counts_rows_not_action_ids() -> None:
+    # One `action_id` in two periods again. The first action links. The frames of the second period cover the second
+    # action and do not link it. A count by `action_id` takes the second action for a linked one and lets it pass.
+    frame = _two_period_frame()
+    second = frame["period_id"] == 2
+    frame.loc[second, "time_seconds"] = frame.loc[second, "frame_id"] * 0.8
+    actions = _actions()
+    actions["action_id"] = [0, 0]
+    actions["period_id"] = [1, 2]
+    actions.loc[1, "time_seconds"] = 0.4
+    with pytest.raises(TimeBaseError, match=r"period 2 link rate 0\.00 \(0 of 1 covered actions\)"):
+        line_breaking_values(actions, frame)
+
+
+def test_link_counts_are_recorded() -> None:
+    # Frames every 0.8 s from 0 s to 4 s. Five actions: two on a frame, one 0.4 s from the nearest frame (the frames
+    # cover it and do not link it), and two after the slice.
+    frame = _frame()
+    frame["time_seconds"] = frame["frame_id"] * 0.8
+    visit = Visit((CARD,))
+    line_breaking_values(_passes([0.0, 0.8, 1.2, 100.0, 200.0]), frame, visit=visit)
+    assert visit.counts() == (
+        ItemCount(CARD, "excluded", "outside_frame_coverage", 2),
+        ItemCount(CARD, "input", "", 5),
+        ItemCount(CARD, "rejected", "unlinked_action", 1),
+    )
+
+
+def test_a_match_that_fails_the_link_check_still_has_its_counts() -> None:
+    # The counts say why the match failed: the frames cover both actions and link none.
+    frame = _frame()
+    frame["time_seconds"] = frame["frame_id"] * 0.8
+    visit = Visit((CARD,))
+    with pytest.raises(TimeBaseError, match="link rate"):
+        line_breaking_values(_passes([0.4, 1.2]), frame, visit=visit)
+    assert visit.counts() == (ItemCount(CARD, "input", "", 2), ItemCount(CARD, "rejected", "unlinked_action", 2))
+
+
+def test_on_low_coverage_stays_ignore(monkeypatch: pytest.MonkeyPatch) -> None:
+    # v2 calls the linker with one match and decides on coverage with its own, stricter check (telemetry spec A5).
+    seen: list[dict[str, Any]] = []
+    real = line_breaking.link_actions_to_frames
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(line_breaking, "link_actions_to_frames", recording)
+    frame = _frame()
+    frame["time_seconds"] = frame["frame_id"] * 0.8
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TimeBaseError, match=r"period 1 link rate 0\.00 \(0 of 2 covered actions\)"):
+            line_breaking_values(_passes([0.4, 1.2]), frame)
+    assert [call["on_low_coverage"] for call in seen] == ["ignore"]
+    assert [call["min_link_rate"] for call in seen] == [MIN_LINK_RATE]
+    assert not [w for w in caught if "link" in str(w.message) and "below" in str(w.message)]  # the linker is silent

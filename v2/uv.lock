@@ -947,7 +947,7 @@ wheels = [
 
 [[package]]
 name = "lakehouse"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "argon2-cffi" },
@@ -970,7 +970,7 @@ dependencies = [
     { name = "rapidfuzz" },
     { name = "requests" },
     { name = "scikit-learn" },
-    { name = "silly-kicks", extra = ["numba"] },
+    { name = "silly-kicks" },
     { name = "sparse-dot-topn" },
     { name = "taipy-gui" },
     { name = "unidecode" },
@@ -1014,7 +1014,7 @@ requires-dist = [
     { name = "rapidfuzz", specifier = "==3.14.6" },
     { name = "requests", specifier = "==2.34.2" },
     { name = "scikit-learn", specifier = "==1.9.1" },
-    { name = "silly-kicks", extras = ["parse-dfl", "numba"], specifier = "==4.139.1" },
+    { name = "silly-kicks", extras = ["parse-dfl"], specifier = "==4.145.0" },
     { name = "sparse-dot-topn", specifier = "==1.2.0" },
     { name = "taipy-gui", specifier = "==4.1.2" },
     { name = "unidecode", specifier = "==1.4.0" },
@@ -1900,22 +1900,18 @@ wheels = [
 
 [[package]]
 name = "silly-kicks"
-version = "4.139.1"
+version = "4.145.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "numba" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "scikit-learn" },
     { name = "scipy" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ad/52/46caa51cfd45f32818cb48b58d8f4bfe7b408de317c575be91427ba62ca9/silly_kicks-4.139.1.tar.gz", hash = "sha256:dc1c6092de5b54d4f46fbf7e6a0f0feab15a4ef68355741a49055c274504944b", size = 42141403, upload-time = "2026-10-22T22:46:34.855Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/8b/e12a839da15f1a09e77b94a0ceae2163e6c185a4a89ada2bf511ecfa6139/silly_kicks-4.145.0.tar.gz", hash = "sha256:98e86cb48c08f0cc4ac07fc5f110c1ae43ced34cff021126dd01005fe8e1e7b4", size = 43990591, upload-time = "2026-11-24T19:04:29.581Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/13/2f/d32fc6d36976f6fa8dff47814d2094a31e76e69156411b5d5c5b6c99a2fd/silly_kicks-4.139.1-py3-none-any.whl", hash = "sha256:e157cccfa16853be878ed687f841029d00c112594b39abafb04c95edec0b7098", size = 13462257, upload-time = "2026-10-22T22:46:29.502Z" },
-]
-
-[package.optional-dependencies]
-numba = [
-    { name = "numba" },
+    { url = "https://files.pythonhosted.org/packages/0c/9d/d17500c8317c92b411137d5cca66994fa7f31a51a47f8d8cba6add65f57e/silly_kicks-4.145.0-py3-none-any.whl", hash = "sha256:e908bffb2cb2b899c27d04e7112391a47ad0881242725b52abfbe6707dcfd2f3", size = 14131073, upload-time = "2026-11-24T19:04:25.894Z" },
 ]
 
 [[package]]

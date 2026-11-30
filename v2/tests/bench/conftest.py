@@ -2,7 +2,9 @@
 
 `LAKEHOUSE_BENCH_CACHE` names a folder that keeps the raw files between runs; the session fixture fetches them with
 the v2 adapters, so the bench needs no spike data. `--bench-record` measures and writes `budget.json` instead of
-checking against it.
+checking against it. Name the folder with it (`pytest tests/bench -m bench --bench-record`): this file adds the option,
+and pytest loads it at start only when the command names `tests/bench`. Without the folder pytest ends with
+"unrecognized arguments: --bench-record". A check run (`pytest -m bench`) needs no path.
 """
 
 from __future__ import annotations

@@ -9,6 +9,7 @@ leave only through the existing guarded cleanup.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from lakehouse.catalog.maintenance import maintain_tables
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import load_defaults
 from lakehouse.errors import GuardStopError
+from lakehouse.runs import history
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
 from lakehouse.storage.local import LocalStorage
 
@@ -188,3 +190,76 @@ def test_replaced_files_leave_only_through_the_cleanup(kit: LakeKit) -> None:
     left = {p.name for p in data.rglob("*.parquet")}
     assert not ({Path(f).name for f in old} & left), "the existing cleanup removed the replaced files"
     cat.close()
+
+
+# --- the card tables are maintained like every other non-bronze table (telemetry spec B7) --------------------------
+
+_AT = datetime(2026, 11, 25, 3, 0, 0, tzinfo=UTC)
+_CARD_ROWS: dict[str, dict[str, Any]] = {
+    "ops_card_matches": {
+        "run_id": "r",
+        "card": "a",
+        "step": "a",
+        "match_key": 1,
+        "visibility": "public",
+        "outcome": "written",
+        "rows": 2,
+        "check_ms": 1,
+        "build_ms": 2,
+        "score_ms": 3,
+        "write_ms": 4,
+        "error_type": None,
+        "started_at": _AT,
+        "trace_id": "t" * 32,
+        "span_id": "s" * 16,
+    },
+    "ops_card_counts": {"run_id": "r", "card": "a", "match_key": 1, "kind": "input", "reason": "", "items": 9},
+    "ops_card_runs": {
+        "run_id": "r",
+        "card": "a",
+        "unit": "step",
+        "name": "a",
+        "layer": 1,
+        "state": "ok",
+        "matches": 1,
+        "rows": 2,
+        "empty_matches": 0,
+        "failed_matches": 0,
+        "deferred_matches": 0,
+        "backend": "numba",
+        "library_versions": "x==1",
+        "code_digest": "d",
+        "started_at": _AT,
+        "duration_ms": 5,
+        "platform": "local",
+        "platform_source": "default",
+        "instance_type": None,
+        "cpu_model": None,
+        "cpu_arch": "arm64",
+        "os_type": "darwin",
+        "cpu_count": 12,
+        "service_version": "0.2.0",
+        "rate_usd_per_hour": 0.0,
+        "rate_table_date": "2026-10-26",
+        "trace_id": "t" * 32,
+        "span_id": "s" * 16,
+    },
+}
+
+
+def test_the_maintenance_merges_the_files_of_the_card_tables(native: WorkingCatalog) -> None:
+    # A drain is one insert for each card table, so one data file on the encrypted path. The card tables are not
+    # bronze, so the run-end maintenance merges their files by the rule of every ops table: a table with more than
+    # MERGE_MIN_FILES files becomes one file, and its rows do not change.
+    drains = maintenance_module.MERGE_MIN_FILES + 1
+    for table, row in _CARD_ROWS.items():
+        for match_key in range(drains):
+            history.write_card_rows(native.conn, table, [{**row, "match_key": match_key}] * 20)
+        assert _files(native, table) == (drains, 0)
+    report = maintain_tables(native, budget_s=None)
+    merged = {entry.table: (entry.files_before, entry.files_after) for entry in report.tables}
+    for table in history.CARD_TABLES:
+        assert merged[table] == (drains, 1)
+        assert _files(native, table) == (1, 0)
+        rows = native.conn.execute(f"SELECT count(*) FROM lake.main.{table}").fetchone()  # noqa: S608 - constants
+        assert rows == (drains * 20,)

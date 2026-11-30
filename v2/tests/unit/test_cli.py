@@ -19,6 +19,7 @@ from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
 
 from lakehouse import cli
+from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.cleanup import CleanupPreview, CleanupReport
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.catalog.restore import RestoreRecord
@@ -189,6 +190,8 @@ def test_run_builds_the_run_from_the_saved_config(tmp_path: Path, env: dict[str,
     )
     assert call["storage"].roots.lake.local_path == tmp_path / "lake"
     assert call["compute"] == DEFAULT_COMPUTE_STEPS  # a CLI run executes the calc layer (spec D9)
+    assert isinstance(call["card_rows"], CardRowBuffer)  # the run stores the card rows of its spans (spec B7)
+    assert call["write_failures"]() == {}  # and it asks which per-run object could not be written (spec B9)
     assert adapters.calls[0]["args"] == (load_defaults("laptop"),)
     assert Cli(env, run=run, adapters=adapters, parsers=dict)("run")[0] == 0
     assert run.calls[-1]["trigger"] == "cli"
@@ -274,6 +277,8 @@ def test_reparse_targets(tmp_path: Path, env: dict[str, str]) -> None:
     assert c("reparse", "--all")[0] == 0
     assert [call["target"] for call in reparse.calls] == [("idsse", "J03WPY"), "all"]
     assert all(call["compute"] == DEFAULT_COMPUTE_STEPS for call in reparse.calls)  # reparse runs the calc layer too
+    assert all(isinstance(call["card_rows"], CardRowBuffer) for call in reparse.calls)
+    assert all(call["write_failures"]() == {} for call in reparse.calls)
     for bad in (["reparse"], ["reparse", "--match", "J03WPY"], ["reparse", "--match", "nobody:1"]):
         assert c(*bad)[0] == 2
     assert len(reparse.calls) == 2
@@ -613,3 +618,50 @@ def test_reparse_after_private_move(kit: LakeKit, env: dict[str, str]) -> None:
 
     assert not [n for n in names("lake") if n.startswith(prefix)]
     assert [n for n in names("restricted") if n.startswith(prefix)]  # the bronze stays in the restricted root
+
+
+def test_the_decisions_command_closes_its_reader(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Telemetry spec O15 rule 6: each builder of a reader closes it. The command builds the reader of its review
+    service, so it closes that reader when the command ends."""
+    from lakehouse.services.catalog import CatalogReads
+
+    closed: list[CatalogReads] = []
+    close = CatalogReads.close
+
+    def recorded(self: CatalogReads) -> None:
+        closed.append(self)
+        close(self)
+
+    monkeypatch.setattr(CatalogReads, "close", recorded)
+    lake = tmp_path / "lake-of-the-decisions"
+    _init(env, lake)
+    file = tmp_path / "decisions.json"
+    assert Cli(env)("--lake", str(lake), "decisions", "export", str(file))[0] == 0
+    assert len(closed) == 1
+    assert Cli(env)("--lake", str(lake), "decisions", "import", str(file))[0] == 0
+    assert len(closed) == 2
+
+
+def test_the_reader_of_the_decisions_command_reads_the_environment_of_the_command(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One composition has one source of the environment (the author's finding of plan Task 40, the sibling of
+    CALT-AM1-IMPL-A-C4): each command passes on the environment of the command, so the reader of the review service
+    gets it too, with the encryption key that it holds."""
+    from lakehouse.services.catalog import CatalogReads
+
+    given: list[Mapping[str, str] | None] = []
+    build = CatalogReads.__init__
+
+    def recorded(self: CatalogReads, storage: Any, *, env: Mapping[str, str] | None = None) -> None:
+        given.append(env)
+        build(self, storage, env=env)
+
+    monkeypatch.setattr(CatalogReads, "__init__", recorded)
+    lake = tmp_path / "lake-of-the-decisions"
+    _init(env, lake)
+    file = tmp_path / "decisions.json"
+    assert Cli(env)("--lake", str(lake), "decisions", "export", str(file))[0] == 0
+    assert given == [env]

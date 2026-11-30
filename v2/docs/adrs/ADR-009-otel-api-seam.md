@@ -110,3 +110,80 @@ Hyrum's-law invariant holds):
 
 The SDK installs through `install_providers` (a holder, not the one-shot global `set_tracer_provider`), and the lake
 exporter persists finished spans to the run-written observability object. See ADR-012.
+
+## Amendment (2026-11-25, silly-kicks upgrade and calc-layer telemetry cycle)
+
+The cycle adds names. It renames and removes none, so the rule of this ADR holds. The spec is
+`docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md` (§5, B1 to B6 and B12). ADR-019 gives the telemetry
+model that uses these names.
+
+**Three span names**, one for each unit of work of the calc layer:
+
+| Span | Unit of work |
+|------|--------------|
+| `lakehouse.compute.step` | one step, or one step group, of a compute layer |
+| `lakehouse.compute.match` | one match that a step visits |
+| `lakehouse.dbt.model` | one model build of a dbt invocation |
+
+Two span names of earlier cycles are in `SpanName` and were not in the table above: `lakehouse.run.compute` (one
+compute layer of the run) and `lakehouse.sweep` (the orphan sweep command).
+
+**A registry of span events** (`EventName`, `EVENT_NAMES`). A span event is a fact inside a unit of work. It keeps
+the match of its span.
+
+| Event | Fact |
+|-------|------|
+| `lakehouse.compute.result` | the result of one card for one match: outcome, rows and the four time parts |
+| `lakehouse.compute.count` | a number of items of one card for one match, with a kind and a reason |
+| `lakehouse.compute.summary` | the totals of one card for one step run, and the digest of the card's code |
+
+**A registry of metrics** (`MetricName`, `METRIC_NAMES`). It holds one counter, `lakehouse.compute.items`, by card,
+kind and reason. No production code reads it: it is for the later Collector path. A counter has no match, so the
+card tables are built from the span events, never from the counter.
+
+**A registry of resource attributes** (`ResourceAttributeName`, `RESOURCE_ATTRIBUTE_NAMES`). A resource attribute
+describes the process that makes the telemetry: `service.name`, `service.version`, `lakehouse.platform`,
+`lakehouse.platform_source`, `lakehouse.instance_type`, `lakehouse.cpu_count`, and the standard OpenTelemetry names
+`host.arch`, `host.cpu.model.name` and `os.type`.
+
+**Twenty attribute names:**
+
+| Attribute | Value |
+|-----------|-------|
+| `lakehouse.card` | the id of the workflow card |
+| `lakehouse.step` | the step, or the step group (`a+b`) |
+| `lakehouse.model` | the dbt model |
+| `lakehouse.outcome` | `written`, `done`, `empty`, `failed` or `abandoned` |
+| `lakehouse.kind` | the kind of an item count: `input`, `excluded`, `rejected` or `warning` |
+| `lakehouse.reason` | the reason of an item count, or the class name of a warning |
+| `lakehouse.items` | the number of items |
+| `lakehouse.matches`, `lakehouse.empty_matches`, `lakehouse.failed_matches`, `lakehouse.deferred_matches` | the totals of one card for one step run |
+| `lakehouse.check_ms`, `lakehouse.build_ms`, `lakehouse.score_ms`, `lakehouse.write_ms` | the four time parts of a match visit, in milliseconds |
+| `lakehouse.backend` | the compute backend (`numba` or `numpy`) |
+| `lakehouse.library_versions` | the versions of the libraries on the compute path |
+| `lakehouse.error_type` | the class name of the error of a failed unit; never its message |
+| `lakehouse.code_digest` | the digest of the code that the card's skip key uses |
+| `lakehouse.platform_source` | how the platform was found: `detected`, `key` or `default` |
+
+**New seam functions.** They are the only way to use the new names.
+
+- `unit_span(name, attributes)` opens the span of a unit of work that has its own log line already (a match visit).
+  It is the span of `step_span` with no log line.
+- `record_span(name, attributes, start=, end=, log=)` records a unit of work that another tool timed (a dbt model
+  build, read from `run_results.json`). It makes a finished span and one log line.
+- `Step.event(name, attributes)` adds a span event. `Step.fail(error_type)` marks a unit whose code caught its own
+  error: the span ends with the error status, and the unit goes on.
+- `count_items(card, kind, reason, items)` adds to the counter.
+- `set_log_holder`, `held_log_lines`, `tick` and `write_held_log_lines` hold and write the lines of the run's log
+  object inside the compute match loop (ADR-012, amendment of the same date).
+
+**Rules that this cycle adds:**
+
+- Only infrastructure modules call the seam. A module on a digested list of a compute step must not import
+  `lakehouse.telemetry`: a change to a name would then change the skip key and compute every match again. A step
+  counts its items and times its parts on the visit recorder (`compute/recorder.py`), and the driver
+  (`compute/base.py`) calls the seam.
+- An event name, a metric name and an attribute name are literal at the call site and registered, as a span name is.
+- Guards: every name of the five registries is used, and each call site has a literal registered name
+  (`tests/unit/test_skeleton.py`); no digested module imports the seam (`tests/unit/test_input_key.py`); each seam
+  function refuses an unregistered name at run time (`tests/unit/test_telemetry.py`).

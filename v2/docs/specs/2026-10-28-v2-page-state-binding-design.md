@@ -4,7 +4,8 @@
 > gone — one shared `filter_module` Source selector on the Data sources page now drives both the active toggle and the
 > what-to-download editor; `filters.py`/`schedule.py`/`logs.py` are no longer standalone pages. The page-binding
 > mechanism (refresh fills bound variables, the Gui-level on_change dispatcher) is unchanged. See
-> `docs/adrs/ADR-013-ops-ui-restructure.md`.
+> `docs/adrs/ADR-013-ops-ui-restructure.md`. The amendment of 2026-11-29 (at the end) adds one rule: a helper
+> module writes no name of a page.
 
 **Status:** draft, 2026-10-28. For owner A/B review. Builds on the live-web enforcement addendum
 (`2026-10-28-v2-live-web-enforcement-design.md`), which is A/B-approved and implemented (L1–L6).
@@ -208,3 +209,36 @@ post-action refresh, as Reviewer B B03/B04 required.)
 This work is cycle-2 presentation scope. It is uncommitted and lands in the **same single cycle commit** as the
 observability-and-ops cycle and the live-web enforcement addendum, behind the owner's explicit approval gate (no
 per-task commits; mirrors live-web §9). The two independent A/B implementation reviews run before that commit.
+
+## Amendment of 2026-11-29: the module of a page writes the names of that page
+
+The telemetry cycle (plan Task 37, the look at the pages) found that the Settings page never showed the status table
+of its schedule and never filled its draft (the cron, on or off, and the version). The cause is a rule of Taipy: a
+read or a write of a state attribute binds the name in the module of the function that makes it
+(`taipy/gui/state.py`, `_GuiState._set_context`, from the frame of the caller), and Taipy changes the context only to a
+module that has a page (`taipy/gui/utils/_locals_context.py`, `set_locals_context`). After ADR-013,
+`ui/pages/schedule.py` was a helper with no page, and it wrote the four names of the Settings schedule. Its writes
+landed in the context that was current. On a navigation that is the shell, because the hook runs before Taipy renders
+the page. So the four names never reached the page, and Taipy warned `Variable 'schedule_rows' is not available in
+either the 'lakehouse.ui.shell' or '__main__' modules.` An action is not affected: its message carries the context of
+its page (`gui.py`, `_manage_message`), so `live_actions._collect` reads the names of that page.
+
+The rule: the module of a page writes the names of that page. A helper module returns values (a frozen view), and the
+page module writes them. A helper may write a name of the shell (the shared filter state, the notice), because that
+name binds in the shell. `ui/pages/schedule.py` gives `ScheduleView`, and `ui/pages/filters.py` gives `EditorView`
+for the two names of the Data sources page that it wrote (the preview table and its notes).
+
+Tests: `test_a_navigation_fills_the_schedule_of_the_settings_page_in_its_own_context` (integration) drives the real
+`State` of the Gui as a navigation does; the other binding tests use a namespace, which has no such rule.
+`test_a_module_with_no_page_writes_only_the_names_of_the_shell` scans every module of `ui/` and `web/` that has no
+page. What the scan sees (after the two rounds of the A/B review of 2026-11-29): an assignment to an attribute of a
+state, also as a part of a tuple or a list (at any depth) or after a star; `setattr(<state>, <name>, ...)`;
+`object.__setattr__(<state>, <name>, ...)` and `<state>.__setattr__(<name>, ...)`; and Taipy's
+`<state>.assign(<name>, ...)`. A state is any parameter of a function or of a function around it (not `self` or
+`cls`), a name that a function binds to a state (`st = state`, also through another such name), or the attribute
+`state` or `_state` of an object. A name is a literal, or a module-level name that holds a text; any other name (an
+f-string, a variable) and a write through `vars(<state>)` or `<state>.__dict__` fail the guard, because the scan
+cannot check them. A write of a Taipy Gui
+hook (`on_action`, `on_change`, `on_exception`, `on_init`, `on_navigate`, `on_status`) is not a state write: the
+wiring of the Gui writes it on a parameter typed `Any`, as a state is. The scan does not follow a state that a loop
+takes out of a container; no module does that today.

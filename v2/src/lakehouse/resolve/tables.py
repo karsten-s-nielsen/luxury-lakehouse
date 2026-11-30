@@ -13,9 +13,10 @@ from typing import Any, Final
 import duckdb
 
 from lakehouse.catalog.duck import insert_rows
+from lakehouse.catalog.tables import table_exists
 from lakehouse.resolve.model import Entity
 
-__all__ = ["TABLES", "create", "insert", "link_table", "read_rows", "replace_rows", "table_exists"]
+__all__ = ["TABLES", "create", "insert", "link_table", "read_rows", "replace_rows"]
 
 _LINK_COLUMNS: Final = (
     ("provider_a", "VARCHAR NOT NULL"),
@@ -137,14 +138,6 @@ TABLES: Final[dict[str, tuple[tuple[str, str], ...]]] = {
 
 def link_table(entity: Entity) -> str:
     return f"gold_{entity}_links"
-
-
-def table_exists(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
-    found = conn.execute(
-        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' AND table_name = ?",
-        [table],
-    ).fetchone()
-    return found is not None and found[0] > 0
 
 
 def create(conn: duckdb.DuckDBPyConnection, table: str) -> None:

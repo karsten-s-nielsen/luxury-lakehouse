@@ -19,6 +19,7 @@ from lakehouse.catalog.reader import CatalogReader
 from lakehouse.compute.base import COMPUTE_L1_SELECT, ComputeOutcome
 from lakehouse.runs.dbt import DbtResult
 from lakehouse.runs.run import RunResult, run_ingestion
+from lakehouse.telemetry import set_log_holder
 
 MODULE = "idsse_public"
 
@@ -61,6 +62,7 @@ class _Step:
         self._order, self._flag, self._stops = order, flag, stops
         self.layer = layer
         self.name = f"recording_l{layer}"
+        self.code_modules = {self.name: ("lakehouse.compute.control",)}
 
     def __call__(self, cat: Any, *, run_id: str, caps: Any, now: Any, error: Any, control: Any) -> ComputeOutcome:
         self._order.append(("compute", self.layer))
@@ -125,3 +127,50 @@ def test_compute_backend_logged_once(kit: LakeKit, order: list[Any], caplog: pyt
     backend = [r for r in caplog.records if r.getMessage() == "compute backend"]
     assert len(backend) == 1
     assert getattr(backend[0], "numba", None) is True
+    # the whole silly-kicks backend report rides on the same line (silly-kicks 4.145.0, `silly_kicks.backends`)
+    report = getattr(backend[0], "backends", None)
+    assert isinstance(report, dict)
+    assert report["PITCH_CONTROL"] == "numba"
+    assert "numba_version" in report
+
+
+class _AskingStep(_Step):
+    """A step that asks the control of its layer whether to stop, as a scorer does between its waves and chunks."""
+
+    def __call__(self, cat: Any, *, run_id: str, caps: Any, now: Any, error: Any, control: Any) -> ComputeOutcome:
+        self._order.append(("stop asked", control.should_stop()))
+        return super().__call__(cat, run_id=run_id, caps=caps, now=now, error=error, control=control)
+
+
+class _TickHolder:
+    """A fake holder of the run's log lines: it says each tick to `order`."""
+
+    def __init__(self, order: list[Any]) -> None:
+        self._order = order
+
+    def hold(self) -> None:
+        return None
+
+    def end_hold(self) -> None:
+        return None
+
+    def tick(self) -> None:
+        self._order.append("tick")
+
+    def write_held(self) -> None:
+        return None
+
+
+def test_the_stop_check_of_a_compute_layer_ticks_the_log_holder(kit: LakeKit, order: list[Any]) -> None:
+    # The in-match tick comes through the stop callable that the run gives to the layer's control. So no module on
+    # the scoring path changes for the ticks (telemetry spec B8).
+    flag = {"stop": False}
+    set_log_holder(_TickHolder(order))
+    try:
+        result = _run(kit, flag, dbt=_dbt(order, flag), compute=[_AskingStep(order, flag, layer=1)])
+    finally:
+        set_log_holder(None)
+    assert result.status == "ok", result.errors
+    asked = order.index(("stop asked", False))
+    assert order[asked - 1] == "tick"  # the tick is inside the stop check
+    assert order.count("tick") == 1  # the run's own checks between its phases do not tick

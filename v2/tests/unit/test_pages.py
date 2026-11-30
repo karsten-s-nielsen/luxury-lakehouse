@@ -4,6 +4,7 @@ share only on the StatsBomb page. The pages are rendered from fake services so t
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -182,6 +183,7 @@ def _services(**over: Any) -> shell.Services:
         "runs": _FakeRuns([], TriggerResult(True, None, "started")),
         "review": _FakeReview([], 0, []),
         "schedule": _FakeSchedule(ScheduleStatus("windows", False, False, None, None, None)),
+        "workflows": object(),  # the pages of this file read no workflow record
     }
     parts.update(over)
     return shell.Services(**parts)
@@ -267,11 +269,11 @@ def test_filter_diff_text() -> None:
 def test_statsbomb_360_checkbox_and_share(kit: LakeKit) -> None:
     services = _services()
     sb_state = SimpleNamespace(filter_module="statsbomb_public")
-    filters.refresh(sb_state, services)
-    assert any("with 360" in c for c in _cells(sb_state.filter_preview_rows))  # the StatsBomb 360 share column
+    sb_editor = filters.refresh(sb_state, services)
+    assert any("with 360" in c for c in _cells(sb_editor.preview_rows))  # the StatsBomb 360 share column
     ws_state = SimpleNamespace(filter_module="wyscout_public")
-    filters.refresh(ws_state, services)
-    assert all("with 360" not in c for c in _cells(ws_state.filter_preview_rows))  # no other module shows it
+    ws_editor = filters.refresh(ws_state, services)
+    assert all("with 360" not in c for c in _cells(ws_editor.preview_rows))  # no other module shows it
     # the "360 freeze frames" toggle sits in the editor beside the tournament picker; it is gated to the StatsBomb
     # modules (spec §29.13)
     toggle = next(w for w in iter_controls(modules.CONFIG) if w.var == "draft_360")
@@ -294,3 +296,33 @@ class _NoAccount:
 
     def verify(self, username: str, password: str) -> bool:
         return False
+
+
+def _page_sets(path: Path) -> dict[str, set[str]]:
+    """The module-level `NAME = frozenset({...})` page sets of one latency test file."""
+    found: dict[str, set[str]] = {}
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and node.value.args:
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in ("_LAKE_PAGES", "_EXTERNAL_PAGES"):
+                    found[target.id] = set(ast.literal_eval(node.value.args[0]))
+    return found
+
+
+def test_every_page_has_a_latency_budget_in_both_latency_tests() -> None:
+    # Each latency test classes a route as a lake page (500 ms cached) or an external page (3 s), and fails a route
+    # that it does not class. The HF test runs only in an owner-launched job, so there a new page would fail late.
+    # (It would have: the Workflows page was in the offline test and not in the HF test.) This test fails at once.
+    root = Path(__file__).resolve().parents[2]
+    for name in ("tests/e2e/test_page_latency.py", "tests/hf/test_space_hf_live.py"):
+        classed = _page_sets(root / name)
+        assert set(classed) == {"_LAKE_PAGES", "_EXTERNAL_PAGES"}, name
+        assert classed["_LAKE_PAGES"] | classed["_EXTERNAL_PAGES"] == set(shell.PAGE_MODULES), name
+        assert not classed["_LAKE_PAGES"] & classed["_EXTERNAL_PAGES"], name
+    lake = [
+        _page_sets(root / name)["_LAKE_PAGES"]
+        for name in ("tests/e2e/test_page_latency.py", "tests/hf/test_space_hf_live.py")
+    ]
+    assert lake[0] == lake[1]  # a page has the same budget in both tests
+    # the measurement of telemetry spec O15 renders the pages that have the budget of a lake page
+    assert _page_sets(root / "scripts/page_render_times.py")["_LAKE_PAGES"] == lake[0]

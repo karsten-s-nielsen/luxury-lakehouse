@@ -33,7 +33,7 @@ import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final, Protocol
 
@@ -45,6 +45,7 @@ from lakehouse.catalog.moves import MoveRecord, assert_no_moved_key_registered, 
 from lakehouse.catalog.publish import listed_sequences, manifest_key, version_key
 from lakehouse.catalog.restore import read_restores
 from lakehouse.catalog.working import WorkingCatalog
+from lakehouse.clock import utc_now
 from lakehouse.config.model import RetentionConfig, Settings
 from lakehouse.errors import ConflictError, GuardStopError
 from lakehouse.logging import get_logger
@@ -581,10 +582,6 @@ def preview_cleanup(
     )
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 @contextmanager
 def _held_catalog(
     storage: Storage,
@@ -615,7 +612,7 @@ def sweep_now(
     settings: Settings,
     env: Mapping[str, str] | None = None,
     work_dir: Path | None = None,
-    clock: Callable[[], datetime] = _utc_now,
+    clock: Callable[[], datetime] = utc_now,
     expected: frozenset[CanonicalKey] | None = None,
 ) -> CleanupReport:
     """`lakehouse sweep --allow-large` (§10.3 step 7): the run-end maintenance without a budget (T12 spec D3), then one
@@ -638,7 +635,7 @@ def sweep_preview(
     settings: Settings,
     env: Mapping[str, str] | None = None,
     work_dir: Path | None = None,
-    clock: Callable[[], datetime] = _utc_now,
+    clock: Callable[[], datetime] = utc_now,
 ) -> CleanupPreview:
     """`lakehouse sweep --dry-run` (Reviewer B T12-PLAN-02): what `sweep_now` would delete, from the same computation,
     under the lease; no maintenance, no delete and no publish (the working copy is discarded)."""

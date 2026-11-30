@@ -10,24 +10,19 @@ match, player and team keys, the SPADL code and the library versions. It must no
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import pytest
-from computekit import PARSERS, fixture_adapters
-from lakekit import LakeKit, lake_roots
-from runkit import NOW, active, save_settings
+from computekit import lake_with_one_run
+from lakekit import LakeKit
+from runkit import NOW
 
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.compute import base
 from lakehouse.compute import input_key as ik
 from lakehouse.compute import spadl_actions as sa
-from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
-from lakehouse.runs.run import run_ingestion
-from lakehouse.storage.local import LocalStorage
-from lakehouse.storage.roots import ResolvedRoots, init_lake
 
-_MODULES = ("statsbomb_public", "idsse_public", "skillcorner_public", "wyscout_public", "gradientsports_public")
+_MODULES: Final = ("statsbomb_public", "idsse_public", "skillcorner_public", "wyscout_public", "gradientsports_public")
 _STEPS = (
     sa.SPADL_ACTIONS_STATSBOMB,
     sa.SPADL_ACTIONS_WYSCOUT,
@@ -63,27 +58,6 @@ class _RecordingConn:
         return self.inner.execute(sql, params) if params is not None else self.inner.execute(sql)
 
 
-@pytest.fixture(scope="module")
-def lake(tmp_path_factory: pytest.TempPathFactory) -> LakeKit:
-    root: Path = tmp_path_factory.mktemp("spadl-skip")
-    roots = lake_roots(root)
-    init_lake(ResolvedRoots(roots=roots, source="cli"), bootstrap_file=root / "boot.json")
-    kit = LakeKit(base=root, roots=roots, storage=LocalStorage(roots))
-    save_settings(kit.storage, [active(m) for m in _MODULES])  # type: ignore[arg-type]
-    adapters = fixture_adapters()
-    result = run_ingestion(
-        storage=kit.storage,
-        trigger="cli",
-        adapters={m: adapters[m] for m in _MODULES},  # type: ignore[index]
-        parsers=PARSERS,
-        now=lambda: NOW,
-        work_dir=kit.base / "work",
-        compute=DEFAULT_COMPUTE_STEPS,
-    )
-    assert result.status == "ok", [f"{e.kind}: {e.message}" for e in result.errors]
-    return kit
-
-
 @pytest.fixture
 def working(lake: LakeKit) -> Iterator[WorkingCatalog]:
     cat = lake.catalog(run_id="run-skip")
@@ -102,6 +76,11 @@ def writer(monkeypatch: pytest.MonkeyPatch) -> _RecordingWriter:
 
     monkeypatch.setattr(base, "select_writer", select)
     return recording
+
+
+@pytest.fixture(scope="module")
+def lake(tmp_path_factory: pytest.TempPathFactory) -> LakeKit:
+    return lake_with_one_run(tmp_path_factory, _MODULES)
 
 
 def _run_spadl(cat: Any) -> list[tuple[str, int, int]]:

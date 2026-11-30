@@ -88,3 +88,28 @@ def test_log_record_trace_and_visibility() -> None:
     assert inside.visibility == "private"  # pining module step
     for record in recent:
         assert record.visibility is not None  # every record under a module carries its visibility
+
+
+def test_the_lines_of_one_span_are_found_in_a_long_log() -> None:
+    # The page shows the log lines of one match visit (telemetry spec B11). The span filter is on the whole object
+    # and comes before the limit, so a visit early in a long run has its lines too.
+    storage = _FakeStorage()
+
+    def line(number: int, span_id: str | None) -> dict[str, object]:
+        return {
+            "ts": f"t{number:04d}",
+            "level": "INFO",
+            "logger": "lakehouse.run",
+            "msg": f"line {number}",
+            "span_id": span_id,
+        }
+
+    lines = [line(0, "aaaaaaaaaaaaaaaa"), line(1, "aaaaaaaaaaaaaaaa")]
+    lines += [line(number, "bbbbbbbbbbbbbbbb") for number in range(2, 500)]
+    lines += [line(500, None)]
+    storage.put("lake", log_object_key("r3"), json.dumps(lines).encode("utf-8"))
+    found = read_logs(storage, "r3", limit=10, span_id="aaaaaaaaaaaaaaaa")
+    assert [record.msg for record in found] == ["line 1", "line 0"]  # the newest first, as for every read
+    assert len(read_logs(storage, "r3", limit=10, span_id="bbbbbbbbbbbbbbbb")) == 10  # the limit still holds
+    assert read_logs(storage, "r3", limit=10, span_id="cccccccccccccccc") == []
+    assert [record.msg for record in read_logs(storage, "r3", limit=1)] == ["line 500"]  # no filter: as before

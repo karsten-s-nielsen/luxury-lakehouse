@@ -42,6 +42,7 @@ from lakehouse.bronze.writer import (
     write_tracking_file,
 )
 from lakehouse.catalog.duck import sql_text
+from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.visibility import VISIBILITY_COLUMN
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.errors import GuardStopError
@@ -180,12 +181,7 @@ _NATIVE_VIEW = "s1_native_ins"
 def _native_table_exists(conn: duckdb.DuckDBPyConnection, table: BronzeTable) -> bool:
     cursor = conn.cursor()  # isolate the result so a later conn.register has no unfinished result
     try:
-        row = cursor.execute(
-            "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' "
-            "AND table_name = ?",
-            [table],
-        ).fetchone()
-        return row is not None and bool(row[0])
+        return table_exists(cursor, table)
     finally:
         cursor.close()
 
@@ -428,12 +424,7 @@ def assert_visibility_integrity(cat: WorkingCatalog) -> None:
         ).fetchall()
         # Before the first match write there is no ops_matches (a run that lists sources and selects no match): no row
         # can disagree with it then, so the match check has nothing to compare (T3 real-data diagnostic, 2026-11-01).
-        has_matches = bool(
-            cursor.execute(
-                "SELECT 1 FROM duckdb_tables() WHERE database_name = 'lake' AND schema_name = 'main' "
-                "AND table_name = 'ops_matches'"
-            ).fetchall()
-        )
+        has_matches = table_exists(cursor, "ops_matches")
         for (table,) in tables:
             name = str(table)
             columns = {

@@ -13,6 +13,7 @@ from __future__ import annotations
 import html
 from typing import TYPE_CHECKING
 
+from lakehouse.formats import duration_text
 from lakehouse.ui.pages._monitoring_data import spend_line
 from lakehouse.ui.template import (
     NavGroup,
@@ -61,7 +62,7 @@ def render_public_html(runs: RunService) -> str:
         spend = html.escape(spend_line(rows))
         steps = "".join(
             f"<tr><td>{html.escape(r.task)}</td><td>{html.escape(r.layer or '—')}</td>"
-            f"<td>{r.duration_seconds:.3f}s</td><td>{html.escape(r.state)}</td></tr>"
+            f"<td>{duration_text(r.duration_seconds)}</td><td>{html.escape(r.state)}</td></tr>"
             for r in rows
         )
         run_edges = " · ".join(f"{html.escape(src)} → {html.escape(dst)}" for src, dst in dependency.run_edges) or "—"

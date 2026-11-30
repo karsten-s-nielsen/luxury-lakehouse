@@ -43,7 +43,6 @@ __all__ = [
     "on_pick_tournaments",
     "page",
     "refresh",
-    "status_line",
 ]
 
 TITLE = "Data sources"
@@ -170,16 +169,6 @@ def _status_row(module: ModuleStatus) -> dict[str, str]:
     }
 
 
-def status_line(module: ModuleStatus) -> str:
-    """One module as a plain row string: the display name and the filter in plain words, never a raw id (kept for
-    the format tests and a later text export)."""
-    row = _status_row(module)
-    return (
-        f"| {row['Source']} | {row['State']} | {row['What is selected']} | "
-        f"{row['Matches in lake']} | {row['Last run']} |"
-    )
-
-
 PICK_SOURCE_PROMPT = "> Pick a source in the sidebar to see its settings and edit what it downloads."
 
 
@@ -223,7 +212,10 @@ def refresh(state: Any, services: Services) -> None:
         # An unsaved draft of this source survives the refresh that follows an Apply or a Run now; otherwise load the
         # tournaments, the preview and the saved draft for the picked source.
         if not filters.has_unsaved_draft(state, services, module_id):
-            filters.refresh(state, services)
+            editor = filters.refresh(state, services)
+            # This page module writes its two names of the editor: Taipy binds a state name in the module that writes
+            # it, so the page-less helper writes only the shared names (`filters.py`).
+            state.filter_preview_rows, state.filter_notes = editor.preview_rows, editor.notes
         state.source_prompt = ""
         state.source_heading = names[module_id]
         state.download_heading = f"What {names[module_id]} downloads"

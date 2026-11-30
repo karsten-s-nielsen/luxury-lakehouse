@@ -31,7 +31,10 @@ _KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 _MODULES = ("statsbomb_public", "idsse_public", "skillcorner_public", "gradientsports_public")
 _KNOWN_EVENT = "00000000-0000-4000-8000-0000000000aa"
 _GS_FRAME, _GS_SECONDS = 102, 0.066408  # tracking_9001.jsonl: frameNum 102, periodElapsedTime 0.066408
-_SC_EVENT, _SC_SECONDS = "8_1", 2.0  # dynamic_events_1899585_slice.csv: event 8_1, time_start "00:02.0"
+# dynamic_events_1899585_slice.csv: event 8_1 is a possession from "00:02.0" that ends with a pass at "00:03.4". The
+# SPADL pass is timed at the kick, the possession end (`time_end`; silly-kicks ADR-133, native event timing), where
+# it was timed at the reception (`time_start`, 2.0 s) before silly-kicks 4.144.0.
+_SC_EVENT, _SC_SECONDS = "8_1", 3.4
 
 
 _ACTIONS_OF = (

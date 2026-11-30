@@ -15,39 +15,19 @@ from typing import Any, cast
 import duckdb
 import pyarrow as pa
 import pytest
+from driverkit import StoringWriter
 
 from lakehouse.compute import input_key as ik
 from lakehouse.compute import tracking_steps as ts
+from lakehouse.compute import tuning
 from lakehouse.compute.pitch_control import PITCH_CONTROL_SCHEMA, home_and_away
+from lakehouse.compute.recorder import Visit
 from lakehouse.compute.shape_graphs import SHAPE_GRAPH_SCHEMA
 from lakehouse.runs._common import FATAL
 
 NOW = datetime(2026, 11, 6, tzinfo=UTC)
 MK = 7
 HOME, AWAY = 100, 200
-
-
-class _Writer:
-    """Stores what a real swap would leave behind: the match's rows' canonical key + `_source_hash`."""
-
-    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
-        self.conn = conn
-        self.writes: list[tuple[str, int]] = []
-        self._pending: dict[int, tuple[str, str]] = {}
-
-    def write_table(self, put: Any, *, match_key: int, **_: Any) -> tuple[str, int]:
-        self._pending[match_key] = (str(put.table), put.source_hash)
-        return ("written", match_key)
-
-    def swap(self, match_key: int, parts: Any, tables: Any, *, also: Any) -> None:
-        table, source_hash = self._pending.pop(match_key)
-        self.conn.execute(
-            f"CREATE TABLE IF NOT EXISTS lake.main.{table} (canonical_match_key BIGINT, _source_hash VARCHAR)"
-        )
-        self.conn.execute(f"DELETE FROM lake.main.{table} WHERE canonical_match_key = ?", [match_key])  # noqa: S608 - test constants, no outside input
-        self.conn.execute(f"INSERT INTO lake.main.{table} VALUES (?, ?)", [match_key, source_hash])  # noqa: S608 - test constants, no outside input
-        self.writes.append((table, match_key))
-        also()
 
 
 class _Counter:
@@ -135,7 +115,11 @@ def _cat(c: duckdb.DuckDBPyConnection) -> Any:
 
 
 def _group(
-    writer: _Writer, *, builder: _Counter | None = None, pitch: _Counter | None = None, shape: _Counter | None = None
+    writer: StoringWriter,
+    *,
+    builder: _Counter | None = None,
+    pitch: _Counter | None = None,
+    shape: _Counter | None = None,
 ) -> ts.TrackingFrameMetrics:
     return ts.TrackingFrameMetrics(
         frame_builder=builder or _Counter(_frame()),
@@ -154,14 +138,14 @@ def _run(group: Any, c: duckdb.DuckDBPyConnection, errors: list[dict[str, Any]])
 
 def test_group_reports_one_outcome_per_scorer_name(conn: duckdb.DuckDBPyConnection) -> None:
     errors: list[dict[str, Any]] = []
-    outcomes = _run(_group(_Writer(conn)), conn, errors)
+    outcomes = _run(_group(StoringWriter(conn)), conn, errors)
     assert [o.step for o in outcomes] == ["pitch_control", "shape_graphs"]
     assert [o.rows for o in outcomes] == [2, 1]
     assert errors == []
 
 
 def test_unchanged_match_builds_no_frame(conn: duckdb.DuckDBPyConnection) -> None:
-    writer, builder = _Writer(conn), _Counter(_frame())
+    writer, builder = StoringWriter(conn), _Counter(_frame())
     _run(_group(writer, builder=builder), conn, [])
     assert builder.calls == 1
     _run(_group(writer, builder=builder), conn, [])
@@ -169,7 +153,7 @@ def test_unchanged_match_builds_no_frame(conn: duckdb.DuckDBPyConnection) -> Non
 
 
 def test_only_the_stale_scorer_runs(conn: duckdb.DuckDBPyConnection) -> None:
-    writer = _Writer(conn)
+    writer = StoringWriter(conn)
     _run(_group(writer), conn, [])
     conn.execute("UPDATE lake.main.shape_graph_labels SET _source_hash = 'stale'")
     builder, pitch, shape = _Counter(_frame()), _Counter(_pitch_rows()), _Counter(_shape_rows())
@@ -180,7 +164,7 @@ def test_only_the_stale_scorer_runs(conn: duckdb.DuckDBPyConnection) -> None:
 def test_one_scorer_failing_leaves_the_other_written(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute("CREATE TABLE lake.main.shape_graph_labels (canonical_match_key BIGINT, _source_hash VARCHAR)")
     conn.execute("INSERT INTO lake.main.shape_graph_labels VALUES (7, 'previous')")
-    writer, errors = _Writer(conn), list[dict[str, Any]]()
+    writer, errors = StoringWriter(conn), list[dict[str, Any]]()
     outcomes = _run(_group(writer, shape=_Counter(exc=ValueError("boom"))), conn, errors)
     assert writer.writes == [("pitch_control_values", MK)]
     assert len(errors) == 1 and errors[0]["kind"] == "compute_failed"
@@ -192,7 +176,7 @@ def test_one_scorer_failing_leaves_the_other_written(conn: duckdb.DuckDBPyConnec
 def test_fatal_from_one_scorer_propagates_out_of_the_group(conn: duckdb.DuckDBPyConnection) -> None:
     fatal_type = FATAL[0]  # LeaseLostError: a control error, never recorded as a per-match failure
     with pytest.raises(fatal_type):
-        _run(_group(_Writer(conn), pitch=_Counter(exc=fatal_type("lost"))), conn, [])
+        _run(_group(StoringWriter(conn), pitch=_Counter(exc=fatal_type("lost"))), conn, [])
 
 
 def test_home_away_logic_change_recomputes(conn: duckdb.DuckDBPyConnection) -> None:
@@ -234,7 +218,7 @@ def _line_breaking_rows() -> pa.Table:
 
 
 def test_line_breaking_recomputes_on_a_frame_change(conn: duckdb.DuckDBPyConnection) -> None:
-    writer = _Writer(conn)
+    writer = StoringWriter(conn)
     scorer = _Counter(_line_breaking_rows())
     step = ts.LineBreaking(frame_builder=_Counter(_frame()), scorer=scorer, writer=cast("Any", writer))
     _run(step, conn, [])
@@ -243,6 +227,34 @@ def test_line_breaking_recomputes_on_a_frame_change(conn: duckdb.DuckDBPyConnect
     conn.execute("UPDATE lake.main.fct_tracking_ball SET time_seconds = 0.08 WHERE time_seconds = 0.04")
     _run(step, conn, [])
     assert scorer.calls == 2  # a frame-side change re-computes line_breaking (B r3 HFTC-SPEC-21)
+
+
+def test_the_group_gives_the_pitch_scorer_the_tuning_sizes_and_the_visit(conn: duckdb.DuckDBPyConnection) -> None:
+    # The sizes come from `compute/tuning.py` (telemetry spec A6). The scorer counts its frames on the match's visit.
+    pitch = _Counter(_pitch_rows())
+    _run(_group(StoringWriter(conn), pitch=pitch), conn, [])
+    kwargs = pitch.kwargs[0]
+    assert kwargs.get("wave_frames") == tuning.WAVE_FRAMES
+    assert kwargs.get("max_frames_per_chunk") == tuning.MAX_FRAMES_PER_CHUNK
+    assert isinstance(kwargs.get("visit"), Visit)
+    assert "check_every" not in kwargs  # the stop check runs between waves
+
+
+def test_the_group_gives_the_shape_scorer_the_chunk_size_and_the_visit(conn: duckdb.DuckDBPyConnection) -> None:
+    shape = _Counter(_shape_rows())
+    _run(_group(StoringWriter(conn), shape=shape), conn, [])
+    kwargs = shape.kwargs[0]
+    assert kwargs.get("chunk_frames") == tuning.SHAPE_CHUNK_FRAMES
+    assert isinstance(kwargs.get("visit"), Visit)
+    assert "check_every" not in kwargs  # the stop check runs between chunks
+
+
+def test_line_breaking_passes_its_visit_to_the_scorer(conn: duckdb.DuckDBPyConnection) -> None:
+    # The scorer records its link counts on the visit of the match (telemetry spec B4).
+    scorer = _Counter(_line_breaking_rows())
+    step = ts.LineBreaking(frame_builder=_Counter(_frame()), scorer=scorer, writer=cast("Any", StoringWriter(conn)))
+    _run(step, conn, [])
+    assert isinstance(scorer.kwargs[0].get("visit"), Visit)
 
 
 def test_abandoned_match_keeps_previous_rows(conn: duckdb.DuckDBPyConnection) -> None:
@@ -254,7 +266,7 @@ def test_abandoned_match_keeps_previous_rows(conn: duckdb.DuckDBPyConnection) ->
     conn.execute("INSERT INTO lake.main.pitch_control_values VALUES (7, 'previous')")
     conn.execute("CREATE TABLE lake.main.shape_graph_labels (canonical_match_key BIGINT, _source_hash VARCHAR)")
     conn.execute("INSERT INTO lake.main.shape_graph_labels VALUES (7, 'previous')")
-    writer, errors = _Writer(conn), list[dict[str, Any]]()
+    writer, errors = StoringWriter(conn), list[dict[str, Any]]()
     outcomes = _run(_group(writer, pitch=_Counter(exc=ComputeAbandoned("hard deadline"))), conn, errors)
     assert writer.writes == []  # an abandoned match writes nothing for any member
     assert conn.execute("SELECT _source_hash FROM lake.main.pitch_control_values").fetchall() == [("previous",)]
@@ -287,7 +299,7 @@ def test_key_and_build_get_the_same_record_keys(conn: duckdb.DuckDBPyConnection,
     reads and to the frame build, so the key hashes exactly the rows the build reads."""
     conn.execute("INSERT INTO lake.main.ops_canonical_pointers VALUES ('match', 7, 7), ('match', 70, 7)")
     builder = _Counter(_frame())
-    writer = _Writer(conn)
+    writer = StoringWriter(conn)
     step: Any = (
         ts.LineBreaking(frame_builder=builder, scorer=_Counter(_line_breaking_rows()), writer=cast("Any", writer))
         if which == "line_breaking"
