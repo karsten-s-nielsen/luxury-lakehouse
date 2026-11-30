@@ -6,10 +6,13 @@ on:
     paths:
       - "v2/**"
       - ".github/workflows/v2-ci.yml"
+      # The v2 re-test job lives there; v2/tests/unit/test_cve_blockers_workflow.py guards it (ADR-020).
+      - ".github/workflows/cve-blocker-review.yml"
   pull_request:
     paths:
       - "v2/**"
       - ".github/workflows/v2-ci.yml"
+      - ".github/workflows/cve-blocker-review.yml"
 
 # A feature branch is validated by its PR (pull_request); main is validated on merge (push on main only). This stops
 # the duplicate run a branch push + its PR produced for the same commit. The concurrency group then cancels a

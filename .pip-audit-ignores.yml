@@ -269,36 +269,6 @@ ignores:
       a taipy-core release relaxing the pyarrow <19.0 cap (which would let datasets>=5.0.1
       resolve), OR a datasets fix release that no longer requires pyarrow>=21.0.0
 
-  - id: PYSEC-2026-4114
-    package: oauthlib (3.3.1 in the resolution)
-    fix_in: "4.0.0"
-    blocked_by: "databricks-sql-connector (every available >=4.0.0 release) requires oauthlib>=3.1.0,<4.0.0"
-    justification: >-
-      PYSEC-2026-4114 affects oauthlib < 4.0.0 (fix 4.0.0). VERIFIED 2026-10-07 by attempting the
-      floor: BLOCKED — `uv lock` with the `oauthlib>=4.0.0` constraint has no solution; every
-      available databricks-sql-connector >=4.0.0 release hard-caps oauthlib>=3.1.0,<4.0.0 (the only
-      version without the cap, 4.2.7, is yanked), so the [analytics] extra becomes unsatisfiable.
-      oauthlib enters only transitively through requests-oauthlib in the Databricks auth chain
-      (client-side OAuth token acquisition); the lakehouse runs no OAuth authorization server or
-      provider endpoint, so the advisory's server-side request-validation paths are not exercised.
-    review_trigger: >-
-      a databricks-sql-connector release relaxing the oauthlib <4.0.0 cap
-
-  - id: CVE-2026-49272
-    package: oauthlib (3.3.1 in the resolution)
-    fix_in: "4.0.0"
-    blocked_by: "databricks-sql-connector (every available >=4.0.0 release) requires oauthlib>=3.1.0,<4.0.0"
-    justification: >-
-      CVE-2026-49272 affects oauthlib < 4.0.0 (fix 4.0.0) — the same package, version, and blocker as
-      PYSEC-2026-4114. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — `uv lock` with the
-      `oauthlib>=4.0.0` constraint has no solution; every available databricks-sql-connector >=4.0.0
-      release hard-caps oauthlib>=3.1.0,<4.0.0, so the [analytics] extra becomes unsatisfiable. oauthlib
-      enters only transitively through requests-oauthlib in the Databricks auth chain (client-side OAuth
-      token acquisition); the lakehouse runs no OAuth authorization server or provider endpoint, so the
-      advisory's server-side request-validation paths are not exercised.
-    review_trigger: >-
-      a databricks-sql-connector release relaxing the oauthlib <4.0.0 cap
-
   - id: CVE-2026-104851
     package: fsspec (2025.3.0 in the resolution)
     fix_in: "2026.6.0"
@@ -830,74 +800,232 @@ ignores:
     review_trigger: >-
       a torch cu128 release above 2.11.0 whose build stack takes setuptools>=84.1.0 without a downgrade, or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113725
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  # 2026-11-30: the advisories that an audit of the repo reports with no entry (spec
+  # docs/superpowers/specs/2026-11-30-dependabot-resolution-design.md, R1 and R6). The per-PR CI audit reports the
+  # three pillow ids; scripts/audit_resolutions.py reports them and the pymongo, dnspython and twisted ids of the
+  # taipy-app resolution. Each blocker was proven on a copy of the cycle's lock (the probe's own logic).
+
+  - id: PYSEC-2026-4363
+    package: pillow (12.3.0 in the resolution)
+    fix_in: "13.0.0"
+    blocked_by: "pillow 13.0.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      CVE-2026-112902 (GHSA-xvh5-g6gv-559v) — memory disclosure and a segfault in the libtiff encoder via crafted TIFF
+      tags. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring pillow>=13.0.0 has no solution
+      because pillow 13 requires Python>=3.11 and this project is pinned to 3.10. pillow renders first-party match
+      visualisations (matplotlib/mplsoccer); v1 never writes TIFF and never decodes untrusted uploaded images. v1 is
+      scheduled to be decommissioned ~2026-12.
     review_trigger: >-
       v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113722
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: CVE-2026-128067
+    package: pillow (12.3.0 in the resolution)
+    fix_in: "13.0.0"
+    blocked_by: "pillow 13.0.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      GHSA-xcvg-w56q-r89m — a heap buffer overflow when pillow saves a TIFF with libtiff and the tags override the image
+      size. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring pillow>=13.0.0 has no solution
+      because pillow 13 requires Python>=3.11 and this project is pinned to 3.10. v1 never saves a TIFF: pillow renders
+      first-party match visualisations (matplotlib/mplsoccer). v1 is scheduled to be decommissioned ~2026-12.
     review_trigger: >-
       v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113714
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: CVE-2026-128066
+    package: pillow (12.3.0 in the resolution)
+    fix_in: "13.0.0"
+    blocked_by: "pillow 13.0.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      GHSA-wqgw-9xfh-qf2g — a memory DoS in TIFF and EXIF IFD parsing via overlapping tag data. VERIFIED 2026-11-30 by
+      scripts/check_cve_blockers.py: BLOCKED — flooring pillow>=13.0.0 has no solution because pillow 13 requires
+      Python>=3.11 and this project is pinned to 3.10. v1 parses no TIFF or EXIF data: it never decodes untrusted
+      uploaded images, and pillow only renders first-party visualisations. v1 is scheduled to be decommissioned ~2026-12.
     review_trigger: >-
       v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113723
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: CVE-2026-114605
+    package: dnspython (2.8.0 in the resolution)
+    fix_in: "2.9.0"
+    blocked_by: "dnspython 2.9.x (the fix) requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      GHSA-45c3-73f7-pv4m — excessive CPU use in dns.name.from_wire_parser(). VERIFIED 2026-11-30 by
+      scripts/check_cve_blockers.py: BLOCKED — flooring dnspython>=2.9.0 has no solution because dnspython 2.9 requires
+      Python>=3.11 and this project is pinned to 3.10. dnspython is present only as a dependency of pymongo[srv]
+      (taipy-core, the taipy-app extra); the v1 Taipy app configures no MongoDB repository, so no code path parses a DNS
+      answer with it. v1 is scheduled to be decommissioned ~2026-12.
     review_trigger: >-
       v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113715
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: CVE-2026-128089
+    package: dnspython (2.8.0 in the resolution)
+    fix_in: "2.9.2"
+    blocked_by: "dnspython 2.9.x (the fix) requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      GHSA-vvf4-9x63-8xvv — excessive memory and CPU use. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED
+      — flooring dnspython>=2.9.2 has no solution because dnspython 2.9 requires Python>=3.11 and this project is pinned
+      to 3.10. dnspython is present only as a dependency of pymongo[srv] (taipy-core, the taipy-app extra); the v1 Taipy
+      app configures no MongoDB repository, so no code path parses a DNS answer with it. v1 is scheduled to be
+      decommissioned ~2026-12.
     review_trigger: >-
       v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113720
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: PYSEC-2026-4294
+    package: pymongo (4.7.2 in the resolution)
+    fix_in: "4.18.1"
+    blocked_by: "taipy-core 4.1.1 requires pymongo[srv]<=4.7.2,>=4.2.0"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      CVE-2026-88029 (GHSA-8fvv-fgr5-f8ch) — the GridFS delete methods do not match the file id exactly. VERIFIED
+      2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring pymongo>=4.18.1 has no solution because
+      taipy-core 4.1.1 caps pymongo[srv]<=4.7.2. pymongo is present only as taipy-core's dependency (the taipy-app
+      extra); the v1 Taipy app configures no MongoDB repository and opens no MongoDB connection, so GridFS never runs.
+      v1 is scheduled to be decommissioned ~2026-12.
     review_trigger: >-
-      v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
+      a taipy-core release that relaxes the pymongo<=4.7.2 cap, or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113717
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: PYSEC-2026-4295
+    package: pymongo (4.7.2 in the resolution)
+    fix_in: "4.18.2"
+    blocked_by: "taipy-core 4.1.1 requires pymongo[srv]<=4.7.2,>=4.2.0"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      CVE-2026-96747 (GHSA-qx36-8mw2-4r3x) — a forced Unix domain socket connection via a .sock KMS endpoint in
+      client-side field level encryption. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      pymongo>=4.18.2 has no solution because taipy-core 4.1.1 caps pymongo[srv]<=4.7.2. pymongo is present only as
+      taipy-core's dependency (the taipy-app extra); the v1 Taipy app opens no MongoDB connection and uses no
+      client-side encryption. v1 is scheduled to be decommissioned ~2026-12.
     review_trigger: >-
-      v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
+      a taipy-core release that relaxes the pymongo<=4.7.2 cap, or the v1 decommission (~2026-12)
 
-  - id: CVE-2026-113718
-    package: virtualenv (21.14.5 in the resolution)
-    fix_in: "21.14.9"
-    blocked_by: "virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; under the requires-python ==3.10.* pin pre-commit resolves to <=4.6.2 (which needs virtualenv<21.14.9), so the floor is unsatisfiable"
+  - id: PYSEC-2026-4296
+    package: pymongo (4.7.2 in the resolution)
+    fix_in: "4.18.2"
+    blocked_by: "taipy-core 4.1.1 requires pymongo[srv]<=4.7.2,>=4.2.0"
     justification: >-
-      virtualenv < 21.14.9 CVE. VERIFIED 2026-11-03 by scripts/check_cve_blockers.py: BLOCKED — flooring virtualenv>=21.14.9 has no solution. virtualenv>=21.14.9 is required only by pre-commit 4.7.0, which requires Python>=3.11; this project pins Python 3.10, so pre-commit resolves to <=4.6.2 and nothing requires the fixed virtualenv. virtualenv is a dev/build tool, never imported at runtime. v1 is scheduled to be decommissioned ~2026-12.
+      CVE-2026-96749 (GHSA-v4x9-3549-crwv) — a heap out-of-bounds write via a signed size overflow in BSON document
+      encoding. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring pymongo>=4.18.2 has no solution
+      because taipy-core 4.1.1 caps pymongo[srv]<=4.7.2. pymongo is present only as taipy-core's dependency (the
+      taipy-app extra); the v1 Taipy app opens no MongoDB connection, so no BSON is encoded. v1 is scheduled to be
+      decommissioned ~2026-12.
     review_trigger: >-
-      v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 decommission (~2026-12)
+      a taipy-core release that relaxes the pymongo<=4.7.2 cap, or the v1 decommission (~2026-12)
+
+  - id: PYSEC-2026-4297
+    package: pymongo (4.7.2 in the resolution)
+    fix_in: "4.18.2"
+    blocked_by: "taipy-core 4.1.1 requires pymongo[srv]<=4.7.2,>=4.2.0"
+    justification: >-
+      CVE-2026-96748 (GHSA-vp6j-j7w5-5xjj) — host injection in connection-string parsing via percent-encoded
+      delimiters. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring pymongo>=4.18.2 has no
+      solution because taipy-core 4.1.1 caps pymongo[srv]<=4.7.2. pymongo is present only as taipy-core's dependency
+      (the taipy-app extra); the v1 Taipy app configures no MongoDB repository, so no connection string is parsed. v1 is
+      scheduled to be decommissioned ~2026-12.
+    review_trigger: >-
+      a taipy-core release that relaxes the pymongo<=4.7.2 cap, or the v1 decommission (~2026-12)
+
+  - id: CVE-2026-106435
+    package: pymongo (4.7.2 in the resolution)
+    fix_in: "4.18.3"
+    blocked_by: "taipy-core 4.1.1 requires pymongo[srv]<=4.7.2,>=4.2.0"
+    justification: >-
+      GHSA-98qm-wvgf-w4cf — an out-of-bounds read in BSON decoding via a malformed Regex element. VERIFIED 2026-11-30 by
+      scripts/check_cve_blockers.py: BLOCKED — flooring pymongo>=4.18.3 has no solution because taipy-core 4.1.1 caps
+      pymongo[srv]<=4.7.2. pymongo is present only as taipy-core's dependency (the taipy-app extra); the v1 Taipy app
+      opens no MongoDB connection, so no BSON is decoded. v1 is scheduled to be decommissioned ~2026-12.
+    review_trigger: >-
+      a taipy-core release that relaxes the pymongo<=4.7.2 cap, or the v1 decommission (~2026-12)
+
+  - id: PYSEC-2026-4304
+    package: twisted 24.7.0
+    fix_in: "NONE"
+    blocked_by: "no patched release exists; taipy-gui>=4.1.0 also requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      CVE-2026-106454 (GHSA-8pqf-f4m5-798g) — a ReDoS in the IMAP wildcardToRegexp() of twisted.mail. No release fixes
+      it. v1 runs no IMAP server; twisted is present only as taipy-gui's dependency, and its only user there,
+      taipy.gui.utils.proxy (the NotebookProxy), is never started by the v1 app.
+    review_trigger: >-
+      a twisted release that fixes it together with a taipy-gui release that relaxes the twisted <24.8.0 cap, or the v1
+      decommission (~2026-12)
+
+  - id: CVE-2026-115778
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-cwm5-jh59-mwxr — an unauthenticated remote DoS in the twisted.conch Telnet transport via an unbounded
+      subnegotiation buffer. pip-audit and OSV list the 26.10.0rc1 pre-release as the first fix;
+      the stable fix, 26.10.0 (2026-10-30), is recorded here, as PYSEC-2026-160 records 26.4.0. VERIFIED 2026-11-30 by
+      scripts/check_cve_blockers.py: BLOCKED — flooring twisted>=26.10.0 has no solution under the taipy-gui cap. v1
+      runs no telnet or SSH server through twisted; twisted's only user in taipy-gui, the NotebookProxy, is never
+      started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: CVE-2026-115774
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-2qrf-pqgx-qh9v — a DoS in the twisted IMAP4 server via a negative literal size in SEARCH. pip-audit and OSV list the
+      26.10.0rc1 pre-release as the first fix; the stable fix, 26.10.0 (2026-10-30), is recorded here, as PYSEC-2026-160
+      records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      twisted>=26.10.0 has no solution under the taipy-gui cap. v1 runs no IMAP server; twisted's only user in
+      taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: CVE-2026-115775
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-3476-c5c2-fr73 — an unauthenticated remote DoS in the twisted.words domish XML element stream via an unbounded
+      element tree. pip-audit and OSV list the 26.10.0rc1 pre-release as the first fix;
+      the stable fix, 26.10.0 (2026-10-30), is recorded here, as PYSEC-2026-160 records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py:
+      BLOCKED — flooring twisted>=26.10.0 has no solution under the taipy-gui cap. v1 parses no XMPP stream;
+      twisted's only user in taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: CVE-2026-115776
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-53xc-49m8-p798 — an unauthenticated remote DoS in the twisted IRC server via an unbounded line buffer. pip-audit
+      and OSV list the 26.10.0rc1 pre-release as the first fix; the stable fix, 26.10.0 (2026-10-30), is recorded
+      here, as PYSEC-2026-160 records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      twisted>=26.10.0 has no solution under the taipy-gui cap. v1 runs no IRC server; twisted's only user in
+      taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: CVE-2026-115877
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-q7qq-6mhp-9rc4 — HTTP request smuggling in twisted.web via a bare CR or LF in a header value. pip-audit and OSV list
+      the 26.10.0rc1 pre-release as the first fix; the stable fix, 26.10.0 (2026-10-30), is recorded here, as
+      PYSEC-2026-160 records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      twisted>=26.10.0 has no solution under the taipy-gui cap. v1 serves HTTP through Taipy's Flask app, not
+      twisted.web; twisted's only user in taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: CVE-2026-83813
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      GHSA-jj36-9pvh-vj5r — DNS response spoofing in twisted.names (no source-address check). pip-audit and OSV list the
+      26.10.0rc1 pre-release as the first fix; the stable fix, 26.10.0 (2026-10-30), is recorded here, as PYSEC-2026-160
+      records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      twisted>=26.10.0 has no solution under the taipy-gui cap. v1 starts no twisted resolver; twisted's only user in
+      taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+
+  - id: GHSA-vpp8-g58w-m8mp
+    package: twisted 24.7.0
+    fix_in: "26.10.0"
+    blocked_by: "taipy-gui>=4.1.0 requires twisted>=24.7.0,<24.8.0"
+    justification: >-
+      An unauthenticated remote DoS in the twisted.web HTTP/2 server via rapid stream reset. pip-audit and OSV list the
+      26.10.0rc1 pre-release as the first fix; the stable fix, 26.10.0 (2026-10-30), is recorded here, as PYSEC-2026-160
+      records 26.4.0. VERIFIED 2026-11-30 by scripts/check_cve_blockers.py: BLOCKED — flooring
+      twisted>=26.10.0 has no solution under the taipy-gui cap. v1 serves HTTP through Taipy's Flask app and starts
+      no twisted.web server; twisted's only user in taipy-gui, the NotebookProxy, is never started by the v1 app.
+    review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
+

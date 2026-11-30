@@ -1994,7 +1994,7 @@ resource "databricks_job" "data_ingestion" {
       dependencies = [
         var.wheel_path,
         "dbt-core==1.11.14",
-        "dbt-databricks==1.12.5",
+        "dbt-databricks==1.13.1",
       ]
     }
   }
@@ -2023,7 +2023,7 @@ resource "databricks_job" "data_ingestion" {
         [var.wheel_path],
         [
           "gensim==4.4.0",
-          "huggingface_hub==1.28.0",
+          "huggingface_hub==2.4.0",
         ]
       )
     }
@@ -2041,7 +2041,7 @@ resource "databricks_job" "data_ingestion" {
 
       dependencies = [
         var.wheel_path,
-        "huggingface_hub==1.28.0"
+        "huggingface_hub==2.4.0"
       ]
     }
   }

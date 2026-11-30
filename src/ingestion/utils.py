@@ -809,7 +809,7 @@ def resolve_hf_token() -> str:
         1. ``HF_TOKEN`` environment variable
         2. Databricks secret scope ``hf``, key ``token``
            (via :class:`~databricks.sdk.WorkspaceClient` — works on serverless)
-        3. Cached CLI login (``huggingface-cli login``)
+        3. Cached CLI login (``hf auth login``)
 
     Returns:
         The token string, or empty string if no token is found.

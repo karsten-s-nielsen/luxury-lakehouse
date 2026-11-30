@@ -98,23 +98,23 @@ updates:
       - dependency-name: "mako"           # transitive via dbt-core/alembic (CVE-2026-44307)
       - dependency-name: "flask-cors"     # transitive via mlflow (PYSEC-2024-271)
       - dependency-name: "joblib"         # transitive via scikit-learn (PYSEC-2024-277)
-      - dependency-name: "dbt-core"       # dbt-databricks 1.12.4 caps dbt-core<1.12.1; and dbt-core 1.12.0-1.12.2 regressed their sqlparse cap to <0.6.0, colliding with our sqlparse>=0.6.0 floor (PYSEC-2026-3696/-3697/-3698/-3699). 1.12.3 restored sqlparse<0.7.0 but stays gated by the adapter cap, so no dbt-core 1.12.x resolves. We run 1.11.14 (latest 1.11.x, secure). Unpin when a stable dbt-databricks lifts dbt-core<1.12.1 (was PR #504).
+      - dependency-name: "dbt-core"       # Held at 1.11.x by the owner's decision of 2026-11-30: no advisory is open against 1.11.14, and v1 retires ~2026-12. The old unpin condition (a stable dbt-databricks that lifts dbt-core<1.12.1, was PR #504) is met: dbt-databricks 1.12.5 caps dbt-core<1.12.4 (it admits 1.12.3, which restored sqlparse<0.7.0), 1.13.0 caps it <1.12.7, and 1.13.1 (the locked version, owner decision O8) caps it <1.12.8. dbt-core 1.12.0-1.12.2 regressed their sqlparse cap to <0.6.0, which collides with our sqlparse>=0.6.0 floor (PYSEC-2026-3696/-3697/-3698/-3699).
       # 2026-11-03 advisory flood — fixes blocked by the requires-python ==3.10.* pin (Databricks
       # serverless) or a hard upstream cap. Lockstep with .pip-audit-ignores.yml (all probe-verified
       # BLOCKED/COLLATERAL by scripts/check_cve_blockers.py); shrink when v1 moves off 3.10 or is
       # decommissioned (~2026-12).
       - dependency-name: "pillow"         # pillow 13.0.0 (the fix) requires Python>=3.11
       - dependency-name: "filelock"       # filelock 4.2.1 (the fix) requires Python>=3.11 (via huggingface-hub)
-      - dependency-name: "virtualenv"     # 21.14.9 only required by pre-commit 4.7.0, which needs Python>=3.11
-      - dependency-name: "oauthlib"       # databricks-sql-connector caps oauthlib<4.0.0 (CVE-2026-49272 / PYSEC-2026-4114)
+      - dependency-name: "pymongo"        # taipy-core 4.1.1 caps pymongo[srv]<=4.7.2 (PYSEC-2026-4294/-4295/-4296/-4297, CVE-2026-106435; 2026-11-30)
+      - dependency-name: "dnspython"      # dnspython 2.9.x (the fix) requires Python>=3.11 (CVE-2026-114605 / CVE-2026-128089; 2026-11-30)
       # uv conflict-fork cases: uv.lock resolves these via per-extra conflict forks (CI is green), but
       # Dependabot's updater resolves all extras TOGETHER and reports `update_not_possible` /
       # `dependency_file_not_resolvable`, failing the "uv in /." job every cycle. We lose nothing by
       # ignoring — Dependabot cannot produce a resolvable PR for them regardless. Retire with v1 (~2026-12).
       - dependency-name: "datasets"               # [training] datasets needs pyarrow>=24 vs taipy caps pyarrow<19 (PYSEC-2026-3716)
-      - dependency-name: "databricks-sdk"         # dbt-databricks caps databricks-sdk<0.118.0; we run ==0.121.0 via the dbt fork split
+      - dependency-name: "databricks-sdk"         # dbt-databricks 1.13.1 caps databricks-sdk<0.158.0, below the latest 0.171.0 (2026-11-30); the sdk and taipy-app extras pin ==0.121.0, which every fork of the lock runs since O8
       - dependency-name: "databricks-sql-connector"  # dbt-databricks caps the connector; resolvable only in the analytics fork
-      - dependency-name: "pydantic"               # dbt-databricks caps pydantic<2.13.0; we run 2.14.1 via the non-dbt fork split
+      - dependency-name: "pydantic"               # dbt-databricks caps pydantic<2.13.0 (1.13.1 too); the lock runs 2.12.5 in every fork
       # numpy MAJOR (2.x) is held — see the review trigger below. Unlike the whole-dependency
       # ignores above, this scopes to `semver-major` only, so 1.x patch/minor bumps keep flowing
       # (each with its ADR-046 env-pin lockstep). numpy 2.0 is ABI-breaking + NEP-50 dtype-promotion
@@ -151,7 +151,7 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
     ignore:
-      - dependency-name: "twisted"        # taipy-gui 4.1.1 caps twisted>=24.7.0,<24.8.0 (same cap as the "/" entry)
+      - dependency-name: "twisted"        # taipy-gui 4.1.2 caps twisted>=24.7.0,<24.8.0 (same cap as the "/" entry)
 
   - package-ecosystem: "github-actions"
     directory: "/"

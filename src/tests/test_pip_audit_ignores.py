@@ -46,8 +46,6 @@ _EXPECTED_CHECKABLE_IDS = {
     "PYSEC-2026-160",  # twisted — taipy-gui caps <24.8.0
     "PYSEC-2025-194",  # torch — the cu128 index publishes nothing above 2.11.0
     "PYSEC-2026-3716",  # datasets — taipy-core caps pyarrow <19.0; datasets 5.0.1 needs >=21.0.0
-    "PYSEC-2026-4114",  # oauthlib — databricks-sql-connector caps <4.0.0
-    "CVE-2026-49272",  # oauthlib — same cap as PYSEC-2026-4114
     "CVE-2026-104851",  # fsspec — datasets caps <=2025.3.0 (newer needs pyarrow >=21, taipy caps <19)
     # Blocked by the Python 3.10 pin (requires-python ==3.10.*, Databricks serverless). Each fix
     # exists but its resolution needs Python >=3.11, so the floor is unsatisfiable on this project.
@@ -109,23 +107,37 @@ _EXPECTED_CHECKABLE_IDS = {
     "CVE-2026-112940",  # filelock — 4.2.1 needs Python >=3.11
     "CVE-2026-112941",  # filelock — 4.2.1 needs Python >=3.11
     "GHSA-xmj3-9gf7-h52w",  # setuptools — 84.1.0 only resolves by downgrading the torch cu128 stack (COLLATERAL)
-    "CVE-2026-113725",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113722",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113714",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113723",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113715",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113720",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113717",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
-    "CVE-2026-113718",  # virtualenv — 21.14.9 pulls pre-commit 4.7.0, which needs Python >=3.11
+    # 2026-11-30 (spec 2026-11-30-dependabot-resolution, R1 and R6): reported by the base resolution and the CI audit.
+    "PYSEC-2026-4363",  # pillow — 13.0.0 (the fix) needs Python >=3.11
+    "CVE-2026-128067",  # pillow — 13.0.0 (the fix) needs Python >=3.11
+    "CVE-2026-128066",  # pillow — 13.0.0 (the fix) needs Python >=3.11
+    # 2026-11-30: reported ONLY by the taipy-app resolution (scripts/audit_resolutions.py).
+    "CVE-2026-114605",  # dnspython — 2.9.x (the fix) needs Python >=3.11
+    "CVE-2026-128089",  # dnspython — 2.9.x (the fix) needs Python >=3.11
+    "PYSEC-2026-4294",  # pymongo — taipy-core 4.1.1 caps pymongo[srv]<=4.7.2
+    "PYSEC-2026-4295",  # pymongo — taipy-core 4.1.1 caps pymongo[srv]<=4.7.2
+    "PYSEC-2026-4296",  # pymongo — taipy-core 4.1.1 caps pymongo[srv]<=4.7.2
+    "PYSEC-2026-4297",  # pymongo — taipy-core 4.1.1 caps pymongo[srv]<=4.7.2
+    "CVE-2026-106435",  # pymongo — taipy-core 4.1.1 caps pymongo[srv]<=4.7.2
+    "CVE-2026-115778",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "CVE-2026-115774",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "CVE-2026-115775",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "CVE-2026-115776",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "CVE-2026-115877",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "CVE-2026-83813",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    "GHSA-vpp8-g58w-m8mp",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
 }
 
 #: Entries with NO patched release upstream. The probe cannot test these; each must name the
 #: awaited release in its review_trigger. Keep this set as small as the evidence allows.
 #:
-#: PYSEC-2026-3081 is the ONLY one, and it is here because upstream fixed it in commit 129fd40
-#: and never cut a release — verified by reading `get_resource` out of taipy-gui 4.1.2, one
-#: version ABOVE our pin, which still carries the flawed check. A version bump cannot retire it.
-_EXPECTED_UNFIXABLE_IDS: set[str] = {"PYSEC-2026-3081"}
+#: PYSEC-2026-3081 is here because upstream fixed it in commit 129fd40 and never cut a release —
+#: verified by reading `get_resource` out of taipy-gui 4.1.2, one version ABOVE our pin, which
+#: still carries the flawed check. A version bump cannot retire it.
+#:
+#: PYSEC-2026-4304 (twisted IMAP ReDoS, 2026-11-30) is here because pip-audit and the advisory
+#: (GHSA-8pqf-f4m5-798g) list no fixed release.
+_EXPECTED_UNFIXABLE_IDS: set[str] = {"PYSEC-2026-3081", "PYSEC-2026-4304"}
 
 
 def test_ignore_list_parses_and_is_complete() -> None:
