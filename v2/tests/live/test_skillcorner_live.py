@@ -17,7 +17,8 @@ from lakehouse.sources.cache import MemoryCache
 from lakehouse.sources.github import GitHubClient
 from lakehouse.sources.skillcorner_public import SkillCornerPublicAdapter
 
-pytestmark = pytest.mark.live
+# anonymous without the token, at a lower rate limit
+pytestmark = [pytest.mark.live, pytest.mark.secrets(optional=("GITHUB_TOKEN",))]
 
 MATCH_COUNT = 20  # A-League 2024/25 (spec §7.1)
 # 1899585 in the spike data (spec §25): 894,982 player rows and 60,530 frames.

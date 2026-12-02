@@ -1,35 +1,87 @@
 """Shared CLI test helpers (a helper module, not a test). `Cli` runs `lakehouse <argv>` with injected deps and
-returns the exit code plus the JSON lines; `FakeBackend` records scheduler calls; `Recorder` records any call. They
-live in `tests/support` (on `pythonpath`) so every test imports them as `from clikit import …`, the same form as
-`from lakekit import …` — an absolute `from tests.unit.test_cli import …` does not import under `uv run pytest`,
-which does not put the working directory on `sys.path`.
+returns the exit code plus the JSON lines; `FakeBackend` records scheduler calls; `Recorder` records any call;
+`refused_commands` finds a printed `lakehouse ...` command that the CLI refuses. They live in `tests/support` (on
+`pythonpath`) so every test imports them as `from clikit import …`, the same form as `from lakekit import …` — an
+absolute `from tests.unit.test_cli import …` does not import under `uv run pytest`, which does not put the working
+directory on `sys.path`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import io
+import itertools
 import json
-from collections.abc import Mapping
+import re
+import sys
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, Final
 
 from lakehouse import cli
-from lakehouse.schedule.base import ScheduleStatus
+from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleStatus
+
+# A `lakehouse ...` command in an operator text (a doctor's fix): it starts at the word `lakehouse` and ends at `,`,
+# `;`, a parenthesis or the next command.
+_COMMAND: Final = re.compile(r"(?:^|(?<=[\s(]))lakehouse (?=-|[a-z])")
+_COMMAND_END: Final = re.compile(r"[,;()]")
+_CHOICE: Final = re.compile(r"<([^<>|]+)\|[^<>]*>")
+_PLACEHOLDER: Final = re.compile(r"<[^<>]+>")
+
+
+def found_tool(name: str) -> str:
+    """`init`'s tool lookup in a test: an absolute path on every OS, whatever the machine's PATH holds (the Mac's
+    test tier has the minimal PATH, where `uv` is not found)."""
+    return str(Path(sys.executable).parent / name)
 
 
 class Cli:
-    """`lakehouse <argv>` with the given dependencies; each call returns the exit code and the JSON lines written."""
+    """`lakehouse <argv>` with the given dependencies; each call returns the exit code and the JSON lines written.
+    Its `which` finds every tool (`found_tool`) unless a test gives its own."""
 
     def __init__(self, env: Mapping[str, str], stdin: str = "", **overrides: Any) -> None:
         self.out = io.StringIO()
         self.env = dict(env)
+        overrides.setdefault("which", found_tool)
         self.deps = dataclasses.replace(cli.Deps(env=self.env, stdout=self.out, stdin=io.StringIO(stdin)), **overrides)
 
     def __call__(self, *argv: str) -> tuple[int, list[dict[str, Any]]]:
         start = len(self.out.getvalue())
         code = cli.main(list(argv), deps=self.deps)
         return code, [json.loads(line) for line in self.out.getvalue()[start:].splitlines()]
+
+
+def refused_commands(text: str) -> list[str]:
+    """Each `lakehouse ...` command in an operator text that the CLI refuses as written: a required argument is
+    missing, a value is invalid, or an option is unknown (`config prune --lake ...`: the lake roots are options of the
+    CLI itself). The words after a command's arguments are the text's prose, so the parser may leave them over, but
+    never an option. A placeholder `<a|b>` stands for its first choice, any other `<...>` for `1` (a number reads as a
+    name too). Review A12: a printed fix runs as written."""
+    bounds = [*(match.start() for match in _COMMAND.finditer(text)), len(text)]
+    refused: list[str] = []
+    for start, end in itertools.pairwise(bounds):  # no command: no pair
+        command = _COMMAND_END.split(text[start:end], maxsplit=1)[0].strip()
+        argv = _PLACEHOLDER.sub("1", _CHOICE.sub(r"\1", command)).split()[1:]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):  # the parser's usage text on a refusal
+                _, left = cli.build_parser().parse_known_args(argv)
+        except SystemExit:
+            refused.append(command)
+            continue
+        if any(word.startswith("-") for word in left):
+            refused.append(command)
+    return refused
+
+
+def backend_factory(backend: Any) -> Callable[..., Any]:
+    """`Deps.schedule_backend` in a test: the CLI passes the task command and the native log; the fake ignores them."""
+
+    def make(**_: object) -> Any:
+        return backend
+
+    return make
 
 
 class Recorder:
@@ -54,3 +106,16 @@ class FakeBackend:
 
     def status(self) -> ScheduleStatus:
         return ScheduleStatus("systemd", True, True, "0 6 * * *", datetime(2026, 10, 28, 6, tzinfo=UTC), None)
+
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        return {"task": f"{cron} {sorted(env.items())} {system} {run_as}".encode()}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        return Drift("current")
+
+    def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
+        self.calls.append(("stage", (cron, dict(env), run_as, folder)))
+        return PrivilegedSteps((folder / "task",), ("sudo install the task",))
+
+    def system_removal(self) -> tuple[str, ...]:
+        return ("sudo remove the task",)

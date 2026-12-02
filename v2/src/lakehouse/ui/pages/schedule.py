@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from lakehouse.formats import utc_text
-from lakehouse.services.schedule import last_result_text
+from lakehouse.services.schedule import ScheduleState, last_result_text
 from lakehouse.ui.template import table_columns
 
 if TYPE_CHECKING:
@@ -35,6 +35,24 @@ class ScheduleView:
     cron: str
     enabled: bool
     version: int
+    #: Why the OS task is not current, and the exact commands of a system-mode install (local-install spec §7).
+    drift_note: str = ""
+
+
+def _drift_note(state: ScheduleState) -> str:
+    """The OS task against the saved schedule, in words. A system-mode task needs an administrator: the note gives the
+    exact commands (the web process runs as the operator and cannot install it)."""
+    drift = state.drift
+    if drift is None or drift.state == "current":
+        return ""
+    what = "missing" if drift.state == "missing" else f"stale ({', '.join(drift.differing)})"
+    if state.commands:
+        lines = "\n".join(state.commands)
+        return (
+            f"The OS task is {what}. This is a system-mode install: an administrator runs these commands to make it "
+            f"match the saved schedule:\n\n```\n{lines}\n```"
+        )
+    return f"The OS task is {what}: save the schedule again to install it."
 
 
 def unavailable_view(services: Services) -> ScheduleView:
@@ -47,8 +65,9 @@ def unavailable_view(services: Services) -> ScheduleView:
 
 
 def schedule_view(services: Services) -> ScheduleView:
-    """The status table, the draft and the optimistic-concurrency version, from the services (§4)."""
-    status = services.schedule.get()
+    """The status table, the draft, the optimistic-concurrency version and the drift note, from the services (§4)."""
+    state = services.schedule.state()
+    status = state.status
     state_label = "on" if status.enabled else "off"
     installed = "installed" if status.installed else "not installed"
     cron = status.cron or "—"
@@ -63,4 +82,10 @@ def schedule_view(services: Services) -> ScheduleView:
         "Last result": last,
     }
     _settings, version = services.settings.load()
-    return ScheduleView(table_columns([row], SCHEDULE_HEADERS), status.cron or "", bool(status.enabled), int(version))
+    return ScheduleView(
+        table_columns([row], SCHEDULE_HEADERS),
+        status.cron or "",
+        bool(status.enabled),
+        int(version),
+        _drift_note(state),
+    )

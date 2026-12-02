@@ -19,7 +19,7 @@ Usage (from the v2 directory, in the venv):
   HF_TOKEN=<value> uv run python scripts/check_hf_token.py space \\
       --lake luxury-lakehouse/lake-test --restricted luxury-lakehouse/restricted-test \\
       --control luxury-lakehouse/lake-test-control
-  # read the value from another variable (for example the one in lakehouse.env):
+  # read the value from another variable (for example HF_LAKE_TEST of the workstation's credentials file):
   uv run python scripts/check_hf_token.py space --token-env HF_LAKE_TEST --lake luxury-lakehouse/lake-test \\
       --restricted luxury-lakehouse/restricted-test --control luxury-lakehouse/lake-test-control
   # the job-control token against the scheduled job:
@@ -40,6 +40,7 @@ from typing import Any, Final
 from huggingface_hub import HfApi
 from pydantic import SecretStr
 
+from lakehouse.startup import start_process
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.roots import default_bootstrap_file, resolve_roots
 
@@ -186,6 +187,7 @@ def _report(out: Any, code: int, lines: list[str], *, read_only: bool) -> int:
 
 
 def main() -> int:
+    start_process()  # the workstation's credentials file and masking first (local-install spec §4.4)
     parser = argparse.ArgumentParser(description="Verify an HF token's scope for a lakehouse role.")
     parser.add_argument("role", choices=("space", "job", "jobs"))
     parser.add_argument("--token-env", default="HF_TOKEN", help="the environment variable that holds the token")

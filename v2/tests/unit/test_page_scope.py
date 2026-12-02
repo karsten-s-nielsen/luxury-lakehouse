@@ -21,6 +21,9 @@ class _EmptyRuns:
     def history(self, limit: int = 500) -> list[Any]:
         return []
 
+    def unfolded_failures(self) -> int:
+        return 0
+
 
 def _services(**overrides: Any) -> Services:
     base: dict[str, Any] = {k: cast("Any", object()) for k in _SERVICE_FIELDS}

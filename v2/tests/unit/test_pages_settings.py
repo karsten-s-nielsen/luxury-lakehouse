@@ -36,6 +36,9 @@ def _schedule_services(
         def get(self) -> Any:
             return status
 
+        def state(self) -> Any:
+            return SimpleNamespace(status=status, drift=None, commands=())
+
     class _Settings:
         def load(self) -> tuple[Any, int]:
             return (SimpleNamespace(), version)
@@ -109,6 +112,9 @@ def _full_settings_services(version: int) -> Any:
     class _Schedule:
         def get(self) -> Any:
             return status
+
+        def state(self) -> Any:
+            return SimpleNamespace(status=status, drift=None, commands=())
 
     return SimpleNamespace(settings=_Settings(), schedule=_Schedule())
 
@@ -188,6 +194,9 @@ def test_the_unavailable_note_shows_the_error_text_as_it_is_written() -> None:
     class _Broken:
         def get(self) -> Any:
             raise HttpStatusError(403, "https://hf.example/jobs/my_job_*1*")
+
+        def state(self) -> Any:
+            return self.get()
 
     services = _full_settings_services(version=3)
     services.schedule = _Broken()

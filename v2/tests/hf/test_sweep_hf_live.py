@@ -13,10 +13,11 @@ from pathlib import Path
 import pytest
 from hfkit import reset_lease
 from hfrunkit import sweep_scenario
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.storage.hf import HfStorage
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 
 def test_sweep_age_fence_and_kept_safety(test_lake: HfStorage, tmp_path: Path) -> None:

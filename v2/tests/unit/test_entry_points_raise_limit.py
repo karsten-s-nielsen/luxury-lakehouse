@@ -28,13 +28,25 @@ def _is_main_guard(test: ast.expr) -> bool:
 
 
 def _calls_raise(statement: ast.stmt) -> bool:
+    """Whether the statement raises the limit: directly, or through the start function of every entry point
+    (`startup.start_process`, local-install spec §4.4), whose own first statement raises it (the test below)."""
     for node in ast.walk(statement):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-            if name == "raise_open_file_limit":
+            if name in ("raise_open_file_limit", "start_process"):
                 return True
     return False
+
+
+def test_the_start_function_raises_the_limit_first() -> None:
+    tree = ast.parse((SRC / "startup.py").read_text(encoding="utf-8"))
+    start = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "start_process")
+    first = _first_real(start.body)
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "raise_open_file_limit"
+        for node in ast.walk(first)
+    ), "start_process must raise the open-file limit as its first statement"
 
 
 def _first_real(body: list[ast.stmt]) -> ast.stmt:

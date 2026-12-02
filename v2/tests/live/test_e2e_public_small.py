@@ -22,7 +22,8 @@ from lakehouse.runs.history import read_table
 from lakehouse.runs.run import RunResult, run_ingestion
 from lakehouse.wiring import build_adapter, default_parsers
 
-pytestmark = [pytest.mark.live, pytest.mark.heavy]
+# the public GitHub sources run anonymous without the token, at a lower rate limit
+pytestmark = [pytest.mark.live, pytest.mark.heavy, pytest.mark.secrets(optional=("GITHUB_TOKEN",))]
 
 ACTIVE = ("statsbomb_public", "wyscout_public", "idsse_public", "skillcorner_public")
 PROVIDERS = ("statsbomb", "wyscout", "idsse", "skillcorner")

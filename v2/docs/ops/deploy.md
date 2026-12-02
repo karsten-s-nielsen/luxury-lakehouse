@@ -1,7 +1,8 @@
 # v2 Ops deploy and refresh runbook
 
-This runbook is the canonical procedure to install or refresh the Ops web app on each target without losing
-lake data. It is the version-controlled source; the session memory files mirror it for fast lookup.
+This runbook is the canonical procedure to install, deploy and check v2 on each target without losing lake data.
+It is the one source: a session operates and checks an install through `lakehouse doctor`, `lakehouse status` and
+`lakehouse deploy`, never by hand, and reads the host details from the hosts file ("The hosts file" below).
 
 ## Targets (design G11)
 
@@ -14,73 +15,151 @@ lake data. It is the version-controlled source; the session memory files mirror 
 A code refresh must never touch the lake. This holds on every target because the lake and its config live
 outside the code:
 
-- **Local and Mac:** the lake root, the restricted root and the config (`bootstrap.json`) are siblings of the
-  code tree, not inside it. The config resolves from `LAKEHOUSE_CONFIG_DIR`, the OS config folder, or the
-  `--lake` flag / `LAKEHOUSE_LAKE_ROOT` variable.
+- **Local and Mac:** the lake root, the restricted root, the config folder (`bootstrap.json`, `install.json`), the
+  logs and the credentials file are outside `releases/`, so no deploy touches them. The config resolves from
+  `LAKEHOUSE_CONFIG_DIR`, the OS config folder, or the `--lake` flag / `LAKEHOUSE_LAKE_ROOT` variable.
 - **HF:** the lake is two private HF Storage Buckets named by Space variables; it is never in the image.
 
 So refreshing the code by copy, by `git pull`, or by `upload_folder` leaves the data intact, and it does not
 matter how the files arrived.
 
-## Local / laptop
+## Local install: the command path
 
-```sh
-cd v2
-uv sync --locked
-uv run lakehouse init --lake "<path outside the repo>"   # once; writes bootstrap.json in the OS config dir
-uv run lakehouse account create ops                       # once; prompts for a password (a secret)
-uv run python -m lakehouse.web                            # serves on http://localhost:7860
-```
+Every local install (a laptop, the Mac Mini, a Linux host) uses the same commands. Each step names the `doctor` check
+that proves it; `docs/ops/troubleshooting.md` gives the fix of each check. A step marked **(owner)** is one that only
+the owner can do: it holds a secret or needs `sudo`. A session never writes, reads or prints a secret value.
 
-## Mac Mini staging
+### A fresh clone (laptop, public modules, no secrets)
 
-- SSH endpoint: `karsten@192.168.68.59` (key-only).
-- Install root: `/Volumes/Development/lakehouse`. The code tree is `/Volumes/Development/lakehouse/v2`. The
-  lake (`lake/`), the restricted root (`lake-restricted/`), the config (`config-home/bootstrap.json`) and
-  `env.sh` are siblings of `v2/`, outside it.
-- The restricted root must exist as a directory or the app refuses to start (`storage/roots.py`
-  `open_storage`). An empty directory is correct when there are no private matches.
+`v2/README.md`, "Install from a fresh clone", gives the short path: `uv sync --locked`, `lakehouse init`,
+`lakehouse account create`, the web app, then `lakehouse doctor`.
 
-Refresh the code (Windows has no `rsync`, so push with tar over SSH; the target is exactly `.../v2/`, never the
-parent, which holds the lake):
+### An install that runs unattended
 
-```sh
-tar -C <windows-v2> -czf - \
-  --exclude='./.venv' --exclude='./.git' \
-  --exclude='./.pytest_cache' --exclude='./.ruff_cache' \
-  --exclude='./.benchmarks' --exclude='./.import_linter_cache' \
-  --exclude='./dbt/target' --exclude='./dbt/logs' --exclude='./dbt/dbt_packages' \
-  --exclude='*/__pycache__' --exclude='*.pyc' \
-  . | ssh karsten@192.168.68.59 'tar xzf - -C /Volumes/Development/lakehouse/v2'
-```
+1. **(owner) The credentials file.** Write `lakehouse/credentials.env` in the user config folder of the account that
+   runs the install (Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux `$XDG_CONFIG_HOME` or
+   `~/.config`), in the form of `deploy/credentials.example`: one `NAME=value` line per secret, mode `0600` (on Windows
+   only the owner may read it). Keep it off the lake's volume where another volume exists ("Encryption key at rest"
+   below). Proves: `secrets.file`.
+2. **The install manifest.** `uv run lakehouse init --lake <lake root> --install-root <install root> --mode
+   <system|user> [--run-as <user>] --tool uv=<absolute path> --tool git=<absolute path> [--env NAME=VALUE]
+   [--port 7860] [--origin http://<host>:7860]` writes `bootstrap.json` and `install.json` in the config folder and
+   records the credentials file. Without `--tool`, it takes `uv` and `git` from the absolute folders of its PATH, never
+   from the current folder; its JSON line names the tool paths that it recorded (owner decision O13). On an existing
+   lake with the same roots it writes the manifest only. The manifest holds
+   no secret; a guard refuses a secret name in it. Proves: `lake.roots`, `lake.catalog`.
+3. **The first release.** From a workstation: `uv run lakehouse deploy <host>` ("Deploy a release" below). Proves:
+   `install.code`, `install.venv`.
+4. **The schedule.** `lakehouse schedule install` on the install. In system mode it stages the task file under
+   `<install root>/staged` and prints the `sudo` commands; **(owner)** run them. Each command copies a staged file
+   into a new file that only root can read or write, checks its SHA-256 against the rendered file, and only then
+   installs it, so a staged file that changed after the render never reaches its place, and the copy is always
+   removed (owner decision O12). On Windows the
+   commands are for an elevated PowerShell. Proves: `schedule.task`, `schedule.preflight`.
+5. **The web service.** `lakehouse service install`; in system mode the same **(owner)** step. Proves: `service.web`,
+   `service.hold`, `service.secrets_age`. On Windows a watchdog trigger starts the task every minute and does nothing
+   while the wrapper runs, so a dead wrapper runs again within about a minute (Task Scheduler's restart settings do
+   not do it). So `schtasks /End` is not a lasting stop there: the lasting stop is `lakehouse service uninstall`. No
+   Windows task opens a console window: the wrapper runs under `pythonw.exe`, and its child has a console without a
+   window.
+6. **(owner) The operator account.** `lakehouse account create <name>` prompts for the password. Proves:
+   `account.operator`.
+7. **The check.** `lakehouse doctor` runs the 17 local checks (`--json` gives one object per check; exit 1 when one
+   fails). `lakehouse status` shows the last runs with their reasons, the compute completeness per step and provider,
+   the lease, the next scheduled run and the deployed build. `lakehouse run --preflight` checks every step of a run up
+   to the lease and writes nothing.
 
-`tar` preserves bytes, so verify with `sha256sum` against `shasum -a 256`. Then launch:
+After a change of the credentials file, run `lakehouse service restart`: the web process reads the file when it
+starts (`doctor` check `service.secrets_age` warns until then). The scheduled run reads it at each start.
 
-```sh
-source /Volumes/Development/lakehouse/env.sh
-cd /Volumes/Development/lakehouse/v2
-uv sync --locked
-uv run lakehouse account create ops     # once; the owner runs this (the password is a secret)
-nohup uv run python -m lakehouse.web > /Volumes/Development/lakehouse/web.log 2>&1 &
-```
+### The hosts file
+
+`lakehouse/hosts.toml` in the workstation's user config folder names each install, in the form of
+`deploy/hosts.example.toml`: `[local.<name>]` holds the SSH target (`local` for this machine), the install root, the
+install's config folder and the LAN origin; `[hf]` holds the two Space ids, the bucket names and the scheduled job id.
+Git ignores the real file; it holds addresses and ids, never a secret. `deploy` with no hosts file, or with a host that
+the file lacks, stops and names the example and the key to add.
+
+### Deploy a release
+
+`uv run lakehouse deploy <host> [--commit <commit or tree>]`, from a clone on a workstation:
+
+1. `git archive <rev> -- v2`, the pathspec form, so the root `.gitattributes` gives LF files (the subtree form
+   `<rev>:v2` skips it, and this clone's `core.autocrlf=true` would send CRLF).
+2. On the install: the archive unpacks into `releases/<v2 tree hash>/`, and every file is checked against its blob hash
+   with the manifest's `git` (`hash-object --no-filters`); a mismatch stops the deploy.
+3. `uv sync --locked` in the release with the manifest's `uv` and environment, then the build stamp `BUILD.json`,
+   written last. A release folder without its stamp is a deploy that stopped; the next deploy builds it again.
+4. The switch, by the new release's CLI: the service's hold file (its wrapper stops the web process), the lake's lease
+   in its deploy form (a run that holds the lease stops the deploy, and the web process starts again on the old
+   release), the `current` link, then the lease and the hold end. On macOS and Linux the wrapper re-executes from
+   `current`; on Windows the same wrapper starts the web process again from `current`, and the wrapper's own code
+   changes at its next start (`lakehouse service install` ends a running wrapper and runs the task again). A
+   scheduled run that starts during the switch is skipped with "a deploy held the lease".
+5. `doctor` on the install. When a check fails, the deploy says so and names `--rollback`; it never rolls back by
+   itself.
+
+`--rollback` switches back to the build that the current release replaced (`previous` in its stamp). The first
+release of this cycle is the rollback floor: `--rollback` stops there and says so. A release that a rollback must not
+cross says why in `deploy/rollback-note.txt` of its tree, and `--rollback` stops with that reason. `--reactivate` runs
+the switch again for the release that `current` names. The deploy keeps the newest three releases, the one it switched
+from, and every release that a live process runs from (a path in it on the process's command line, or the process's
+executable in it). No install-side step relies on the SSH session's PATH: each
+tool runs by the absolute path of the manifest.
+
+### Move a lake
+
+DuckLake records each data file by its absolute path, so a lake that moved needs `lakehouse relocate` (ADR-001). On a
+local install, run each command on the install with `LAKEHOUSE_CONFIG_DIR` set to the install's config folder (the
+`config_dir` of its hosts-file entry; "The Mac Mini" below names the Mac's), so that `relocate` finds the bootstrap
+file and the install manifest:
+
+1. Stop the web service: `lakehouse service uninstall` (in system mode it prints the `sudo` commands; **(owner)** run
+   them).
+2. Move the lake folder and its restricted folder while no run holds the lease and none is due (`lakehouse status`
+   shows both).
+3. Run `lakehouse relocate --from <old root> --to <new root>`. Add `--from-restricted <old> --to-restricted <new>`
+   when the restricted folder is not the lake folder's `-restricted` sibling. The command writes a catalog version
+   with the new paths. When the bootstrap file and the install manifest name the old roots, it writes the new roots
+   into them (owner decision O9). When it finds neither (another config folder), it says so and prints the
+   `lakehouse init --lake <new root> --restricted <new restricted root>` that records them: run it with
+   `LAKEHOUSE_CONFIG_DIR` set. On an existing lake `init` writes the bootstrap file and the manifest only, and the
+   manifest keeps its task records and its credentials file. A second `relocate` is refused, because the catalog
+   already names the new roots.
+4. Render the task files again, because they still hold the old roots: `lakehouse schedule install`, then `lakehouse
+   service install` (in system mode each prints its `sudo` commands; **(owner)** run them). Then run `lakehouse
+   doctor`.
+
+On an HF lake, `relocate` runs only inside an HF Job that the owner launches (`README.md`, "Other commands").
+
+### The Mac Mini
+
+- The hosts file names it `[local.mac-mini]`: the SSH target `<operator>@<mac address>` (key-only), the install root
+  `/Volumes/Development/lakehouse`, the config folder `/Volumes/Development/lakehouse/config-home`, and the LAN origin
+  `http://<mac address>:7860`.
+- The lake (`lake/`), the restricted root (`lake-restricted/`) and the config folder are siblings of `releases/` and
+  `current`, outside every release. The restricted root must exist as a folder, or the app refuses to start; an empty
+  folder is correct when there are no private matches.
+- The schedule and the web service run in system mode as the operator, from launchd LaunchDaemons that only the owner
+  installs (`sudo`).
+- Until its first `lakehouse deploy`, the Mac ran from a `v2/` copy that a tar over SSH refreshed and from `env.sh`
+  beside the lake. The migration (spec §14.1) replaces both; the old `v2/` folder stays until the owner approves its
+  removal.
 
 ### Sign in from another LAN host
 
 The operator app is reached over plain http. In local mode the session cookie is not Secure (HF mode keeps it), so
 sign-in works over http from any host, not only `localhost`. For a browser on another LAN host, the Taipy socket must
-also accept that host's origin, so list it in `env.sh`:
+also accept that host's origin. The install manifest holds the LAN origins (`lakehouse init --origin
+http://<mac address>:7860`), and the web service gets them as `LAKEHOUSE_APP_ORIGINS`.
+
+Without the origin, `localhost:7860` and `127.0.0.1:7860` work on the Mac itself, but a browser at
+`http://<mac address>:7860` is refused at the socket (`… is not an accepted origin`) and the operator shell stays blank
+after sign-in. A matching-port SSH tunnel is the no-config alternative from a workstation (the tunnel port must equal
+the app port, so the origin is `localhost:7860`):
 
 ```sh
-export LAKEHOUSE_APP_ORIGINS="http://192.168.68.59:7860"   # comma-separated for several hosts; full scheme://host:port
-```
-
-Without it, `localhost:7860` and `127.0.0.1:7860` work on the Mac itself, but a browser at `http://192.168.68.59:7860`
-is refused at the socket (`… is not an accepted origin`) and the operator shell stays blank after sign-in. A
-matching-port SSH tunnel is the no-config alternative from a workstation (the tunnel port must equal the app port, so
-the origin is `localhost:7860`):
-
-```sh
-ssh -N -L 7860:127.0.0.1:7860 karsten@192.168.68.59   # then open http://localhost:7860
+ssh -N -L 7860:127.0.0.1:7860 <operator>@<mac address>   # then open http://localhost:7860
 ```
 
 ## HF credentials and token scopes
@@ -112,6 +191,7 @@ per bucket and per repository; an S3 gateway key inherits the token's scope.
 | Job `HF_TOKEN` | the Job's `--secrets` | **Write** on `luxury-lakehouse/lake`, `luxury-lakehouse/restricted` and the `luxury-lakehouse/lake-control` dataset repo. A `write`-role token is enough; a fine-grained token lists the three with Write. |
 | Job `HF_S3_ACCESS_KEY_ID` / `HF_S3_SECRET_ACCESS_KEY` | the Job's `--secrets-file` | the S3 gateway key generated from the Job token; it inherits Write. |
 | Job `PINING_FOR_THE_DATA_TOKEN` | the Job's `--secrets` | the pining API token (not an HF token). |
+| Workstation `LAKEHOUSE_HF_DEPLOY_TOKEN` | the workstation's credentials file | fine-grained, **Write on the two Space repos** (`karstenskyt/ops`, `karstenskyt/jobs`) only. Read ONLY by `lakehouse.deploy.hf`, which passes it as `token=` to every Space call (`test_deploy_token_confinement.py`), so neither the environment's `HF_TOKEN` nor the cached login is used. `lakehouse doctor --hf` reads the Space repos with it. |
 | hf_space test `HF_TOKEN` | the `jobs-test` hf_space Job `--secrets` | fine-grained, **Write on the `luxury-lakehouse/lake-test` bucket only**. No `restricted-test`, no `lake-test-control`. The mirror of the Ops Space token. |
 | hf_job test `HF_TOKEN` + S3 key | the `jobs-test` hf_job Job | Write on `lake-test`, `restricted-test` and `lake-test-control`, plus an S3 key generated from it. |
 
@@ -160,7 +240,7 @@ HF_TOKEN=<value> uv run python scripts/check_hf_token.py space --read-only \
   --lake luxury-lakehouse/lake --restricted luxury-lakehouse/restricted \
   --control luxury-lakehouse/lake-control
 
-# the hf_space test token held in lakehouse.env as HF_LAKE_TEST, against the test buckets
+# the hf_space test token held in the workstation's credentials file as HF_LAKE_TEST, against the test buckets
 uv run python scripts/check_hf_token.py space --token-env HF_LAKE_TEST \
   --lake luxury-lakehouse/lake-test --restricted luxury-lakehouse/restricted-test \
   --control luxury-lakehouse/lake-test-control
@@ -197,18 +277,17 @@ credential table above gives the token scopes, and this one gives every name a s
 | `LAKEHOUSE_SESSION_SECRET` | secret | yes | a random session-signing key, 32+ bytes | — |
 | `PINING_LIST_TOKEN` | secret | optional | the list-only pining token (lists private pining tournaments) | — |
 
-Deploy or update the code:
+Deploy or update the code, from a workstation, with the owner's yes for each use:
 
-```python
-from huggingface_hub import HfApi
-
-HfApi().upload_folder(
-    repo_id="karstenskyt/ops",
-    repo_type="space",
-    folder_path="<stage>",  # README.md, Dockerfile, pyproject.toml, uv.lock, src/, dbt/
-    delete_patterns=["**"],  # mirror: prune repo files not in the stage
-)
+```sh
+uv run lakehouse deploy hf-space --confirm karstenskyt/ops [--commit <commit or tree>] [--rollback]
 ```
+
+`--confirm` must repeat the Space id of the hosts file. The command stages the tree (below) with its `BUILD.json`,
+uploads it with `LAKEHOUSE_HF_DEPLOY_TOKEN` (`upload_folder(..., delete_patterns=["**"])`), waits until the Space runs
+its new build, then runs `lakehouse doctor --hf`. It never sets or reads a Space variable or secret value. `--rollback`
+deploys the build that the Space's `BUILD.json` names as `previous`; the first deploy with this command is the HF
+rollback floor.
 
 Stage layout: `README.md` from `deploy/space/README.md` (it carries the HF front matter), `Dockerfile` from
 `deploy/space/Dockerfile`, plus `pyproject.toml`, `uv.lock`, `src/` and `dbt/`. Exclude `__pycache__`, the
@@ -224,7 +303,16 @@ redeploy. The full set is the "Space configuration" table above.
 The Job image is the Docker Space `karstenskyt/jobs`. It holds the image only; its command is the scheduled run,
 so the Space boots into `RUNTIME_ERROR`, which is its expected state. HF Jobs is the only production writer.
 
-Deploy or update the Job image:
+Deploy or update the Job image, from a workstation, with the owner's yes for each use:
+
+```sh
+uv run lakehouse deploy hf-job --confirm karstenskyt/jobs [--commit <commit or tree>] [--rollback]
+```
+
+The command does the steps below in order: it records the restore point, refuses while a job runs, suspends the
+scheduled job, uploads, polls only after the upload returned, accepts only the runtime error of a built image, and
+resumes the job when it was enabled before. After a failure it leaves the job suspended and says so (`doctor --hf`
+check `hf.schedule` shows it). Then it runs `lakehouse doctor --hf`.
 
 - Before the upload, record the catalog version of the lake: the `current_seq` that `lakehouse verify` prints (it is
   the `seq` of the lake's `catalog/CURRENT` object). It is the restore point if the release must be rolled back; see
@@ -374,7 +462,6 @@ and a later run continues (resume across nights). The `compute` block of the sav
 | `compute.finish_reserve_seconds` | 500 | Time kept for the work after the compute: the dbt builds, maintenance, cleanup, a publish and the run-end commit. It also holds the part of a match visit that a stop cannot interrupt: the key check and the frame build (measured: a 34 s tail + `maintenance.merge_budget_seconds` 300 + one publish 6.3 s + the largest check and frame build of a tracking visit 43.1 s, x1.3, rounded up to 50). Raise it with the merge budget. |
 | `compute.layer2_reserve_seconds` | 7200 | Time layer 1 leaves for layer 2 (line_breaking), so both progress every night. Layer 2 can start new matches for about 5,250 s of it (7200 less `worst_match_seconds`): about 220 new line_breaking matches at the measured 23.8 s median, less the skip checks of done matches (median 6.3 s each on `cpu-basic`; the 91 done matches took 446.5 s to 578.8 s in a run). A new match costs layer 1 about 1.6 to 2.7 s for SPADL. A new tracking match also costs one visit of the tracking group: a median of 258 s (skillcorner), 818 s (idsse) or 1,029 s (gradientsports). |
 | `compute.worst_match_seconds` | 1950 | The worst time of one match visit. The tracking group sets it: one visit builds the frame and runs pitch_control and shape_graphs (the slowest visit on `cpu-basic` took 1,539.7 s, a gradientsports match; x1.25, rounded up to 50). No match starts later than this before the hard deadline. One value serves both layers, so line_breaking (slowest match 37.6 s) also starts no match in the last 1,950 s before its hard deadline. |
-| `compute.check_every_frames` | 500 | Not read since 2026-11-25. A scorer checks for a stop between its waves (pitch_control) or its chunks (shape_graphs); `compute/tuning.py` holds those sizes. The key stays, so a saved config still loads. |
 
 Hard deadline = budget − finish_reserve (layer 1 also subtracts layer2_reserve); soft deadline = hard − worst_match.
 A match not reached is deferred (a `compute_deferred` warning, not a failure); the next run continues it. The
@@ -388,6 +475,13 @@ with a one-off job on the Job image, as in "Job image and scheduled job" above).
 
 **Rollback order.** `Settings` forbids unknown keys, so code older than ADR-017 cannot load a config that holds a
 `compute.*` key. To roll back, first restore the config without the `compute` block, then redeploy the older image.
+
+**The retired key `compute.check_every_frames` (2026-12, TODO V2-3).** No scorer read it after 2026-11-25, and it
+left the settings model in 2026-12. A saved config that still holds it loads: the loader drops the key and logs one
+warning that names it. `lakehouse config prune` saves the config without it; that changes a lake's configuration, so
+it needs the owner's go on each lake. `doctor` check 16 (local) and check 6 of `doctor --hf` warn until then. Rollback
+order: any order is safe. An older release fills its default (500) when the key is gone, and this release drops the
+key when it is present.
 
 ### The budget and the job's own limit (2026-11-25)
 
@@ -613,27 +707,23 @@ platform-encrypted and takes no key.
 - **Mac Mini staging:** store the key in the standard Mac toolchain (for example the login keychain or a
   machine-scope launchd/`launchctl setenv` entry) and export it into the app's environment; recreate the lake with
   the key set. The app itself is agnostic to how the key was retrieved.
-  - **This test install (set up 2026-10-30):** the key is generated on the Mac (`openssl rand -hex 32`) and stored
-    only in `/Volumes/Development/lakehouse/env.sh` (`LAKEHOUSE_ENCRYPTION_KEY`), beside the pining token. The value
-    is never written to the repo. This is the documented plaintext-env tradeoff (audit S1-IMPL-18): the key sits on
-    the same volume as the lake. Losing `env.sh` makes the encrypted lake unrecoverable — S1 has no key recovery — so
-    copy the value to a password manager for durability. The lake holds pining-only data (the 4 `*_pining` modules,
-    `{kind: all}`); re-create it with `lakehouse init` if the key is ever lost.
+  - The key is in the install's credentials file (`lakehouse/credentials.env` in the operator's user config
+    folder, on the internal disk, mode `0600`), off the lake's volume. Until the migration of spec §14.1 the old install
+    kept it in `env.sh` beside the lake (the residual S1-IMPL-18). Losing the key makes the encrypted lake
+    unrecoverable (S1 has no key recovery), so the owner keeps a copy in a password manager.
 - **Hugging Face Space:** do **not** set the key. An `hf://` lake resolves no key and ignores the variable; HF
   Storage Buckets are platform-encrypted (AES-256).
-- **Scheduled runs (launchd / systemd / Task Scheduler):** the app never writes the key into the task definition.
-  The operator supplies it to the scheduled process's environment through platform ops-config, out of band.
-  **Keep the key value off the lake disk in plaintext** (owner decision 2: the key is stored separately from where
-  it is used). Prefer a mechanism that does not persist the plaintext beside the data it protects: fetch it at
-  task start from the macOS keychain / a systemd credential (`LoadCredential=`) / Windows Credential Manager, or,
-  if an env file is unavoidable, put it on a **different** volume with `0600` permissions and an owner-only path —
-  not in the lake directory.
+- **Scheduled runs and the web service (launchd / systemd / Task Scheduler):** a task or service definition holds no
+  secret. It names the credentials file (`LAKEHOUSE_CREDENTIALS_FILE`), and the wrapper `python -m lakehouse.mask`
+  loads the file before its child starts; a guard refuses a secret name in a definition or in the install manifest.
+  The owner chose one mechanism for the three OSes (ADR-021): the credentials file, off the lake's volume where another
+  volume exists, mode `0600`, owner-only. Not the macOS keychain, systemd `LoadCredential=` or Windows Credential
+  Manager: each is a second mechanism per OS, and the keychain and Credential Manager need a login session that a
+  system-mode task does not have. `doctor` check `secrets.file` warns when the file is on the lake's volume.
 
-  **Residual (accepted, audit S1-IMPL-18):** any on-disk env mechanism that holds the key in plaintext (a launchd
-  plist `EnvironmentVariables`, a systemd `Environment=`, a world-readable `EnvironmentFile`) weakens at-rest
-  protection against an attacker who can read that file — the key and the ciphertext would sit on the same host.
-  The S1 design does not harden the scheduled-process key delivery beyond this guidance; a keychain/credential-
-  store fetch is the recommended path, and a plaintext env file is a documented tradeoff, not the default.
+  **Residual (accepted, audit S1-IMPL-18):** the key is in plaintext in that file, on the same host as the ciphertext.
+  An attacker who can read the file can decrypt the lake. The owner's threat model (one user, local access only)
+  accepts this.
 
 ## Bronze schema rebuild (durations)
 
@@ -680,6 +770,49 @@ Per lake, in this order:
    - `fct_tracking_ball.time_seconds` is period-relative seconds; statsbomb SPADL `time_seconds` are seconds, not
      about 1e-6 of them; the run records no `compute_failed`.
 7. **Restart** the web app (Mac), or **resume** the ops Space and the schedule (HF, owner), only after step 6.
+
+## Live HF test tiers (`tests/hf`)
+
+The session runs the live HF tier itself, with the owner's go for the jobs; read "HF credentials and token scopes"
+first. The tier runs on the test image `karstenskyt/jobs-test`, which holds the tree under test (its upload is an
+outward action with its own go), against the test buckets.
+
+- **Upload the test image:** stage the tree with the job image's own stage (`lakehouse.deploy.hf._stage(archive,
+  "job", folder)`, the same files as `karstenskyt/jobs`), then `HfApi().upload_folder(repo_id="karstenskyt/jobs-test",
+  repo_type="space", folder_path=<stage>, delete_patterns=["**"])` with the owner's HF login on the workstation
+  (`HfApi()` with no token: the `HF_TOKEN` of the environment, or the saved login). The deploy token cannot do it: its
+  scope is the two production Spaces only. Poll as for the job image until `RUNTIME_ERROR` says "no lake root
+  configured".
+- **Where the secrets come from:** the workstation's credentials file holds `HF_LAKE_TEST` and
+  `LAKEHOUSE_HF_JOBS_TOKEN`; the hf_job `HF_TOKEN` is the owner's HF login. The test S3 pair (`HF_S3_ACCESS_KEY_ID`,
+  `HF_S3_SECRET_ACCESS_KEY`) stays in the owner's `D:\Development\lakehouse.env`, never in the workstation's
+  credentials file: every workstation `lakehouse` command loads that file, and a gateway key in the environment makes
+  each HF lake open demand the S3 paths ("gateway credentials are set ..."). The launch reads them in its own process
+  and prints no value.
+
+- **Check the test token first:** `uv run python scripts/check_hf_token.py space --read-only --token-env HF_LAKE_TEST
+  --lake luxury-lakehouse/lake-test --restricted luxury-lakehouse/restricted-test --control
+  luxury-lakehouse/lake-test-control`.
+- **Start both jobs together** (the hf_space reader needs the hf_job writer), `cpu-basic`, with the command
+  `sh -c "cd /home/app/app && python -m lakehouse.mask -- pytest -m 'hf and hf_job' -v -p no:cacheprovider"` (and
+  `'hf and hf_space'`). Each took about 3.5 minutes (2026-11-30: hf_job 23 of 23, hf_space 6 of 6).
+- **hf_job environment:** `LAKEHOUSE_LAKE_ROOT=hf://buckets/luxury-lakehouse/lake-test`,
+  `LAKEHOUSE_RESTRICTED_ROOT=hf://buckets/luxury-lakehouse/restricted-test`,
+  `LAKEHOUSE_LAKE_S3_PATH=s3://luxury-lakehouse/lake-test`, `LAKEHOUSE_RESTRICTED_S3_PATH=s3://luxury-lakehouse/restricted-test`,
+  `LAKEHOUSE_CONTROL_REPO=luxury-lakehouse/lake-test-control` (it must equal `<lake bucket>-control` when gateway keys
+  are set), and `LAKEHOUSE_HF_TEST_LAKE=1` (the committing tests refuse without it and without `*-test` roots).
+  Secrets: `HF_TOKEN` (Write on the three test resources), `HF_S3_ACCESS_KEY_ID` and `HF_S3_SECRET_ACCESS_KEY`.
+- **hf_space environment:** the two test roots and `LAKEHOUSE_HF_TEST_SCHEDULED_JOB_ID=6ae675bc0e0338d1bb7d4976`, a
+  throwaway scheduled job (`python:3.12-slim`, `python -c "import time; time.sleep(600)"`, secret name
+  `LAKEHOUSE_TEST_SECRET`) that the test triggers, cancels and suspends again. Secrets: `HF_TOKEN` = the value of
+  `HF_LAKE_TEST` (fine-grained, Write on `lake-test` only) and `LAKEHOUSE_HF_JOBS_TOKEN` (the schedule test needs it).
+- **Launch with the Python API, not the CLI:** `HfApi().run_job(image="hf.co/spaces/karstenskyt/jobs-test",
+  command=[...], env={...}, secrets={name: value})`, with each value from the workstation's credentials file, read in
+  the process only. The CLI's `--secrets HF_TOKEN` takes the shell's `HF_TOKEN`, which also authenticates the CLI, so
+  the test-lake token cannot go in by name.
+- **Rebuild the test lake** after a bronze-shape change (ADR-018), with the owner's go: delete every file of the two
+  test buckets (`HfApi.batch_bucket_files(bucket, delete=[...])`) and keep `lake-test-control`. The symptom is a dbt
+  failure of the run test (2026-11-30: a Binder Error on `frame_rate` in `fct_match_params`).
 
 ## Secrets are owner-only
 

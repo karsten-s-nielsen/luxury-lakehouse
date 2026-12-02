@@ -88,7 +88,7 @@ def test_integrity_error_exits_1(monkeypatch: pytest.MonkeyPatch, capsys: pytest
         def parse_args(self, argv: list[str]) -> argparse.Namespace:
             return argparse.Namespace(command="run", handler=handler)
 
-    monkeypatch.setattr(cli, "_parser", _Parser)
+    monkeypatch.setattr(cli, "build_parser", _Parser)
     assert cli.main([]) == 1
     assert '"status": "failed"' in capsys.readouterr().out
 

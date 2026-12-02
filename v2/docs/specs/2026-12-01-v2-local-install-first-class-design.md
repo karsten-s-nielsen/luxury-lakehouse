@@ -1,0 +1,1018 @@
+# v2 Local Install as a First-Class Install, and the Install Toolkit — Design
+
+**Status:** APPROVED by the owner on 2026-12-01 ("Approve the spec (Recommended)"). Reviewers A and B approved round 5
+(sha256 `91a0a7c85d1b35698e9852efba4e09ddff16bbee47a9d4afdf60e74258b23f6a`; reports
+`D:\Development\_reviews\2026-12-01-v2-local-install-spec-r5-{A,B}.md`). After that approval the text changed only to
+record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O14, §15) with
+the text that each of them changes. Rounds 2 to 5 answered rounds 1 to 4 (§19). The owner's decisions are in §15. No
+code until a plan is written, reviewed and approved.
+
+**Spec owner:** Karsten. **Author session:** `lakehouse (Skunk)`, 2026-12-01.
+**Branch:** `feat/v2-local-install`, cut from `main` at `c8dc3db2`.
+**Round copies:** `D:\Development\_handoffs\v2-local-install\2026-12-01-spec-r{2,3,4,5}.md` (the r1 text was not
+kept).
+
+**Amends:**
+- the ingestion design (`2026-10-26-v2-ingestion-design.md`): §18 (how a scheduled task gets its secrets, its log
+  file, and how the Settings page applies a system-level schedule) and §22.3 (a second exception outside
+  `Development`, §15 O4);
+- the S1 design (`2026-10-30-v2-s1-encryption-at-rest-design.md`), "Key delivery across processes (owner
+  decision 2)": this spec defines the per-platform mechanism that decision left to "the plan";
+- the observability design and ADR-012: a run that fails before its history row leaves a failure record, and the
+  run's objects carry the error;
+- ADR-017 and TODO V2-3: the dead setting `compute.check_every_frames` goes (§13.3);
+- `v2/docs/ops/deploy.md`, `v2/docs/ops/troubleshooting.md`, `v2/README.md`, `v2/AGENTS.md` (§13).
+
+**Owner words (2026-12-01), verbatim:**
+- "Let's get the Mac Mini to run fully first"
+- "I am fine with just the 264 capped matches, but I want to get the installation to work fully. Mostly a POC right
+  now (once v2 is done, we will probably take the time to populate all available matches from pining), but it needs
+  to be a first class citizen just like the HF install. The Mac Mini is only used by me (literally no other users have
+  access), and sitting locally with no access remotely"
+- "Picture looks good. In general going forward, I also want to focus on eliminating the need to guess/rediscover by
+  future Claude sessions. Not sure what the best design is (tools, MCP, or something else?), but I want to make easy
+  for anybody else to close the repos and get installs going without leaving anything to chance that we don't have
+  to."
+- "approved, proceed" — the approval of the author's outline of 2026-12-01, which §4 to §12 write out: the seven
+  items of the Mac picture, the recommendation (the `lakehouse` command line is the one tool, no MCP server now), the
+  credentials file in the owner's home folder on the Mac's internal disk, and the scope (this cycle builds everything
+  and proves it on the Mac; `doctor` also covers the HF install; scripting an HF setup from a fresh account is a later
+  cycle). An `[owner]` tag with quoted words in §4 to §12 quotes that outline, which the owner approved; no file holds
+  it.
+- The question dialog, after round 1 began: "Yes, in this cycle (Recommended)" (O1, an HF code-deploy command);
+  "Warning (Recommended)" (O2); "Accept the recompute (Recommended)" (O3); "Approve the exception (Recommended)" (O4);
+  and, after the round-1 reports, "Yes, include V2-3 (Recommended)" (O5).
+
+Tags in this document: **[owner]** the owner decided it; **[call]** the author's call, open to review; **[open]** the
+owner must decide (§15 holds none at round 3).
+
+---
+
+## 1. Intent
+
+The Mac Mini holds a v2 lake that is complete for its 264 capped matches. But the install does not work on its own.
+Every good run on it was started by hand by a Claude session. The nightly task and the Run button have never
+succeeded on this lake, and no failure left a reason. The owner wants the Mac to be a first-class install, like the
+HF install: it runs on schedule and from the button, it shows every failure with its reason, it updates by one
+command, and it proves its own health.
+
+The owner also wants no future session or person to guess or rediscover how an install works. Today the facts that
+operate the Mac live in Claude memory files on one workstation, and a session reads run state with ad-hoc scripts.
+This cycle moves those facts into the repo as commands, a manifest and documents, so a fresh clone can set up and
+check an install.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+- G1. A scheduled run on a local install gets the secrets it needs and succeeds unattended (§4, §7).
+- G2. The Run button starts a run that succeeds, and its output is kept (§6).
+- G3. No run fails without a kept reason, on a local install and on HF, including a run that fails before it opens
+  the catalog (§6).
+- G4. The web app runs as an OS service on a local install: it starts at boot and restarts after a crash, on each
+  backend (§8).
+- G5. One command checks an install end to end and names the fix for each failed check (`lakehouse doctor`, §10).
+- G6. One command shows what has run and how complete the compute is (`lakehouse status`, §11).
+- G7. One command deploys a chosen commit to a local install, verifies every file, and can roll back
+  (`lakehouse deploy`, §12).
+- G8. The repo holds every fact and procedure that an operator or a session needs to set up and operate an install
+  (§13).
+- G9. The Mac Mini install passes all of the above on its real lake (§14).
+- G10. One command redeploys the HF install's code, the ops Space and the job image, and refuses without an explicit
+  confirmation (§12.5) [owner O1].
+- G11. The dead setting `compute.check_every_frames` is gone from the code and from each lake's saved config
+  (§13.3) [owner O5].
+
+**Non-goals**
+- The uncapped match set on the Mac [owner]. The owner plans it after v2 is done.
+- A retune of the Mac lake's compute timing (`finish_reserve_seconds` 450, `worst_match_seconds` 105; open point 5 of
+  the telemetry cycle) [owner: the approved outline leaves it out].
+- Scripting an HF setup from a fresh account [owner: a later cycle]. Some of its steps exist only in the HF web
+  interface.
+- An MCP server [owner]. The command line serves people and agents (§3.6).
+- TODO rows V2-1 and V2-2 [owner: deferred earlier, V2-1 to the HF cold-backfill cycle on 2026-11-25 and V2-2 "at an
+  opportune time" on 2026-11-26; neither is tied to this cycle's work].
+
+**Anti-goals** (a result that would be a failure even if every test passes)
+- A secret in a task definition, a manifest, a log, a page, `doctor` output or the repo.
+- A file with a secret that v2 writes (S1 decision 2: "The key is never written to a file the app produces").
+- Two sources for one secret that can disagree without a loud error.
+- A check that cannot fail. Each new check and guard is watched failing first. A test that needs a secret fails, and
+  never skips, when its tier is selected and the secret is missing.
+- Python running as root. A privileged step is a printed command that the owner runs.
+- A check or a test that writes to the real lake or to HF production. A deploy, its lease and a `config prune` change
+  them only with the owner's yes at that time.
+- A process that runs old and new code at once.
+- A failure that is visible only to someone who already knows where to look.
+
+## 3. Current state, with evidence
+
+All facts below were read on 2026-12-01 without a change to the Mac: the run log objects (`lake/runs/logs/*.json`,
+plain JSON), one read-only catalog query (`open_lake` plus `CatalogReader`, with the key in the process only), a read
+of the task file with Python's `plistlib` (secret-like names hidden), and the code on `main` at `c8dc3db2`. Reviewers
+A and B confirmed the Mac facts independently with read-only checks (§19).
+
+### 3.1 The Mac lake is complete for its capped set
+
+- 264 matches: statsbomb 95, skillcorner 98, gradientsports 64, idsse 7. The Mac has no Wyscout module.
+- Run `20261126T150531Z-65d830e3` (trigger `cli`, status ok, 514 s) shows all 8 default compute steps `done` for every
+  match: the five SPADL steps (95, 0, 7, 98, 64) and `pitch_control`, `shape_graphs`, `line_breaking` on all 169
+  tracking matches. Deferred 0, failed 0, empty 0. `EXCLUDED_COMPUTE_STEPS` is empty
+  (`compute/registry.py:44`), and numba runs all six kernels.
+- The lake is 8.2 GB and encrypted. The catalog opens with the key.
+
+### 3.2 No run that a person did not start by hand has ever succeeded
+
+Over the lake's life (rebuilt 2026-11-07): 32 runs with trigger `cli` ended ok; 38 runs with trigger `button` and 21
+with trigger `schedule` ended with `status: error`; 4 log objects have no `lakehouse.run` line. Since the last good run,
+22 runs failed (17 button, 5 schedule). Each lasted 95 ms or less. The catalog has no `ops_runs` or `ops_errors` row
+after `20261126T150531Z-65d830e3`.
+
+### 3.3 Why the scheduled run fails
+
+- The task file `/Library/LaunchDaemons/lakehouse-v2-ingestion.plist` (installed 2026-10-27, with the `.cron` side file
+  beside it) runs `.venv/bin/python -m lakehouse.cli run --trigger schedule` as the operator. It names 9 variables:
+  `HF_HOME`, `LAKEHOUSE_BENCH_CACHE`, `LAKEHOUSE_CONFIG_DIR`, `LAKEHOUSE_DUCKDB_EXTENSION_DIR`, `LAKEHOUSE_LAKE_ROOT`,
+  `LAKEHOUSE_RESTRICTED_ROOT`, `TMPDIR`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`. It names no log file.
+- v2 refuses every secret-like name in a task definition (`schedule/base.py:45,83-84`). That is correct: the file is
+  readable by every local user.
+- A run reads the encryption key and the pining token from its environment only (`storage/encryption.py:56`,
+  `sources/pining.py:146-150`). No v2 mechanism fills that environment for a scheduled task. S1 decision 2 left "the
+  per-platform mechanism" to a plan that did not define it (S1 spec, "Key delivery across processes").
+- So the run raises `ConfigError("this lake is encrypted: set LAKEHOUSE_ENCRYPTION_KEY to open it")`
+  (`catalog/publish.py:102-103`), and the CLI exits 2 (`cli.py:701-702`). With the key, the run would fall back to the
+  public pining token (`sources/pining.py:150`), which cannot fetch the owner's pining artifacts that the Mac's four
+  pining modules need.
+- The CLI writes the failure as one JSON line to stdout (`cli.py:707-709`). The task names no log file, so the line
+  is lost. `launchctl print` gave "last exit code = 2" on 2026-11-29 (telemetry-cycle ledger, Task 37).
+- The installed file lacks `ExitTimeOut` and `SoftResourceLimits`, which the current generator writes
+  (`schedule/launchd.py:91-93`). Nothing reports that the installed file is stale.
+
+### 3.4 Why the Run button fails, and why the reason is lost
+
+- The button starts `python -m lakehouse.cli run --trigger button` as a child of the web process, in its own session,
+  with stdout and stderr sent to `DEVNULL` (`services/runs.py:101-113`). The child inherits the web process's
+  environment.
+- With the `env.sh` environment the lake opens (the read-only query above). So the 38 failures most likely came from
+  web processes started without the key. **Not proven:** nothing recorded how those web processes were started.
+- The run fails before `_Run` exists (`runs/run.py:1300-1309`), so it writes no progress object, no history row and
+  no error row. Its log object holds a `lakehouse.run` line with `status: error` and no reason. The Runs page lists
+  runs from `ops_runs` only (`services/runs.py:150-158`), so these runs are invisible there.
+
+### 3.5 Other gaps that this cycle touches
+
+- **The Settings page cannot apply a schedule on the Mac.** The web composition gives the schedule service the whole
+  process environment (`wiring.py:172`), not the filtered task environment of the CLI (`cli.py:498-511`), and always
+  `system=False` (`services/schedule.py:72`, a default that `wiring.py` never overrides). With the key in that
+  environment, `check_env` raises. Without it, the page would install a second, user-level task beside the system
+  task. (Read from the code; the plan proves it with a failing test first.)
+- **Two secrets are not masked.** `mask.SECRET_ENV_VARS` (`mask.py:21-30`) lacks `LAKEHOUSE_SESSION_SECRET`
+  (`web/app.py:35`) and `LAKEHOUSE_HF_JOBS_TOKEN` (`schedule/hf_jobs.py:33`).
+- **In-process masking is Python-level only.** `install_secret_masking` wraps `sys.stdout` and `sys.stderr`
+  (`logging.py:170-171`). The `mask.py` docstring (lines 1-5) says that C-level prints and child output escape an
+  in-process filter, which is why every HF Job runs under the out-of-process wrapper `python -m lakehouse.mask`.
+- **dbt runs in-process.** `runs/dbt.py:136-143` calls `dbtRunner().invoke`; it is not a subprocess. Its output is
+  the run process's output.
+- **A local web restart signs the operator out.** Without `LAKEHOUSE_SESSION_SECRET`, local mode makes a new session
+  key per process (`web/app.py:108-116`).
+- **The plain test suite depends on the operator's shell.** It fails en masse when `LAKEHOUSE_ENCRYPTION_KEY` is set;
+  sessions remember to `unset` it (Claude memory, not the repo). The opt-in tiers read tokens from the environment
+  (`tests/hf/conftest.py:57`, `tests/hf/test_mask_hf_live.py:21,25`, `tests/live/test_pining_live.py:55-57,172`, and
+  `GITHUB_TOKEN` in the statsbomb and skillcorner live tests), and the owner-tier pining tests skip without the owner
+  token.
+- **An owner secrets file and its template exist already.** `v2/deploy/lakehouse.env.example` is the template of an
+  owner-only file that the owner keeps at `D:\Development\lakehouse.env`. It names `HF_TOKEN`,
+  `LAKEHOUSE_HF_JOBS_TOKEN`, `HF_LAKE_TEST`, `PINING_FOR_THE_DATA_TOKEN`, `PINING_LIST_TOKEN`, `GITHUB_TOKEN` and
+  `LAKEHOUSE_HF_SCHEDULED_JOB_ID`. `deploy.md:163` and `scripts/check_hf_token.py` (`--token-env`) refer to it.
+  `HF_LAKE_TEST` is a token whose name the secret-like pattern does not match (`schedule/base.py:45`), and
+  `LAKEHOUSE_HF_SCHEDULED_JOB_ID` is not a secret.
+- **One name, two scopes.** The ops Space's `HF_TOKEN` is the lake-only data token (`deploy.md:110,195`); a Space code
+  deploy needs write access to the two Space repos. `HfApi()` takes `HF_TOKEN` from the environment before the cached
+  login (`deploy.md:202-211` uses `HfApi()` with no token).
+- **The job-image upload is not one commit** (`deploy.md:240-245`): two or three commits, minutes apart, and a job that
+  starts between them gets a part of the tree.
+- **The code on the Mac is a plain copy, updated by tar over SSH** (`deploy.md:44-65`). Nothing records which commit
+  it is. It reports `lakehouse 0.2.0`; `main` is 0.2.1.
+- **The Mac's address sits in 12 places in the repo:** `deploy.md:37,54,74,77,83`; `v2/tests/unit/test_socket.py:22-23`
+  (a test literal); one line each in three v2 plans (`2026-11-01-v2-t12-file-counts-and-open-files-plan.md`,
+  `2026-11-06-v2-tracking-compute-performance-plan.md`, `2026-11-25-v2-sk-upgrade-calc-telemetry-plan.md`); and two
+  lines in `docs/superpowers/plans/2026-11-30-dependabot-resolution-plan.md`. §13.4 says which ones move.
+- **The Windows task template stops a task after 12 hours** (`<ExecutionTimeLimit>PT12H`, `schedule/windows.py:165`).
+- **The dead setting of TODO V2-3:** `ComputeConfig.check_every_frames` (`config/model.py:200`, default 500) and
+  `ComputeControl.check_every` (`compute/control.py:46,81,92`). No scorer reads them since 2026-11-25.
+  `compute/control.py` is in the code digest of every compute step, and `Settings` forbids unknown keys
+  (`config/model.py:57`).
+
+### 3.6 Why the command line and not an MCP server [owner]
+
+An MCP server serves agents only; a person at a terminal cannot use it. It would duplicate the command line, and it
+would be one more long-running process with lake access and secrets. The `lakehouse` CLI already writes one JSON
+object per result line (`cli.py:151-153`), so an agent reads it as it is. An MCP server can wrap the same service
+calls later if a need appears.
+
+## 4. Secrets on a local install: the credentials file
+
+### 4.1 The file [owner: a file in the owner's home folder; call: the details]
+
+- **One secrets file per machine and one template.** The credentials file replaces the owner's
+  `D:\Development\lakehouse.env`, and `v2/deploy/credentials.example` replaces `v2/deploy/lakehouse.env.example`, which
+  this cycle deletes. The owner writes the file by hand. v2 never writes, edits, copies or prints it (S1 decision 2).
+- **Format:** UTF-8 text, one `NAME=value` per line. Blank lines and lines that start with `#` are ignored. No quotes,
+  no `export`, no interpolation, no line continuation. A value runs to the end of the line, and whitespace around the
+  name or the value is an error. The strict form leaves nothing to guess.
+- **Names:** only names of the secret registry (§4.3). An unknown name is an error that names the line number and the
+  name, never the value. So a typo fails loudly. `LAKEHOUSE_HF_SCHEDULED_JOB_ID` is not a secret, so it leaves the
+  file and goes to the hosts file (§12.1).
+- **Path:** `LAKEHOUSE_CREDENTIALS_FILE` names it. Without that variable the default is `lakehouse/credentials.env` in
+  the user config folder that `default_bootstrap_file` uses when `LAKEHOUSE_CONFIG_DIR` is unset
+  (`storage/roots.py:66-79`): `~/Library/Application Support/lakehouse/credentials.env` on macOS,
+  `%APPDATA%\lakehouse\credentials.env` on Windows, `$XDG_CONFIG_HOME/lakehouse/credentials.env` (else
+  `~/.config/...`) on Linux. The default does NOT follow `LAKEHOUSE_CONFIG_DIR`, because on the Mac that folder is on
+  the lake's disk (verified by both reviewers: the home folder and `Development` are different devices).
+- **Missing file:** a missing file at the default path is not an error, so an install that needs no secret (a laptop
+  with public modules and no key) works without one. A path that `LAKEHOUSE_CREDENTIALS_FILE` names and that does not
+  exist IS an error: an explicit name that leads nowhere is a mistake.
+- `v2/deploy/credentials.example` lists every registry name with an empty value and one comment line each: what it
+  is, which install kind or machine needs it, its scope, and where the owner gets it.
+
+### 4.2 The checks at load [call; owner O2 for the volume rule]
+
+- POSIX: the file is a regular file (not a symlink), owned by the process's user, with no group or other permission
+  bits (mode `0600` or stricter). Windows: the file's access list grants access to the current user only (and to
+  SYSTEM, Administrators and OWNER RIGHTS, which Windows adds; OWNER RIGHTS stands for the file's owner, owner decision
+  O10). The Windows check reads the file's security descriptor and compares SIDs, never display names, so it holds on
+  any display language (owner decision O11). On Windows too the file must belong to the user (or to SYSTEM or
+  Administrators), and the check takes the user's SID from the process token, so no tool runs (owner decision O12). A
+  failed check stops the process with the exact fix (`chmod 600 <path>`; on Windows `icacls` commands, by the tool's
+  absolute path, that name SIDs).
+- **Owner decision O13 (2026-12-03).** The checks and the read go through one open of the file. The open never follows
+  a link at the path (POSIX `O_NOFOLLOW`; Windows `FILE_FLAG_OPEN_REPARSE_POINT`, so a link or another reparse point
+  is refused). Every check that decides is made on the open file (`fstat`; on Windows the security descriptor of the
+  handle). So a file or a link put at the path after a look at it is never read. A file that is not UTF-8 text stops
+  with that fix, and the message holds no byte of it.
+- A parse error names the line and the reason. It names a variable only when it is a registry name, never other text
+  of the line: the text before `=` of a mistyped line can be a value (owner decision O12).
+- The file is on a different volume from the lake root (S1 decision 2). A file on the lake's volume gives a warning
+  that names the accepted residual (audit S1-IMPL-18), not a stop [owner O2: "Warning"].
+- A name that is set both in the process environment and in the file must have the same value. A different value is
+  an error that names the variable and both sources, never a value, and names the fix: "remove `<NAME>` from the
+  environment of the process that started this one, or restart that process after the change" [call; §4.5].
+
+### 4.3 One registry of secret names [call]
+
+- One module holds the complete list of secret names that v2 reads, each with a short description, its scope and the
+  install kinds or machines that use it:
+  - `LAKEHOUSE_ENCRYPTION_KEY`, `PINING_FOR_THE_DATA_TOKEN`, `PINING_LIST_TOKEN`, `LAKEHOUSE_SESSION_SECRET`;
+  - `HF_TOKEN` (on HF: the data token of the Space or the Job, `deploy.md:110-116`; on a workstation: Read on the lake
+    bucket, for `doctor --hf`), `LAKEHOUSE_HF_JOBS_TOKEN`, `HF_S3_ACCESS_KEY_ID`, `HF_S3_SECRET_ACCESS_KEY`,
+    `OAUTH_CLIENT_SECRET`, `GITHUB_TOKEN`;
+  - `HF_LAKE_TEST` (the token of the HF test buckets, for the `hf_space` tier and `scripts/check_hf_token.py`);
+  - `LAKEHOUSE_HF_DEPLOY_TOKEN` (new, workstation only: Write on the two Space repos, §12.5).
+- Masking (`logging.install_secret_masking`, the process wrapper of §5), the credentials loader, `check_env` and
+  `credentials.example` all read this one registry. `check_env` refuses every registry name as well as the
+  secret-like pattern, so `HF_LAKE_TEST` cannot reach a task definition either.
+- The registry is the complete list. A guard test is the net under it: it fails when `src/`, `scripts/` or `tests/`
+  reads an environment name that matches the secret-like pattern or holds `TOKEN` and the registry does not list it.
+- This closes the masking gap of §3.5 for `LAKEHOUSE_SESSION_SECRET` and `LAKEHOUSE_HF_JOBS_TOKEN`.
+
+### 4.4 Where the file is read: the start function and the process wrapper [owner: "a launcher that loads a credentials file into the environment when a process starts"; call: the seams]
+
+- **The start function** runs first in every v2 entry point, before it reads any setting:
+  - `lakehouse.cli.main`, `lakehouse.web` (its `__main__`), `lakehouse.mask.main` (the process wrapper, §5);
+  - `lakehouse.schedule.windows.main`, which applies its `--env` pairs first and then calls `cli.main`
+    (`schedule/windows.py:260-276`); the start function then runs inside `cli.main`;
+  - each script in `v2/scripts/` that reads a registry name (`check_hf_token.py` today; the guard of §4.3 finds any
+    other).
+- It runs only in a real process. `cli.main(argv, deps=...)` with injected `deps` (the in-process test form,
+  `cli.py:686-688`, `tests/support/clikit.py:24-27`) never loads a file and never changes `os.environ`. [call]
+- In this order, it: raises the open-file limit (as today); loads the credentials file into the process environment
+  (§4.1, §4.2); installs Python-level secret masking with the registry's loaded values. In the process wrapper, one
+  step comes between the first two: it opens its log (§5), so that its own credentials error lands in the log.
+- **The process wrapper** (§5) runs every task, service and Run-button process. It loads the credentials file too, so
+  it can mask the values. It gives its child its own inherited environment minus the names that it loaded from the
+  file, so the child's start function loads them from the file itself. A name that the wrapper inherited (on HF, a
+  platform secret) passes through unchanged.
+- A run, the web app and dbt keep reading secrets from their environment, through the seams of today. This keeps the
+  rule of S1 decision 2: "the app reads the environment the launcher gives it, never a plist or unit file".
+- On HF nothing changes: the platform puts the secrets in the environment, there is no credentials file, and the Job
+  keeps running under `python -m lakehouse.mask --`.
+
+### 4.5 A change of the file, per process kind [call]
+
+| Process | When it reads the file | After the owner edits the file |
+|---|---|---|
+| A scheduled run | its wrapper and the run, at their start | uses the new values from its next start |
+| A command run by hand | at its start | uses the new values; a stale value exported in the shell gives the §4.2 error with its fix |
+| The web service | the wrapper before each start of the web process; the web process at its start | keeps its old values until it restarts; `doctor` check 15 warns and names `lakehouse service restart` (§8) |
+| A Run-button run | its wrapper and the run, at their start; the web process gives the wrapper an environment with every registry name removed (§6.3) | uses the new values, so no equal-value conflict |
+
+`deploy.md` and `troubleshooting.md` name the restart step after a change of a secret.
+
+## 5. The task log: the out-of-process wrapper [call]
+
+- **One wrapper.** Every scheduled task, the web service and each Run-button run start under the existing
+  out-of-process wrapper `python -m lakehouse.mask`, which every HF Job already uses (`mask.py:1-5`). This cycle gives
+  it three options: `--log <file>` (append the child's masked output to a file instead of the wrapper's stdout),
+  `--keep-alive` (the service mode, §8) and `--hold-file <file>` (the deploy seam, §12.3). With no option it behaves as
+  today, so the HF Job command does not change.
+- **Why a separate process.** The writer (the child) and the reader (the wrapper's pump threads) share no interpreter
+  and no GIL. An in-process pump could deadlock when native code that holds the GIL fills the pipe, and it would lose
+  the tail of the output at `os._exit`. The wrapper has neither hazard. (Round 2 answer to A-08.)
+- **What the log keeps, masked by the wrapper:** everything that the child process and its own children write to file
+  descriptors 1 and 2: Python logging and `print`, C-level writes (DuckDB, numba, native libraries), the in-process
+  dbt run (`runs/dbt.py:136-143`), and subprocesses such as `git` or `uv`. It also keeps the child's failures before
+  its start function runs: an import error, a broken virtual environment, a credentials error.
+- **What the log cannot keep, and what covers it.**
+  - The wrapper's own failure before it opens the log (its interpreter or its import fails). That output goes to the
+    definition's native capture (launchd `StandardOutPath` and `StandardErrorPath`, systemd's journal) in
+    `<install root>/logs/<label>.native.log`; Task Scheduler has no native capture, and the task's last result covers
+    it. The wrapper rotates the native file at its start. A wrapper that cannot import cannot rotate it: each restart
+    attempt then adds one error, launchd throttles restarts to one per 10 s, and `doctor` check 8 reports the loop.
+    This output holds no secret: the task definition holds none (`check_env`), and the loader never prints a value.
+  - The wrapper opens its log before it loads the credentials file, so a credentials error of the wrapper lands in the
+    task log, not in the native file.
+  - A missing `Development` volume: the interpreter path does not exist, so nothing starts. The OS exit code covers
+    it, and `doctor` check 3 names the volume.
+- **Where.** `<install root>/logs/` (on the Mac, `/Volumes/Development/lakehouse/logs/`, on `Development` like the rest
+  of the install, ingestion §22.3): one file per task, one for the service, one for Run-button runs.
+- **The bound.** The wrapper checks the file's size after each write. Above a size cap it closes the file, renames it
+  with a numeric suffix, and opens a new one; it keeps a fixed number of old files. So a web service that runs for
+  weeks stays within cap × (count + 1). The plan sets the cap and the count.
+- **Failure behaviour of the wrapper.** When a write to the log fails (for example a full disk), the wrapper keeps
+  draining the pipes, so the child never blocks. It writes one line to its own stderr (the native capture), counts the
+  lost bytes, and writes the count into the log when writes succeed again. After the child exits, the wrapper joins
+  its pump threads, so nothing that reached the pipe is lost, and it exits with the child's code (`128 + n` for a
+  child killed by signal `n`, as today).
+- **The child starts from the resolved release.** The wrapper resolves the install's `current` link (the folder, never
+  the interpreter's own link) and starts the child with `releases/<hash>/.venv/bin/python`. So a later switch of
+  `current` never changes the code of a running child (§12.3).
+- **The wrapper's own code never changes release.** The wrapper itself starts through `current` and can run for a whole
+  run or for weeks. So it imports every module that it needs at its start, before it starts the child, and imports none
+  later. A guard test fails on an `import` inside a function of the wrapper's modules (`lakehouse.mask` and the modules
+  it imports from `lakehouse`), and a test asserts that no module from the release's virtual environment (`lakehouse`
+  or a third-party package) is imported after the child starts. The standard library comes from the base interpreter,
+  outside `releases/`, so a switch does not reach it. On macOS and Linux its re-execution after a hold (§8) starts it
+  again from the new release. On Windows it keeps the code of its start until its next start (§8, owner decision O6).
+- The run's own log object stays the full record (ADR-012); the task log keeps what never reaches it.
+
+## 6. No failure without a kept reason (G2, G3)
+
+### 6.1 The run's own objects [call]
+
+- When a run ends with an exception, the `lakehouse.run` span records the exception type and the masked message.
+  The `lakehouse.run` log line and the run's task row in the observability object carry them as `error_type` and
+  `error`. ADR-012 gains the two fields.
+
+### 6.2 The failure record [call]
+
+- A run that ends with an exception before it wrote its history row writes `runs/failed/<run_id>.json` in the lake
+  root: run id, trigger, start and end times, the stage it reached, the exception type and the masked message. It
+  needs no lease and no catalog, like the skip record (`storage/lease.py:94`, `:221-227`).
+- The next run that opens the catalog folds each failure record into `ops_runs` (status `failed`) and `ops_errors`
+  (kind `run_failed`, the message), then deletes the record, as `fold_skip_records` does (`storage/lease.py:230-244`).
+- The Runs page and `lakehouse status` list the records that are not folded yet, with their reasons. While every
+  run fails (the Mac today), nothing folds them, and the page still shows each one.
+- **No storage bound** [call]: a record is about 1 KB, so even ten thousand records are about 10 MB. The listings are
+  bounded instead: the page and `status` show the newest records up to their row cap, with the total count. `doctor`
+  check 12 fails while any record is older than the last good run.
+- The rule holds on HF too: a job that fails before its catalog opens leaves a record in the lake bucket. The
+  `hf_job` tier proves it (§16).
+
+### 6.3 The Run button [call]
+
+- The Run button starts `python -m lakehouse.mask --log <install root>/logs/button-runs.log -- python -m lakehouse.cli
+  run --trigger button`, in its own session as today, with an explicit environment: the web process's environment
+  with every registry name removed. The wrapper and the run each load the credentials file, so the run always has the
+  file's current values (§4.5). Its output is masked and kept, not sent to `DEVNULL`.
+- Its run failures land in its run objects and its failure record (§6.1, §6.2).
+
+## 7. Scheduled tasks (G1)
+
+- **The task's command** [call]: `<install root>/current/.venv/bin/python -m lakehouse.mask --log <task log> --
+  python -m lakehouse.cli run --trigger schedule`; the wrapper starts the run from the resolved release (§5).
+- **The task's environment** [call]: the non-secret install environment (the variables of the install manifest, §9)
+  and, when the install has a credentials file (the manifest records it at install time), `LAKEHOUSE_CREDENTIALS_FILE`
+  as that file's absolute path. So a task never depends on how its platform sets `HOME`, and an install with no file
+  names none, so the default-path rule (a missing default is not an error) applies. A file that the owner adds later
+  makes the rendered definition differ, and `doctor` reports the task `stale` with the command. `check_env` stays. One
+  function builds this environment, and the CLI and the web composition both call it (fixes §3.5).
+- **Mode from the manifest** [call]: system or user mode and the run-as account come from the install manifest, so
+  the CLI and the Settings page apply the same mode.
+- **No Python as root** [call]: for system mode, `lakehouse schedule install` runs as the operator. It renders the task
+  definition and its side files (launchd: the plist and the `.cron` side file, `schedule/launchd.py:137,172`) into the
+  install's folder, and prints the exact privileged commands that put them in place (macOS: copy both files to
+  `/Library/LaunchDaemons/` with owner `root:wheel` and mode `0644`, then `launchctl bootstrap system`). The owner runs
+  them with `sudo`. User mode installs directly, as today. The same rule applies to systemd and Windows.
+  **Owner decision O12 (2026-12-03):** root never installs a staged file that the operator's account can still change.
+  Each printed step copies the staged file into a new file that only root can read or write, checks that copy's
+  SHA-256 against the digest of the rendered bytes, only then installs it in place (a new file, with the target
+  folder's own security label), and always removes the copy. On Windows the steps are for an
+  elevated PowerShell: the XML is copied under `%SystemRoot%\Temp` and checked there, and `schtasks` runs by its
+  absolute path.
+- **Drift is visible** [call]: `schedule status` compares the installed definition and side files with the ones the
+  current code renders, and reports `current`, `stale` (with the differing keys) or `missing`. `doctor` turns `stale`
+  into a failed check with the exact commands.
+- **The Settings page** [call]: on a system-mode install the page saves the setting, shows that the OS task is stale,
+  and shows the exact commands. It never fails silently, and it never installs a second, user-level task.
+
+## 8. The web app as a service (G4)
+
+- `lakehouse service install|uninstall|status|restart`, beside `schedule` [owner for the command; call for
+  `restart`]. Backends: launchd, systemd, Windows Task Scheduler [call: all three, like `schedule`; each tested on its
+  own OS in CI (§23.4 of the ingestion design)].
+- The service's command is `<install root>/current/.venv/bin/python -m lakehouse.mask --log <service log> --keep-alive
+  --hold-file <install root>/run/web.hold -- python -m lakehouse.web`. It runs as the operator, starts at boot (system
+  mode) or at login (user mode), and has no run-time limit.
+- **Two layers of restart** [call]:
+  - The wrapper restarts the web process after an abnormal exit (non-zero, or killed by a signal), with a backoff that
+    the plan sets, and logs each restart. After a normal exit (0, for example after a SIGTERM that the wrapper
+    forwarded), it exits 0. This is the same on every backend, so G4 does not depend on Task Scheduler. Before each
+    start of the web process, an automatic restart included, the wrapper reads the credentials file again (§4.5).
+  - The OS manager restarts the wrapper itself if it dies: launchd `KeepAlive` as `{SuccessfulExit = false}`; systemd
+    `Restart=on-failure`; Windows Task Scheduler restart settings with `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`
+    (no limit; the schedule's `PT12H`, `schedule/windows.py:165`, does not apply). The Windows OS test proves that Task
+    Scheduler starts the wrapper again after it dies. If it does not, the plan stops and asks the owner before it
+    narrows G4 for Windows.
+  - **Owner decision O6 (2026-12-02).** The Windows OS test showed that Task Scheduler does not start a wrapper again
+    that ended itself with a restart code after a hold release (status `Ready`, last result 75, no next run). So on
+    Windows the wrapper does not end after a hold: it starts the web process again in place (below).
+  - **Owner decision O8 (2026-12-02).** The Windows OS test showed that the restart settings do not start the task
+    again when the wrapper dies either (status `Ready`, last result 1, no next run): they cover a task that fails to
+    start. So the Windows service task has a watchdog: a trigger that starts the task every minute, with no end, from
+    a start in the past (so from the registration on). `IgnoreNew` drops each start while the wrapper runs, so a dead
+    wrapper runs again within about a minute. A task that is only ended comes back too: the lasting stop on Windows
+    is `lakehouse service uninstall`, which disables the task, ends it, waits until no instance runs, and deletes it.
+  - **No window on Windows (the owner's condition of O8).** A console window takes the focus, so typing on the PC
+    goes astray. The service and schedule tasks run the wrapper with `pythonw.exe`, which has no console. The wrapper
+    starts its child as `python.exe` with a console that has no window (`CREATE_NO_WINDOW`), whenever the wrapper has
+    no console window itself. The child's own console programs (dbt, git) share that console, so none of them opens a
+    window. A wrapper in a terminal shares the terminal's console instead, so Ctrl+C reaches its child. The Run
+    button starts its wrapper with `CREATE_NO_WINDOW` too, never detached: the venv's `python.exe` is a launcher, and a
+    detached launcher has no console, so Windows would give the interpreter that it starts a console with a window.
+- **No orphan** [call]: the web process dies with its wrapper on every OS: launchd kills the job's process group when
+  the job exits (`AbandonProcessGroup` stays false); systemd kills the unit's control group (`KillMode=control-group`);
+  on Windows the wrapper puts the child in a job object that kills it when the wrapper's handle closes.
+- **Restart without root** [call]: `lakehouse service restart` and the deploy (§12.3) use the hold file. While
+  `<install root>/run/web.hold` exists, the wrapper stops the web process (SIGTERM, then SIGKILL after a timeout),
+  writes `web.hold.ack`, and starts none. When the file is gone, the web process starts again from `current`, with no
+  `sudo` and no web process across the switch:
+  - On macOS and Linux the wrapper first re-executes itself in place (the same process id, so the OS manager keeps
+    tracking it). So the wrapper and the web process both run the new release.
+  - On Windows the same wrapper starts the web process again (O6), so the web process runs the new release. The
+    wrapper keeps the code of its start until its next start: the log-on or the boot, or `lakehouse service install`,
+    which ends a running wrapper, waits until the task no longer runs, and runs the task again (Task Scheduler drops a
+    `/Run` while the task runs). A deploy keeps the release that the wrapper runs from: the retention keeps every
+    release that a live process runs from, by its command line or by its executable (§12.3).
+
+  The writer of the hold file waits for the acknowledgement up to a
+  timeout (the plan sets it); without it, it removes the file and stops with the reason. When the manifest names no
+  installed service, or `service status` shows that the wrapper does not run, no web process exists to hold: the
+  writer skips the hold and says so.
+- Its environment follows §7, with its own task log. Its port is `APP_PORT` (default 7860, `web/main.py:32,113`), and
+  its LAN origins are `LAKEHOUSE_APP_ORIGINS`, both from the install manifest.
+- `LAKEHOUSE_SESSION_SECRET` comes from the credentials file, so a restart keeps the operator signed in. `doctor`
+  warns when a service install has no session secret [call].
+- The privileged install step and the drift check work as in §7. On the Mac, the service plist joins the schedule's
+  files in `/Library/LaunchDaemons/`.
+
+## 9. The install manifest [call]
+
+- `install.json` beside `bootstrap.json`. It describes the install and holds no secret: install kind; the lake and
+  restricted roots; schedule and service mode (system or user) and the run-as account; the non-secret install
+  environment (names and values); the credentials file path, when the install has one; the log folder; the port and
+  the LAN origins; the installed task and service definitions (backend, label, digest of the rendered definition and
+  side files); the deployed build (§12.4); and the times of its last change.
+- `lakehouse init` writes it. On an existing lake with the same roots, `init` writes or updates the manifest and does
+  nothing else; the plan proves that with a test, or adds `init --manifest-only` if `init` cannot hold the rule.
+  `schedule install`, `service install` and `deploy` update it. A guard refuses any registry name or secret-like name
+  in it.
+- **Owner decision O13 (2026-12-03).** Without `--tool`, `init` finds `uv` and `git` only in the absolute folders of
+  its PATH, never in the current folder: it skips an empty, `.` or relative entry (Windows searches the current folder
+  first for a bare name). Its JSON line names the tool paths that it recorded.
+- **Owner decision O9 (2026-12-02).** `relocate` keeps the manifest in step. Every task takes its roots from the
+  manifest (§7), so after a move the nightly, the web service, `doctor` and `deploy` used the old roots. When the
+  manifest names the old roots, `relocate` writes the new ones into it, as it does into the bootstrap file. It then
+  names the commands that render the installed task files again (`schedule install`, `service install`, then
+  `doctor`). A manifest of other roots stays as it is. `deploy.md`, "Move a lake", gives the steps.
+- `doctor` checks the install against it, so a session reads what the install should be instead of guessing.
+
+## 10. `lakehouse doctor` (G5)
+
+### 10.1 Form [call]
+
+- Each check has a stable id, a one-line statement of what it proves, a result (`ok`, `warn`, `fail`, `skip` with the
+  reason) and, for `warn` and `fail`, the exact fix: a command, or the name of the manual step in `deploy.md`.
+- Output: a readable table, or one JSON object per check with `--json`. Exit 0 when no check fails, 1 when one fails.
+- `doctor` never prints a secret value and never writes to the lake. A secret check reports present, absent or
+  invalid only.
+
+### 10.2 The local checks [call]
+
+1. Code: the build stamp exists, matches the files of the release, and matches the manifest's build.
+2. The virtual environment matches `uv.lock` (`uv sync --locked --check`; uv 0.9.28 has both flags, and the plan
+   checks the Mac's uv).
+3. Roots: the lake and restricted roots exist (the `Development` volume is mounted), and the restricted root is a
+   folder.
+4. Catalog: `CURRENT` reads, its roots match, and the encryption flag matches the key's presence.
+5. Credentials: the file passes §4.2; each secret that the lake and the active modules need is present.
+6. Pining: with a pining module active, the token lists the module's entries (one read call, no download).
+7. Schedule: the OS task is `current` (§7), its last result is ok, and its next run time is known.
+8. Service: the OS service is `current`, the wrapper and the web process run, `GET /signin` on localhost answers 200,
+   and neither the OS manager nor the wrapper is in a restart loop.
+9. Preflight of the task environment (§10.4).
+10. Lease: no live lease, a live lease of a known run, or a live lease of a deploy (its holder `deploy@<host>`).
+11. Last runs: the last scheduled and the last button run ended ok, or their failure reasons.
+12. Failure records: no record older than the last good run is left unfolded (§6.2).
+13. Open-file limit, the DuckDB extension folder and free space on the lake's volume.
+14. The operator account exists (local mode), without touching it.
+15. The web process started after the last change of the credentials file; else `warn` with `lakehouse service
+    restart` (§4.5).
+16. The saved config holds no retired key (§13.3); else `warn` with the command.
+17. No hold file is left without a deploy or restart in progress (§8).
+
+### 10.3 The HF checks, read-only from a workstation (`lakehouse doctor --hf`) [owner: doctor covers HF; call: the list]
+
+1. The ops Space runs (`RUNNING`). The `BUILD.json` of each Space repo names its deployed build (§12.5); `doctor`
+   compares the two Spaces' builds with each other and with the workstation's `main`, and warns when they differ.
+2. The scheduled job exists, with its cron, flavour, timeout and suspended state; the ops Space variable
+   `LAKEHOUSE_HF_SCHEDULED_JOB_ID` names it.
+3. The last scheduled job's stage, and the last run's failure reason when it failed (§6).
+4. The variable names that the Space contract needs (`v2/deploy/space/README.md`) are set; the secret names are set
+   where the HF API lists them, and otherwise the check is `skip` with the manual step.
+5. The lake bucket answers a read.
+6. The saved config holds no retired key (§13.3).
+
+Each check names the token it uses (`HF_TOKEN` for the lake reads, `LAKEHOUSE_HF_JOBS_TOKEN` through the existing
+jobs seam for checks 2 and 3, `LAKEHOUSE_HF_DEPLOY_TOKEN` for the Space repos), from the workstation's credentials
+file. A check whose token is missing is `skip` with the token's name.
+
+### 10.4 Preflight [call]
+
+`lakehouse run --preflight` does everything a run does before it takes the lease: it loads the credentials, resolves
+the roots, reads `CURRENT`, checks the roots and the encryption, and reaches the pining listing. It takes no lease and
+writes nothing. `doctor` check 9 runs it in a child process with the scheduled task's environment, without the
+wrapper, so the child's output comes back on the pipe to `doctor` and never enters the real task log.
+
+## 11. `lakehouse status` (G6) [call]
+
+- The last runs (default 20), newest first: run id, trigger, status, duration and, for a failure, the reason. The list
+  merges `ops_runs`, the unfolded failure records (§6.2), the unfolded skip records and the unended runs
+  (`storage/lease.py:343` `unended_run_states`), and gives the total count of each kind. A deploy is not a run, so it
+  is not in this list; a live lease of a deploy shows on the lease line.
+- Compute completeness per step and provider: matches done, deferred, failed and not yet computed, from the card
+  tables (`ops_card_matches`, `ops_card_counts`, `ops_card_runs`) through the Workflows service.
+- The lease (its holder, a run or a deploy, and since when), the schedule's next run and the deployed build.
+- Readable text, or JSON with `--json`. It reads the lake read-only through the one catalog reader.
+
+## 12. `lakehouse deploy` (G7, G10)
+
+### 12.1 Targets and the hosts file [owner: host details in a local file that git ignores; call: the form]
+
+- `lakehouse deploy <host> [--commit <rev>]` runs on a workstation and deploys to a local install over SSH. `<host>`
+  names an entry of the hosts file: `lakehouse/hosts.toml` in the workstation's user config folder (§4.1 gives the
+  folder per OS). A local entry holds the SSH target, the install root and the LAN origin. The `[hf]` entry holds the
+  ops Space id, the job-image Space id, the bucket names and the scheduled job id (§12.5).
+- The repo holds `v2/deploy/hosts.example.toml` with placeholder values. `deploy` with no hosts file, or with a host
+  that the file lacks, stops and names the example to copy and the key to add.
+- The deploy uses the system `ssh` client with argument lists, never a shell string on the workstation side.
+
+### 12.2 Release folders and the rollback contract [call]
+
+- The install root holds `releases/<v2-tree-hash>/` and a `current` link to one of them. The release is named by the
+  hash of the commit's `v2` subtree (`git rev-parse <commit>:v2`). The task and service definitions name `current`;
+  the wrapper starts each child from the resolved release (§5). `--rollback` switches back to the previous release.
+  The deploy keeps a fixed number of releases (the plan sets it), and it never deletes the release of a live process.
+- The lake, the restricted root, the config folder, the log folder and the credentials file are outside `releases/`,
+  so no deploy touches them (`deploy.md` "Invariant: data lives outside the code tree").
+- The plan proves on the Mac that a virtual environment works through the `current` link and from the resolved
+  release folder before it builds on it.
+- **The rollback contract:** a rollback changes code only. A release may add a config key, a table, a column or a
+  record kind that an older release ignores; it may not require one that an older release refuses. A release that
+  must break that rule says so in its build stamp, and `deploy --rollback` across it stops with the reason.
+- **The rollback floor:** the first release of this cycle is the oldest release that the new task and service
+  definitions can run (they name the wrapper's new options). Its build stamp records it as the floor, and
+  `--rollback` never goes below it. On the Mac the first deploy of this cycle therefore has no release to roll back to;
+  `--rollback` says so.
+
+### 12.3 The steps of one deploy [call]
+
+1. On the workstation: `git archive <commit> -- v2`, the pathspec form, so the repo root's `.gitattributes`
+   (`* text=auto eol=lf`) applies; never the subtree form `<commit>:v2`, which skips it and, with this clone's
+   `core.autocrlf=true`, sends CRLF.
+2. On the install: unpack into `releases/<v2-tree-hash>/`; hash every file and compare with `git ls-tree -r
+   <commit>:v2` (blob hashes); stop on any mismatch.
+3. `uv sync --locked` in the release, then write the build stamp (§12.4). Steps 1 to 3 touch only the new release
+   folder.
+4. **The switch**, run by the new release's CLI on the install:
+   1. write the service's hold file and wait for its acknowledgement (§8: with a timeout, and no hold when no service
+      runs): the web process is down, so no Run-button run can start;
+   2. take the lake's single-writer lease in its deploy form (§12.6). A run that holds the lease stops the deploy here
+      with the run's id;
+   3. switch `current`;
+   4. release the lease, and remove the hold file. On macOS and Linux the wrapper re-executes from `current`, so it
+      and the web process run the new release. On Windows the same wrapper starts the web process again from
+      `current` (§8, O6).
+
+   The deploy then removes old releases, except the newest three, the one that it switched from, and every release
+   that a live process runs from: a path in the release on its command line (a child), or its executable in the
+   release (the Windows wrapper, whose command line names only `current`).
+
+   When step 4.2 stops the deploy, the deploy removes the hold file, so the web process starts again on the old
+   release, and the new release stays built for the next `deploy`. A scheduled run that starts while the deploy holds
+   the lease is skipped with a skip record ("a deploy holds the lease"). A run's process never changes release: its
+   wrapper started it from the resolved release folder (§5). A deploy that dies while it holds the lease leaves a lease
+   that expires by the normal rule (`LEASE_TTL` plus `TAKEOVER_GRACE`, `storage/lease.py:89-91`), and `doctor` check 17
+   names a hold file that is left behind.
+5. Run `doctor`. When it fails, the deploy says so and names `--rollback`; it does not roll back by itself.
+
+`--rollback` runs step 4 with the previous release, then step 5.
+
+### 12.4 The build stamp [call]
+
+`BUILD.json` in the release: the commit, the `v2` tree hash, the `v2` version, the deploy time, the digest of the file
+list, the rollback floor (§12.2) and the rollback note (§12.2) when one applies. Git ignores it. `doctor` and `status`
+read it, and the install manifest records it.
+
+### 12.5 The HF code deploy [owner O1; call: the form]
+
+- `lakehouse deploy hf-space --confirm <space id>` deploys the ops Space; `lakehouse deploy hf-job --confirm
+  <space id>` deploys the job-image Space. Each refuses unless `--confirm` repeats the target's Space id from the
+  hosts file. Each use is an outward action and needs the owner's yes at that time (ingestion §22.2).
+- **The credential:** `LAKEHOUSE_HF_DEPLOY_TOKEN` from the workstation's credentials file, with Write on the two Space
+  repos. The deploy passes it as `token=` to every Space call, so neither an `HF_TOKEN` in the environment nor the
+  cached login is used. A confinement test, like the one of the jobs token (`deploy.md:111`), proves that only the
+  deploy module reads it. The schedule calls of `hf-job` go through the existing jobs seam with
+  `LAKEHOUSE_HF_JOBS_TOKEN`.
+- **The stage** comes from `git archive <commit> -- v2` (§12.3 step 1) in the Space repo layouts of `deploy.md`
+  ("Hugging Face Space"; "Job image and scheduled job": the job image also takes `tests/` and `scripts/`, and keeps
+  its README so that HF does not report `CONFIG_ERROR`), plus `BUILD.json`. A member name must be parts of the
+  characters `A-Z a-z 0-9 . _ @ + = , -`, none empty, none ending in a dot and none named like a Windows device (`CON`,
+  `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`, alone or before a dot), and each write must resolve inside the
+  stage; else the deploy stops before any upload (owner decision O14: a backslash, a colon, a space or a trailing dot
+  passed the POSIX check but meant another path to a Windows write, and a write to a device name reaches the device;
+  review R19-C01). The upload is
+  `upload_folder(..., delete_patterns=["**"])`. It never sets or reads a Space variable or secret value; they persist
+  across uploads.
+- **The job image's part-tree window** (`deploy.md:240-245`): `hf-job` records the lake's `CURRENT` seq (the restore
+  point of `deploy.md` "Rollback of this release", read with the workstation's `HF_TOKEN`); refuses while a job runs;
+  suspends the scheduled job; uploads; starts to poll only after the upload call returns; and accepts the image when
+  the Space reports `RUNTIME_ERROR` with the message "no lake root configured" (`CONFIG_ERROR`, `BUILD_ERROR` or a
+  traceback is a failure). Then it resumes the job if it was enabled before. After a failure it leaves the job
+  suspended and says so; `doctor --hf` check 2 shows it.
+- **The ops Space:** the deploy waits until the Space reports `RUNNING`.
+- **Rollback:** each `BUILD.json` records the build that it replaced (`previous`: commit and `v2` tree hash).
+  `--rollback` deploys that commit. It never uses the Space repo's previous revision, which can be a part-tree commit.
+  The first deploy of a Space with this command finds no earlier `BUILD.json`, so its `previous` is empty and
+  `--rollback` says so and stops: that is the HF rollback floor.
+- A job that runs keeps its image; the next scheduled job uses the new one.
+- After a deploy, `doctor --hf` runs.
+
+### 12.6 The deploy's lease [call]
+
+- A local deploy takes the lease through the generation chain of `Lease.acquire` (`storage/lease.py:415-458`), with the
+  same refusal rule as a run, in a deploy form:
+  - its run id is `deploy-` followed by an id of the form that `new_run_id` gives today, for example
+    `deploy-20261201T080013Z-5965e2e7`: no colon, so it is valid under `_RUN_ID` (`storage/lease.py:101`); its holder id is
+    `deploy@<host>:<pid>`; its generation object records `kind: "deploy"` (a new field with the default `"run"`, so
+    the generation objects of today read as runs);
+  - when it is refused, it writes no skip record (a refused run writes one, `storage/lease.py:427-429,443-445,
+    452-454`); the deploy reports the blocking run itself, so no `ops_runs` row appears for it;
+  - when it wins, it stores the run anchor and the acquisition marker as a run does (T3 spec D5,
+    `storage/lease.py:454`); a deploy writes no lake object in its interval, so its anchor protects nothing more, and
+    the next sweep removes it;
+  - it sends the heartbeat of a run, and it releases the lease at the end of §12.3 step 4.
+- A run that is refused while a deploy holds the lease writes its skip record as today, with the deploy's run id as
+  `blocking_run_id`; the Runs page and `status` show "skipped: a deploy held the lease".
+- `status` and `doctor` check 10 show a generation of kind `deploy` as a deploy, never as a run. `unended_run_states`
+  is asked only about run ids from progress objects (`services/runs.py:192`) and from open card rows
+  (`services/workflows.py:602-608`); a deploy writes neither, so it never shows as an unended run.
+- On an HF lake (a lease ledger, `storage/lease.py:418-420`) the deploy form is not used: an HF deploy takes no lake
+  lease (§12.5).
+
+## 13. Documents, agent pointers and the move out of Claude memory (G8)
+
+### 13.1 The test suite stops depending on the operator's machine [call]
+
+- **The in-process CLI form** never loads a credentials file (§4.4).
+- **Each test gets only the secrets that it declares.** An autouse fixture of the root `conftest.py` gives every test
+  an environment that holds exactly the registry names that the test declares (below), and points
+  `LAKEHOUSE_CREDENTIALS_FILE` at an empty credentials file in the session's temporary folder, so no subprocess that
+  the test starts can load the operator's file. A test with no opt-in marker (`live`, `hf`, `hf_job`, `hf_space`,
+  `bench`, `heavy`, `install`) declares none, so the default tier is sealed. The encrypted tests set their own key, as
+  today.
+- **Where a declared secret comes from.** In an HF Job, from the platform's environment. On a local machine, a session
+  fixture reads the operator's credentials file once (the loader of §4.1, in-process) into a private map, not into
+  the environment; a test gets only its declared names from it, for the length of the test.
+- **No silent skip.** Each opt-in test names the secrets it needs with a marker, each required or optional. A required
+  secret that is missing fails the test with the secret's name; it never skips. Today's skips for a missing token
+  (`tests/live/test_pining_live.py:55-57`) become such failures. An optional secret (a `GITHUB_TOKEN` that only raises
+  a rate limit) may be absent.
+- **Named tests:** `test_the_suite_never_reads_the_default_credentials_file` puts a key-bearing credentials file at the
+  default path of a fake home folder, runs an in-process CLI call and a subprocess CLI call in the default tier, and
+  asserts that neither process got the key. `test_an_opt_in_test_gets_its_secrets_and_fails_without_them` runs an
+  opt-in test with a fixture credentials file that holds a fake token (the test sees it) and without it (the test
+  fails, and does not skip). `test_a_test_sees_only_the_secrets_it_declares` gives a fixture file with two fake
+  secrets to a test that declares one, and asserts that the other is absent from its environment.
+- The new marker `install` (§16) joins the CI exclusion: `-m "not live and not hf and not bench and not install"`
+  (`.github/workflows/v2-ci.yml:57`).
+
+### 13.2 Documents and pointers
+
+- `deploy.md`: the Mac and laptop sections become the command path: `init`, credentials file, `schedule install`,
+  `service install`, `deploy`, `doctor`. Each manual step that only the owner can do (writing the credentials file,
+  the `sudo` commands, the HF web-interface steps) is a named step with its command and the `doctor` check that proves
+  it. The paragraph "Scheduled runs (launchd / systemd / Task Scheduler)" of "Encryption key at rest"
+  (`deploy.md:624-636`) is replaced by the owner's decision: the credentials file, off the lake's volume where one
+  exists, with the S1-IMPL-18 residual. `deploy.md:163` names the credentials file instead of `lakehouse.env`. The HF
+  sections name `deploy hf-space` and `deploy hf-job` and the deploy token.
+- `troubleshooting.md`: one entry per `doctor` check id, with the fix; the restart after a change of a secret.
+- `v2/README.md`: an install path for a fresh clone (laptop, public modules, no secrets), which ends with `doctor`.
+- `v2/AGENTS.md`: operate and check an install through `lakehouse doctor`, `status` and `deploy`, never by hand; a
+  secret name lives in the registry; the default test tier is sealed from secrets, and an opt-in test names its
+  secrets.
+- A new ADR-021, "Local install operations": the credentials file, the start function and the process wrapper; why a
+  file and not the macOS keychain, systemd `LoadCredential=` or Windows Credential Manager (one mechanism on three OSes;
+  no dependence on a login session; the owner's threat model of one user and local access only; the residual
+  S1-IMPL-18 stays accepted and documented); why the wrapper and not an in-process pump; the failure record; the
+  install manifest; release folders, the hold file, the switch under the lease, the rollback contract and floor; and
+  why the command line and not an MCP server.
+
+### 13.3 TODO V2-3: the dead compute setting goes [owner O5]
+
+- Remove `ComputeConfig.check_every_frames` (`config/model.py:200`) and `ComputeControl.check_every`
+  (`compute/control.py:46,81,92`), their tests, the row of `deploy.md:377`, and the text of ADR-017 that names them.
+- `Settings` forbids unknown keys (`config/model.py:57`). So the config loader gets a list of retired keys, with this
+  one key in it: a loaded config that still holds a retired key loads, the key is dropped, and one warning names it.
+  `lakehouse config prune` saves the config without its retired keys; that is a change of a lake's configuration, so
+  it needs the owner's go on each lake. `doctor` checks 16 (local) and 6 (HF) warn until it is done.
+- **Rollback order:** any order is safe. The older release fills the default (500) when the key is gone, and the new
+  release drops the key when it is present. `deploy.md` states this.
+- `compute/control.py` is in the code digest of every compute step, so this change recomputes every match on each lake
+  at its first deploy of this cycle's code. On the Mac and on HF that recompute happens anyway (§14.3), so V2-3 adds
+  none [owner O5]. TODO.md loses the V2-3 row in the cycle commit.
+
+### 13.4 The move out of Claude memory, and the host details
+
+- The facts that now live only in Claude memory move into the repo: the Mac layout (the install manifest and
+  `deploy.md`), the run-state reads (now `status`), the CRLF archive trap and the per-file hash check (now `deploy`),
+  the `uv run` venv sync trap (commands call the release's interpreter), the one-local-account rule (`doctor` check 14),
+  the `unset` of the key before the tests (now §13.1), the HF deploy steps (now `deploy hf-space` and `hf-job`), and the
+  LAN sign-in rules (already in `deploy.md`).
+- **The 12 places of the Mac's address** (§3.5): the five lines of `deploy.md` take placeholders and point to the hosts
+  file; `test_socket.py:22-23` uses a documentation-range address (RFC 5737, for example `192.0.2.10`); the four dated
+  plans keep their text, because a plan is a record of its time. Git history is out of scope.
+
+## 14. The Mac Mini: migration and acceptance (G9)
+
+### 14.1 One-time migration (owner steps marked)
+
+1. **Owner:** create the Mac's credentials file at the default path on the internal disk from the secret lines of
+   `/Volumes/Development/lakehouse/env.sh`, `chmod 600` it, and delete those lines from `env.sh`. The session never
+   reads or moves a secret (`deploy.md` "Secrets are owner-only").
+2. **Owner:** convert `D:\Development\lakehouse.env` into the workstation's credentials file: remove
+   `LAKEHOUSE_HF_SCHEDULED_JOB_ID` (it goes to the hosts file), add `LAKEHOUSE_HF_DEPLOY_TOKEN` (a token with Write on
+   the two Space repos), and move the file to the default path, or keep its path and set `LAKEHOUSE_CREDENTIALS_FILE`
+   to it in the workstation's user environment.
+3. Session, with the owner's go: write the hosts file on the workstation, and the install manifest of the existing
+   Mac lake (§9). The Mac uses system mode for the schedule and the service (ingestion §22.3).
+4. Session, with the owner's go: the first `lakehouse deploy` of the cycle's commit into the release layout. The old
+   `v2/` folder stays until the owner approves its removal.
+5. **Owner:** run the printed `sudo` commands for the schedule and the service.
+6. Session, with the owner's go: `lakehouse config prune` on the Mac lake (§13.3).
+7. `lakehouse doctor` on the Mac: no failed check.
+
+### 14.2 Acceptance
+
+On the real Mac lake:
+- A Run-button run from the service ends ok and shows on the Runs page.
+- The nightly run at 03:00 (Mac local time) ends ok, or ends ok with deferred matches (§14.3). The Settings page shows
+  "Last result: ok".
+- After `kill -9` of the web process, the wrapper restarts it; after `kill -9` of the wrapper, launchd restarts it and
+  no orphan web process remains; the operator stays signed in.
+- `lakehouse service restart` works without `sudo` on the system-mode service, and so does the switch step of a deploy
+  (§12.3 step 4).
+
+On a throwaway install root on the Mac (the `install` tier): two releases built from the cycle's commit, one with a
+marker file; `deploy`, `deploy --rollback` and a second `deploy` each end with `doctor` clean. The real Mac has one
+release of this cycle, the rollback floor, so its rollback round trip waits for the next cycle's release.
+
+On HF, with the owner's yes at that time: `deploy hf-space` and `deploy hf-job` of the cycle's commit, `config prune`
+on the HF lake, and `doctor --hf` clean. If the owner declines at that time, the record says that the HF deploy
+commands are proved by their tests only.
+
+### 14.3 Consequence: the first deploy recomputes each lake [owner O3]
+
+- The Mac environment has `pyarrow 26.0.0`; `main`'s `v2/uv.lock` has `26.0.1` (Dependabot #672). `pyarrow` is in the
+  input key of the compute steps (`compute/input_key.py:184-193`). The code digest of the Mac's unrecorded 0.2.0 tree
+  can differ from this cycle's code too, and §13.3 changes `compute/control.py`. So the first deploy makes every
+  compute step run every match again on the Mac lake: about 10 hours (TODO V2-3), spread over nightly runs by the
+  compute budget, which defers and resumes. This is the designed behaviour, and a full exercise of the unattended
+  nightly.
+- The HF job image predates `pyarrow 26.0.1` too. So the HF lake recomputes at its next image deploy, in this cycle
+  when the owner approves it (§14.2), spread over nightly jobs by the compute budget.
+
+## 15. Owner decisions
+
+**Made (2026-12-01):** the 264 capped matches; a first-class install like HF; one user, local only; no guessing, for
+people and sessions; the command line and not an MCP server; the credentials file in the home folder on the internal
+disk; the seven items of the Mac picture; `doctor` covers HF; HF setup from a fresh account is a later cycle; and the
+question dialog:
+- **O1.** An HF code-deploy command in this cycle: "Yes, in this cycle (Recommended)" (§12.5).
+- **O2.** A credentials file on the lake's volume: "Warning (Recommended)" (§4.2).
+- **O3.** The recompute of each lake at its first deploy: "Accept the recompute (Recommended)" (§14.3).
+- **O4.** The credentials file as a second exception to ingestion §22.3: "Approve the exception (Recommended)". The
+  first exception, the system task's files in `/Library/LaunchDaemons/`, now holds the schedule's plist and `.cron`
+  side file and the service's plist.
+- **O5.** TODO V2-3 in this cycle: "Yes, include V2-3 (Recommended)" (§13.3).
+
+**Made during execution (2026-12-02):**
+- **O6.** On Windows the wrapper restarts the web process in place after a hold (§8).
+- **O7.** The macOS OS tests run from a throwaway copy on the Mac's internal disk, because a LaunchAgent on
+  `/Volumes/Development` fails with EX_CONFIG (78). The plan's ledger (Task 17) records it.
+- **O8.** A watchdog trigger on Windows starts a dead wrapper again, on the condition that no console window opens
+  (§8).
+- **O9.** `relocate` keeps the install manifest in step (§9).
+- **O10 (2026-12-03).** The Windows check of the credentials file allows OWNER RIGHTS (SID S-1-3-4), the file's
+  owner (§4.2). The first Windows CI run of the cycle failed 38 tests because the GitHub runner adds that entry.
+- **O11 (2026-12-03).** The Windows check compares SIDs from the file's security descriptor, not display names, and
+  its printed fix names SIDs (§4.2; review A18, which reopened A06).
+- **O12 (2026-12-03).** The four findings of the automated security review of PR #676 are fixed in this cycle: the
+  Windows owner check; parse errors that never echo text that is not a registry name; no tool by a bare name (the
+  user's SID from the token, `icacls` and `schtasks` by absolute path); and root steps that install a staged file only
+  from a checked copy (§4.2, §7).
+- **O13 (2026-12-03).** Two more findings of that review are fixed: the credentials file is checked and read through
+  one open of it (§4.2); and `init` finds its tools only in the absolute PATH folders and names them in its JSON line
+  (§9). The review said that a tool planted in the current folder would be recorded. That was wrong: `init` already
+  refused the relative path that the current folder gave, so the fix removes a misleading stop, not a recorded tool.
+- **O14 (2026-12-03).** A further finding of that review is fixed: the HF deploy wrote the stage from the archive with
+  a POSIX check of each member name, so on a Windows workstation a name with a backslash could write outside the stage
+  (§12.5). The stage now takes only names of a fixed character set and checks that each write stays inside it.
+
+**Open:** none.
+
+## 16. Verification
+
+- **Unit (CI, three OSes):**
+  - the credentials parser and its checks, each error watched failing first (unknown name, bad mode, symlink, other
+    owner, whitespace, explicitly named missing file, equal-value conflict with its fix text);
+  - the registry and its guard; `check_env` refusing `HF_LAKE_TEST`; the deploy-token confinement;
+  - the start function in a real process and not under injected `deps`;
+  - the task environment function: the CLI and the web composition give the same result; the credentials path is named
+    exactly when the install has a file;
+  - the rendered task and service definitions and side files per backend (launchd `KeepAlive`
+    `{SuccessfulExit = false}`, systemd `Restart=on-failure`, Windows `PT0S`); drift detection;
+  - the process wrapper: masking of a C-level write and of a child's write, the log's size bound in one long-lived
+    process, a log write that fails while the child keeps writing (no block, the lost-byte count), the full drain at
+    the child's exit, the start from the resolved release, the removal of the names it loaded from the file, the
+    keep-alive restart and its backoff, the hold file and its acknowledgement, the acknowledgement timeout and the
+    skip when no service runs, the log opened before the credentials load (a credentials error lands in the task log),
+    the re-read of the credentials file before each start, and the import guard with no `lakehouse` import after the
+    child starts;
+  - the failure record and its fold; the `lakehouse.run` error fields; the Run button's command and environment;
+  - the manifest guard; each `doctor` check against a fixture install with a failing and a passing case; `status`
+    against a fixture lake;
+  - the deploy against a local folder: the hash check, the hold, the lease refusal at the switch with the restart on
+    the old release, the skip of a run that starts while the deploy holds the lease, the link switch, the rollback
+    floor;
+  - the deploy form of the lease (§12.6): a refused deploy leaves no skip record and no `ops_runs` row; a deploy that
+    wins leaves a generation of kind `deploy` that `status` shows as a deploy; a run refused during a deploy names the
+    deploy as its blocker; the anchor intervals of the runs before and after a deploy generation stay as they are;
+  - the HF deploy against a fake API: the confirmation refusal, the stage, the explicit token, the suspend and resume
+    around the job-image upload, the acceptance of `RUNTIME_ERROR` with "no lake root configured" only, the rollback to
+    `previous`, and the stop of `--rollback` when `previous` is empty;
+  - the retired-key load, warning and prune;
+  - the three named tests of §13.1.
+- **OS (CI, markers `macos`/`linux`/`windows`):** `service install/status/uninstall/restart` under a test label, as
+  `tests/os/test_schedule_macos.py` does for the schedule; per backend, a kill of the web process (the wrapper
+  restarts it), a kill of the wrapper (the OS manager restarts it, and no orphan remains), no restart after a normal
+  stop, each within a stated time (the plan sets it); the service definition has no run-time limit.
+- **HF (`hf_job` tier, test buckets):** `test_a_run_that_fails_before_its_catalog_leaves_a_failure_record`. The plan
+  names which other HF tests re-run, because the run path changes.
+- **Install tier (new marker `install`, on a real local install, outside CI):** `doctor` is clean; the preflight with
+  the task's environment passes; a button-style run and a forced failure on a throwaway lake that the test creates and
+  removes, with the failure record shown and folded; the deploy and rollback round trip on a throwaway install root
+  (§14.2). The tier never writes to the real lake.
+- **Gates:** ruff, format, import-linter, pyright, the full v2 suite on the Mac, and the HF tiers that the plan names.
+- **Acceptance:** §14.2.
+
+## 17. Author's calls that the review should test
+
+1. Every v2 entry point runs one start function, in a real process only (§4.4).
+2. The strict file format, the unknown-name error, and the error for an explicitly named missing file (§4.1).
+3. The equal-value rule with the fix in its text, and the wrapper that passes on no name it loaded from the file
+   (§4.2, §4.4, §4.5).
+4. The failure record beside the skip record, folded by the next run, with bounded listings and no storage bound
+   (§6.2).
+5. Printed privileged commands, side files included, for installs only; no `sudo` for a restart or a deploy (§7, §8).
+6. `service` for all three OS backends, with the wrapper's restart on every backend and the OS manager as the backstop
+   (§8).
+7. Release folders with a `current` link, children started from the resolved release, and the switch under the lease
+   with the web process held (§5, §12.2, §12.3).
+8. `doctor` does not roll back by itself after a failed deploy check (§12.3).
+9. The default credentials path ignores `LAKEHOUSE_CONFIG_DIR`; a task names the absolute path when the install has a
+   file (§4.1, §7).
+10. The out-of-process wrapper `lakehouse.mask` with `--log`, `--keep-alive` and `--hold-file`, instead of an
+    in-process pump (§5).
+11. The retired-key list and `config prune` for V2-3, with "any order is safe" for rollback (§13.3).
+12. The HF deploy with its own token, the typed confirmation, the suspended schedule around the job-image upload, and
+    the rollback to `previous` (§12.5).
+13. Each test sees only the secrets that it declares: the default tier none; an opt-in test fails, and does not skip,
+    without a required secret (§13.1).
+14. The deploy form of the lease: no skip record when refused, a generation of kind `deploy`, the anchor and the marker
+    kept (§12.6).
+15. The wrapper imports everything at its start, so its own code never changes release (§5).
+16. The `v2` version rises to 0.3.0 (new commands).
+
+## 18. Definition of done
+
+Every goal G1 to G11 holds with evidence: the tests of §16 green, `doctor` clean on the Mac, the acceptance of §14.2
+seen and recorded, the documents of §13 written, and the owner's decisions of §15 recorded here.
+
+## 19. Dispositions of the findings
+
+### 19.1 Round 1
+
+Reports: `D:\Development\_reviews\2026-12-01-v2-local-install-spec-A.md` (REQUEST CHANGES: 1 BLOCKING, 6 SHOULD FIX,
+10 CONSIDER) and `...-spec-B.md` (APPROVE WITH CHANGES: 6 SHOULD FIX, 7 CONSIDER). The author checked the evidence of
+each finding in the code before the answer. A and B disagree on nothing of substance. They rate V2-3 differently
+(A BLOCKING, B SHOULD FIX); both ask the owner, and the owner decided it (O5). Both round-2 reports confirm every
+round-1 finding resolved.
+
+| Finding | Answer |
+|---|---|
+| A-01 / B LI-B04 — V2-3 deferred without an owner tag | Owner decision O5: V2-3 joins the cycle (§13.3), with the retired-key load, `config prune` and the rollback order. V2-1 and V2-2 carry their earlier owner tags (§2). |
+| A-02 / B LI-B03 — the existing secrets template and the owner's workstation file | One secrets file per machine, one template: `credentials.example` replaces `lakehouse.env.example`; `HF_LAKE_TEST` joins the registry; the job id goes to the hosts file; `deploy.md:163` and `check_hf_token.py` change; owner step 14.1-2 (§4.1, §4.3, §4.4, §13.2). |
+| A-03 / B LI-B01 — the test suite and the default credentials path | The start function runs in a real process only; the default tier is sealed; named tests (§4.4, §13.1; refined in round 3 for the opt-in tiers). |
+| A-04 / B LI-B02 — the lease window of the deploy | The switch runs under the lake's lease with the web process held; a live run stops the deploy at the switch; a run that starts meanwhile is skipped with a record (§12.3; refined in round 3). |
+| A-05 — the level of the task log and its masking | Round 2 chose an in-process pump; round 3 replaces it with the out-of-process wrapper (§5, §19.2 A-08). |
+| A-06 — no restart proof for G4 | A kill-and-restart test per backend; `PT0S` on Windows; `KeepAlive` `{SuccessfulExit = false}`; round 3 adds the wrapper's own restart on every backend (§8, §16). |
+| A-07 / B C28 — the 12 places of the address | All 12 listed; `deploy.md` and the test change; the dated plans stay; history out of scope; `deploy` names the fix when the hosts entry is missing (§3.5, §12.1, §13.4). |
+| B LI-B05 — the service's task log has no bound | Rotation on each write, in the wrapper (§5). |
+| B LI-B06 / A C-05 — a changed secret and the Run button | The Run button's wrapper gets no registry names from the web process; the behaviour per process kind; `doctor` check 15; the error names the fix (§4.2, §4.5, §6.3). |
+| A C-01 — the `.cron` side file | In the printed commands, the drift check and the O4 wording (§7, §15). |
+| A C-02 — the rollback contract | Stated, with the rollback floor (§12.2). |
+| A C-03 — "whole tree" and the tree hash | `git archive <commit> -- v2`; the release is named by `<commit>:v2` (§12.2, §12.3). |
+| A C-04 — an explicitly named missing file | An error (§4.1); a task names the file only when the install has one (§7, round 3). |
+| A C-06 — the log folder | `<install root>/logs/` on `Development`; a missing volume is covered by the exit code and `doctor` check 3 (§5). |
+| A C-07 / B C27 — `deploy.md` prefers the keychain | Replaced by the owner's decision; ADR-021 records why (§13.2). |
+| A C-08 — the pining fallback | §3.3 says the run falls back to the public token (`pining.py:150`). |
+| A C-09 — no HF test for the failure record | Named in the `hf_job` tier (§16). |
+| A C-10 — the source of the §4.4 quote | The header says that `[owner]` quotes in §4 to §12 come from the approved outline. |
+| B C22 — `lakehouse.schedule.windows` | Named as an entry point (§4.4). |
+| B C23 — the `install` marker in CI | The CI expression excludes it (§13.1). |
+| B C24 — the preflight writes to the real task log | The preflight child runs without the wrapper, so its output returns to `doctor` (§10.4). |
+| B C25 — the cause of the recompute | §14.3 names the code digest too. |
+| B C26 — unbounded failure records | No storage bound, bounded listings with counts, `doctor` check 12 (§6.2). |
+| Both, "could not verify": `HOME` of a system daemon | A task names the absolute credentials path when the install has a file (§7). |
+
+### 19.2 Round 2
+
+Reports: `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r2-A.md` (REQUEST CHANGES: 5 new SHOULD FIX, no
+BLOCKING) and `...-spec-r2-B.md` (APPROVE WITH CHANGES: 1 new SHOULD FIX, 5 CONSIDER). The author checked each new
+claim: `deploy.md:110,195,202-211,240-245`, `runs/dbt.py:136-143`, the opt-in tests' token reads. A and B overlap on
+the opt-in tiers (A-09 = LI-B07), on the wrapper's failure behaviour (A-08, B C31) and on the deploy lease's
+identity (A C-12 = B C33). They disagree on nothing.
+
+| Finding | Answer |
+|---|---|
+| A-08 / B C31 — the in-process pump: GIL deadlock, no drain at exit, no failure behaviour | Replaced by the out-of-process wrapper `lakehouse.mask` with `--log`: no shared GIL, a full drain after the child exits, the child's pre-start errors kept, a log write error never blocks the child (§5). |
+| A-09 / B LI-B07 — the sealed suite starves the opt-in tiers | The seal applies to the default tier only; the opt-in tiers load the operator's credentials file once or use the platform's secrets; a required secret that is missing fails the test, never skips; named test (§13.1). |
+| A-10 — an always-named credentials path breaks a no-secret laptop | A task names the path only when the install has a credentials file; a file added later makes the task `stale` (§7). |
+| A-11 — a system-mode service cannot be stopped and started without root | The hold file: the wrapper stops the web process and re-executes from `current` when the file is gone; `service restart` and the deploy need no `sudo`; proved on the Mac (§8, §12.3, §14.2). |
+| A-12 — the HF deploy credential, the part-tree window, the rollback revision | A new registry secret `LAKEHOUSE_HF_DEPLOY_TOKEN`, passed as `token=` and confined; `hf-job` suspends the schedule around the upload, accepts only "no lake root configured", records the restore point; rollback to `BUILD.json`'s `previous` (§4.3, §12.5). |
+| A C-11 — dbt is in-process | §3.5 and §5 say so. |
+| A C-12 / B C33 — the deploy lease's identity | Holder `deploy@<host>`, the run's heartbeat; `status` and `doctor` check 10 show it; not a run, so not in the run list; a dead deploy's lease expires by the normal rule; `doctor` check 17 names a hold file left behind (§10.2, §11, §12.3). |
+| A C-13 — the registry, not the guard, is the complete list | §4.3 says so. |
+| A, outside the round — no rollback after the first deploy | The rollback floor; the round trip runs on a throwaway install root; the real Mac's round trip waits for the next release (§12.2, §14.2). |
+| B C29 — a run that starts just before the switch | The wrapper starts every child from the resolved release, so no process changes release (§5, §12.3). |
+| B C30 — a refused switch leaves the service down | The deploy removes the hold file, so the web process starts again on the old release (§12.3). |
+| B C32 — the supervisor and the equal-value rule | The wrapper passes on no name that it loaded from the file (§4.4); the separate Windows supervisor is gone, because the wrapper restarts the web process on every backend (§8). |
+
+### 19.3 Round 3
+
+Reports: `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r3-A.md` (APPROVE: A-08 to A-12 resolved, 6 optional
+CONSIDER) and `...-spec-r3-B.md` (APPROVE WITH CHANGES: LI-B07 resolved, 1 new SHOULD FIX, 1 CONSIDER). The author
+checked LI-B08 against `storage/lease.py:96-110,405-458` and the anchor rules (`storage/lease.py:17-31,264`). A and B
+disagree on nothing. The author applied every CONSIDER, because each one makes a stated rule exact.
+
+| Finding | Answer |
+|---|---|
+| B LI-B08 — the deploy through `Lease.acquire` shows as a run | The deploy form of the lease: a run id `deploy-<UTC time>-<random>`, the generation's `kind: "deploy"`, no skip record when refused, the anchor and the marker kept; `status` and `doctor` show it as a deploy; a run refused during a deploy names it; tests named (§12.6, §16). |
+| B C34 — the wrapper itself runs through `current` | The wrapper imports everything at its start; a guard and a runtime test (§5). |
+| A C-14 — the Windows hold release depends on the Task Scheduler restart | Named in the stop-and-ask clause of §8. |
+| A C-15 — a credentials error of the wrapper lands in the native file | The wrapper opens its log first (§5). |
+| A C-16 — no timeout for the hold acknowledgement; no service running | A timeout that removes the hold file and stops; no hold when no service runs (§8, §12.3). |
+| A C-17 — the first HF deploy has no `previous` | The HF rollback floor (§12.5). |
+| A C-18 — the opt-in fixture exposes the whole file | Each test gets only the secrets that it declares; the file goes into a private map, not the environment; named test (§13.1). |
+| A C-19 — does the wrapper re-read the file at an automatic restart | Yes: before each start of the web process (§8). |
+
+### 19.4 Round 4
+
+Reports: `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r4-A.md` (APPROVE, 3 optional CONSIDER) and
+`...-spec-r4-B.md` (APPROVE, one note). The author applied all four; none changes the design.
+
+| Finding | Answer |
+|---|---|
+| B's note — the deploy's run id is valid only without a colon | The form of `new_run_id`, with an example (§12.6). |
+| A C-20 — the callers of `unended_run_states` | §12.6 names them: progress objects and open card rows. |
+| A C-21 — §4.4 and §5 give two orders | §4.4 gives the wrapper's extra step (open the log) between the first two. |
+| A C-22 — the runtime test covers only `lakehouse` modules | It covers every module from the release's virtual environment (§5). |

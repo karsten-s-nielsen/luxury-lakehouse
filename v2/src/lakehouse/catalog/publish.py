@@ -86,7 +86,8 @@ def check_roots(roots: RootMap, recorded: dict[str, str]) -> None:
         raise RootMismatchError(
             f"the resolved roots (lake={resolved['lake']}, restricted={resolved['restricted']}) differ from the "
             f"roots the catalog recorded (lake={recorded.get('lake')}, restricted={recorded.get('restricted')}); "
-            "use the roots of this lake, or run lakehouse relocate"
+            "use the roots of this lake, or, after a move, run lakehouse relocate --from <the old lake root> --to <the "
+            "new lake root> (deploy.md: Move a lake)"
         )
 
 

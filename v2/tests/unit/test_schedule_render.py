@@ -4,6 +4,7 @@ The real installs on each OS are `tests/os/test_schedule_*.py`."""
 from __future__ import annotations
 
 import plistlib
+import shlex
 import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -14,7 +15,15 @@ import pytest
 from defusedxml import ElementTree
 
 from lakehouse.limits import OPEN_FILES_TARGET
-from lakehouse.schedule.base import STOP_GRACE_SECONDS, TASK_NAME, backend_for_host, check_env, next_run, parse_cron
+from lakehouse.schedule.base import (
+    STOP_GRACE_SECONDS,
+    TASK_NAME,
+    backend_for_host,
+    check_env,
+    command_line,
+    next_run,
+    parse_cron,
+)
 from lakehouse.schedule.cron import CronBackend, render_cron_file, render_cron_line
 from lakehouse.schedule.hf_jobs import HfJobsSchedule
 from lakehouse.schedule.launchd import LaunchdBackend, render_plist
@@ -446,3 +455,49 @@ def test_hf_status_refusal_is_an_http_status_error() -> None:
     with pytest.raises(HttpStatusError) as raised:
         HfJobsSchedule(Forbidden(), "sched-1").status()  # type: ignore[arg-type]
     assert raised.value.status == 403
+
+
+# --- the wrapper command and the native log (local-install spec §5, §7; plan Task 8) --------------------------------
+
+WRAPPED = [
+    "/inst/current/.venv/bin/python",
+    "-m",
+    "lakehouse.mask",
+    "--log",
+    "/inst/logs/schedule.log",
+    "--",
+    "python",
+    "-m",
+    "lakehouse.cli",
+    "run",
+    "--trigger",
+    "schedule",
+]
+WRAP_CRON = "0 3 * * *"
+
+
+def test_each_backend_renders_the_wrapper_command(tmp_path: Path) -> None:
+    plist = LaunchdBackend(command=WRAPPED, home=tmp_path).render(WRAP_CRON, system=False, env=ENV)
+    assert plistlib.loads(plist[f"{TASK_NAME}.plist"])["ProgramArguments"] == WRAPPED
+    units = SystemdBackend(command=WRAPPED, home=tmp_path).render(WRAP_CRON, system=False, env=ENV)
+    assert f"ExecStart={command_line(WRAPPED)}\n" in units[f"{TASK_NAME}.service"].decode("utf-8")
+    xml = WindowsBackend(command=WRAPPED, user=r"host\ops").render(WRAP_CRON, system=False, env=ENV)
+    task: Any = ElementTree.fromstring(xml[f"{TASK_NAME}.xml"])
+    assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=NS) == WRAPPED[0]
+    arguments = shlex.split(str(task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=NS)))
+    # the entry applies the variables, then runs the wrapper with its arguments: the wrapper sees the variables too
+    assert arguments[:3] == ["-m", "lakehouse.schedule.windows", "--env"]
+    assert arguments[arguments.index("--") :] == ["--", *WRAPPED[1:]]
+    line = CronBackend(command=WRAPPED).render(WRAP_CRON, system=False, env=ENV)["crontab"].decode("utf-8")
+    assert command_line(WRAPPED).replace("%", r"\%") in line
+
+
+def test_launchd_renders_the_side_file_and_the_native_log_keys(tmp_path: Path) -> None:
+    native = tmp_path / "logs" / f"{TASK_NAME}.native.log"
+    backend = LaunchdBackend(command=WRAPPED, home=tmp_path, native_log=native)
+    files = backend.render(WRAP_CRON, system=True, env=ENV, run_as="ops")
+    assert list(files) == [f"{TASK_NAME}.plist", f"{TASK_NAME}.cron"]
+    plist = plistlib.loads(files[f"{TASK_NAME}.plist"])
+    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(native)
+    assert plist["EnvironmentVariables"]["LAKEHOUSE_NATIVE_LOG"] == str(native)
+    assert files[f"{TASK_NAME}.cron"] == f"{WRAP_CRON}\n".encode()

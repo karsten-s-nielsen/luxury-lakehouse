@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, Protocol, get_args
@@ -90,6 +91,7 @@ AttributeName = Literal[
     "lakehouse.backend",
     "lakehouse.library_versions",
     "lakehouse.error_type",
+    "lakehouse.error",
     "lakehouse.code_digest",
     "lakehouse.platform_source",
 ]
@@ -140,6 +142,7 @@ __all__ = [
     "held_log_lines",
     "hex_ids",
     "install_providers",
+    "last_ok_step",
     "meter",
     "record_skipped",
     "record_span",
@@ -404,6 +407,22 @@ class Step:
         self._span.set_status(StatusCode.ERROR)
 
 
+#: The name of the last step span (one with a log line) that ended ok in this context: a failure record's stage
+#: (local-install spec §6.2). `last_ok_step` scopes it to one run.
+_LAST_OK_STEP: ContextVar[str | None] = ContextVar("lakehouse_last_ok_step", default=None)
+
+
+@contextmanager
+def last_ok_step() -> Generator[Callable[[], str | None], None, None]:
+    """Follow the step spans of one run: it gives a function that names the last step span that ended ok in this
+    context since the block began, or gives None before the first one."""
+    token = _LAST_OK_STEP.set(None)
+    try:
+        yield _LAST_OK_STEP.get
+    finally:
+        _LAST_OK_STEP.reset(token)
+
+
 @contextmanager
 def _span(
     name: SpanName, attributes: Mapping[AttributeName, AttributeValue] | None, log: logging.Logger | None
@@ -423,7 +442,11 @@ def _span(
                 span.set_attributes(step.attributes)
                 span.set_attribute("lakehouse.state", "failed" if step.failed else "ok")
                 status = "error" if step.failed else "ok"
+                if log is not None and not step.failed:
+                    _LAST_OK_STEP.set(name)
             except BaseException:
+                # what the step learnt before it raised (the run span: the error, spec §6.1) stays on its span
+                span.set_attributes(step.attributes)
                 span.set_attribute("lakehouse.state", "failed")
                 raise
     finally:

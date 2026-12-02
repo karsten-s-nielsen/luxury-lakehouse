@@ -118,6 +118,10 @@ class TaskRow:
     flavour: str | None
     cost_usd: float | None
     cost_error: str | None
+    #: The class name of the error that ended the step, and (the run span) its masked message (local-install spec
+    #: §6.1). The defaults keep the observability objects of older runs readable.
+    error_type: str | None = None
+    error: str | None = None
 
 
 def row_visibility(module_id: str | None, match_private: bool | None) -> str | None:

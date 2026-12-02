@@ -43,6 +43,9 @@ class _Runs:
     def history(self, limit: int = 500) -> list[RunSummary]:
         return [RunSummary("r1", "schedule", "ok", _NOW, _NOW, RunCounts(), 0)]
 
+    def unfolded_failures(self) -> int:
+        return 0
+
     def task_rows(self, run_id: str) -> list[Any]:
         return []
 

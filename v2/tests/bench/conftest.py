@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 import pytest
+from secretseal import declared_value
 
 from lakehouse.config.model import MatchClause, ModuleConfig
 from lakehouse.net.http import HttpClient
@@ -54,7 +55,7 @@ def bench_files(bench_cache: Path) -> dict[str, dict[str, str]]:
             MemoryCache(),
         ),
         "skillcorner": SkillCornerPublicAdapter(
-            GitHubClient(http, os.environ.get("GITHUB_TOKEN")),
+            GitHubClient(http, declared_value("GITHUB_TOKEN")),  # optional; never os.environ (the seal, plan Task 3)
             ModuleConfig(module_id="skillcorner_public", active=True, filter=[MatchClause(match_ids=["1899585"])]),
             MemoryCache(),
         ),

@@ -43,7 +43,6 @@ class ComputeControl:
     now: Callable[[], datetime]
     stop: Callable[[], bool]
     on_written: Callable[[], None]
-    check_every: int
 
     def may_start_match(self) -> bool:
         """Whether the loop may start another match (not stopped, not past the soft deadline)."""
@@ -78,7 +77,6 @@ class ComputeControl:
             now=now,
             stop=stop,
             on_written=on_written,
-            check_every=config.check_every_frames,
         )
 
 
@@ -89,5 +87,4 @@ UNBOUNDED: Final = ComputeControl(
     now=datetime.now,
     stop=_never,
     on_written=_nothing,
-    check_every=500,
 )

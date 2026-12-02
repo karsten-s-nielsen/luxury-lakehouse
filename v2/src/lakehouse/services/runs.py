@@ -7,9 +7,10 @@ CLI run locally, or triggers the owner's HF scheduled job; a trigger that HF ref
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, Protocol
@@ -17,7 +18,10 @@ from typing import Any, Final, Literal, Protocol
 import duckdb
 
 from lakehouse.errors import HttpStatusError
+from lakehouse.install.taskenv import button_command, default_button_command, without_secrets
+from lakehouse.logging import get_logger
 from lakehouse.observability import DependencyView, LogRecord, TaskRow, dependency_view, read_logs, read_task_rows
+from lakehouse.runs.failures import count_failure_records, newest_failure_records
 from lakehouse.runs.history import read_table
 from lakehouse.runs.progress import PROGRESS_PREFIX, read_progress
 from lakehouse.runs.progress import Progress as RunProgress
@@ -26,9 +30,12 @@ from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.settings import TIMELINE_LIMIT
 from lakehouse.storage.base import Storage
 from lakehouse.storage.lease import SKIP_PREFIX, SkipRecord, unended_run_states
+from lakehouse.wrapper.child import CREATE_NO_WINDOW
+from lakehouse.wrapper.winjob import CREATE_BREAKAWAY_FROM_JOB
 
 __all__ = [
     "HfRunTrigger",
+    "HistoryTotals",
     "LocalRunTrigger",
     "Progress",
     "RunService",
@@ -42,6 +49,19 @@ _REFUSED: Final = "not started: a run is already active"
 
 
 @dataclass(frozen=True)
+class HistoryTotals:
+    """The count of each kind of run that the run history merges (local-install spec §11)."""
+
+    history: int  # the rows of `ops_runs`
+    failure_records: int  # runs that failed before their history row, which no run has folded yet (spec §6.2)
+    skip_records: int  # skipped runs, which no run has folded yet
+    unended: int  # runs with no end: running, or interrupted (their job was killed, or it crashed)
+
+
+_log = get_logger(__name__)
+
+
+@dataclass(frozen=True)
 class RunSummary:
     run_id: str
     trigger: Trigger
@@ -52,6 +72,9 @@ class RunSummary:
     ended_at: datetime | None
     counts: RunCounts
     error_count: int
+    #: Why the run failed or was skipped: the history row's reason, or the reason of a skip or failure record that no
+    #: run has folded yet (local-install spec §6.2). None for a run that needs none.
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,22 +104,28 @@ class _Triggerable(Protocol):
 
 
 class LocalRunTrigger:
-    """Starts `python -m lakehouse.cli run --trigger button` as a detached process; the run takes the lease itself."""
+    """Starts a Run-button run as a detached process under the process wrapper (local-install spec §6.3): `python -m
+    lakehouse.mask --log <logs>/button-runs.log -- python -m lakehouse.cli run --trigger button`. Its output is masked
+    and kept by the wrapper, never in this process's pipes, so a service restart never waits for it. Its environment
+    is this process's without any registry name, so the wrapper and the run load the credentials file themselves. The
+    run takes the lease itself."""
 
-    def __init__(self, *, command: Sequence[str] | None = None, popen: Callable[..., Any] = subprocess.Popen) -> None:
-        self._command = (
-            list(command)
-            if command is not None
-            else [
-                sys.executable,
-                "-m",
-                "lakehouse.cli",
-                "run",
-                "--trigger",
-                "button",
-            ]
-        )
+    def __init__(
+        self,
+        *,
+        command: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        popen: Callable[..., Any] = subprocess.Popen,
+    ) -> None:
+        source = os.environ if env is None else env
+        self._command = list(command) if command is not None else default_button_command(source)
+        self._env = without_secrets(source)
         self._popen = popen
+
+    @classmethod
+    def for_install(cls, env: Mapping[str, str], *, popen: Callable[..., Any] = subprocess.Popen) -> LocalRunTrigger:
+        """The trigger of this install: the manifest's wrapper command with the button log (`install.taskenv`)."""
+        return cls(command=button_command(env), env=env, popen=popen)
 
     def start(self) -> TriggerResult:
         options: dict[str, Any] = {
@@ -104,12 +133,23 @@ class LocalRunTrigger:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
+            "env": self._env,
         }
-        if sys.platform == "win32":
-            options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
+        if sys.platform != "win32":
             options["start_new_session"] = True
-        self._popen(self._command, **options)
+            self._popen(self._command, **options)
+            return TriggerResult(True, None, "started: the run shows here when it takes the lease")
+        # Windows: the run leaves the service's job object (the analog of a new session), so a restart of the web
+        # service never ends it; a job that refuses the breakaway keeps it inside, and the log line says so. It gets a
+        # console of its own without a window, never a detached start: the command's venv `python.exe` is a launcher,
+        # and a detached launcher has no console, so Windows would give the interpreter that it starts a console with
+        # a window, which takes the focus (owner decision O8; review LI-I01).
+        flags = CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            self._popen(self._command, **options, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB)
+        except PermissionError:
+            _log.warning("the run started inside the service's job object: a restart of the service ends it")
+            self._popen(self._command, **options, creationflags=flags)
         return TriggerResult(True, None, "started: the run shows here when it takes the lease")
 
 
@@ -127,6 +167,15 @@ class HfRunTrigger:
                 return TriggerResult(False, None, _REFUSED)
             return TriggerResult(False, None, f"not started: HF refused the trigger (HTTP {exc.status})")
         return TriggerResult(True, None, "started: the HF job runs now and shows here when it takes the lease")
+
+
+def _trigger(value: str) -> Trigger:
+    """A trigger read from a lake object; an unknown one reads as `schedule`."""
+    match value:
+        case "button" | "cli":
+            return value
+        case _:
+            return "schedule"
 
 
 def run_counts(row: dict[str, Any]) -> RunCounts:
@@ -159,6 +208,12 @@ class RunService:
 
     def history(self, limit: int = 500) -> list[RunSummary]:
         """The runs, newest first, at most `limit` (a timeline: at most 2000)."""
+        return self.history_with_totals(limit)[0]
+
+    def history_with_totals(self, limit: int = 500) -> tuple[list[RunSummary], HistoryTotals]:
+        """The runs, newest first, at most `limit`, and the count of each kind of run that the list merges, over all
+        of them (local-install spec §11): the history rows, and the failure records, skip records and unended runs
+        that no run has folded into the history yet."""
         if not 1 <= limit <= TIMELINE_LIMIT:
             raise ValueError(f"limit must be 1 to {TIMELINE_LIMIT}")
         rows, errors = self._history_rows()
@@ -171,16 +226,48 @@ class RunService:
                 ended_at=row["ended_at"],
                 counts=run_counts(row),
                 error_count=errors.get(row["run_id"], 0),
+                reason=row["reason"],
             )
             for row in rows
         ]
         known = {summary.run_id for summary in summaries}
+        skips = 0
         for info in self._storage.list("lake", SKIP_PREFIX):
             record = SkipRecord.model_validate_json(self._storage.get("lake", info.key))
             if record.run_id not in known:  # not folded into history yet
                 known.add(record.run_id)
+                skips += 1
                 summaries.append(
-                    RunSummary(record.run_id, "schedule", "skipped", record.at, record.at, RunCounts(skipped=1), 0)
+                    RunSummary(
+                        record.run_id,
+                        "schedule",
+                        "skipped",
+                        record.at,
+                        record.at,
+                        RunCounts(skipped=1),
+                        0,
+                        record.reason,
+                    )
+                )
+        # A run that failed before its history row (spec §6.2): only the newest records are read, the cap of the page.
+        failures, total = newest_failure_records(self._storage, limit=limit)
+        # a folded record is removed, so a record beyond the page is one that waits for the next run, too
+        unfolded = total - len(failures)
+        for failure in failures:
+            if failure.run_id not in known:  # not folded into history yet
+                known.add(failure.run_id)
+                unfolded += 1
+                summaries.append(
+                    RunSummary(
+                        failure.run_id,
+                        _trigger(failure.trigger),
+                        "failed",
+                        failure.started_at,
+                        failure.ended_at,
+                        RunCounts(),
+                        1,
+                        failure.reason,
+                    )
                 )
         unended: list[RunProgress] = []
         for info in self._storage.list("lake", PROGRESS_PREFIX):
@@ -191,11 +278,10 @@ class RunService:
         # (telemetry spec B10): `unended_run_states` is the one home of that rule.
         states = unended_run_states(self._storage, [progress.run_id for progress in unended])
         for progress in unended:
-            trigger: Trigger = progress.trigger if progress.trigger in ("schedule", "button", "cli") else "schedule"  # type: ignore[assignment]
             summaries.append(
                 RunSummary(
                     progress.run_id,
-                    trigger,
+                    _trigger(progress.trigger),
                     states[progress.run_id],
                     progress.started_at,
                     None,
@@ -204,7 +290,12 @@ class RunService:
                 )
             )
         summaries.sort(key=lambda s: (s.started_at, s.run_id), reverse=True)
-        return summaries[:limit]
+        totals = HistoryTotals(history=len(rows), failure_records=unfolded, skip_records=skips, unended=len(unended))
+        return summaries[:limit], totals
+
+    def unfolded_failures(self) -> int:
+        """How many runs failed before their history row and wait for the next run to fold them (spec §6.2)."""
+        return count_failure_records(self._storage)
 
     def progress(self, run_id: str) -> Progress:
         found = read_progress(self._storage, run_id)

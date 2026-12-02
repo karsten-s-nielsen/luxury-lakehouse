@@ -14,6 +14,12 @@ from typing import Any, Final
 import pytest
 from lakekit import LakeKit, lake_roots
 
+# The secret seal (local-install spec 13.1): every test sees only the registry secrets that it declares. The two
+# fixtures register by import; `check_declarations` runs in the collection hook below.
+from secretseal import check_declarations
+from secretseal import declared_secrets_only as declared_secrets_only
+from secretseal import empty_credentials_file as empty_credentials_file
+
 from lakehouse.catalog.publish import CurrentPointer
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.services.catalog import CatalogReads
@@ -76,6 +82,7 @@ _OS_MARKERS: Final = {"windows": "win32", "macos": "darwin", "linux": "linux"}
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    check_declarations(items)
     opted = os.environ.get("LAKEHOUSE_OS_TESTS") == "1"
     for item in items:
         for marker, platform in _OS_MARKERS.items():

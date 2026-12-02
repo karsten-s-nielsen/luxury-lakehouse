@@ -8,3 +8,5 @@ reference/
 dbt/target/
 dbt/logs/
 dbt/dbt_packages/
+# a release's build stamp (local-install spec §12.4): written on the install, never committed
+BUILD.json

@@ -19,8 +19,8 @@ def test_install_origin_local_extra_origins() -> None:
     """Local mode appends each host listed in LAKEHOUSE_APP_ORIGINS (comma-separated, trimmed) to the localhost
     origins, so the Taipy socket accepts a browser on another LAN host. Never a wildcard."""
     assert install_origin(
-        {"APP_PORT": "7860", "LAKEHOUSE_APP_ORIGINS": "http://192.168.68.59:7860 , http://box:7860"}, "local"
-    ) == ["http://localhost:7860", "http://127.0.0.1:7860", "http://192.168.68.59:7860", "http://box:7860"]
+        {"APP_PORT": "7860", "LAKEHOUSE_APP_ORIGINS": "http://192.0.2.10:7860 , http://box:7860"}, "local"
+    ) == ["http://localhost:7860", "http://127.0.0.1:7860", "http://192.0.2.10:7860", "http://box:7860"]
     assert install_origin({"APP_PORT": "7860", "LAKEHOUSE_APP_ORIGINS": ""}, "local") == [
         "http://localhost:7860",
         "http://127.0.0.1:7860",

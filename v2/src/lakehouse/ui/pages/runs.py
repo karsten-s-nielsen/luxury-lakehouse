@@ -75,9 +75,10 @@ CONFIG = PageConfig(
         Prose(
             "The run history. Pick a run in the sidebar to see its steps, spend, dependencies and logs. Written is the "
             "rows added or changed; any errors is worse than none; Status is ok, running, failed, skipped or "
-            "interrupted. An interrupted run stopped before it ended (its job was killed, or it crashed); the next "
-            "run does again what it did not publish."
+            "interrupted. Reason says why a run failed or was skipped. An interrupted run stopped before it ended "
+            "(its job was killed, or it crashed); the next run does again what it did not publish."
         ),
+        Text("runs_failed_note"),
         Table("runs_rows", cell_kinds=(("Status", "state"),)),
         # The detail of the selected run. Its two inner sections are hidden on a lake with no run.
         Section(
@@ -138,6 +139,7 @@ CONFIG = PageConfig(
 # detail (header, steps, dependency summary + dbt table + note, and the cached/filtered logs). The sidebar Run selector
 # (`runs_selected`, `runs_run_lov`) is declared in lakehouse.ui.filter_state: the sidebar binds only the default scope.
 runs_progress: str = ""
+runs_failed_note: str = ""  # the count of runs that failed before their history row (local-install spec §6.2)
 runs_rows: dict[str, list[str]] = {}
 runs_detail_header: str = ""
 runs_detail_steps: dict[str, list[str]] = {}
@@ -150,7 +152,7 @@ runs_log_level: str = ""
 runs_log_text: str = ""
 runs_has_detail: bool = False  # gates the two detail sections and the log table: a lake with no run has none
 
-_RUN_HEADERS = ("Started", "Trigger", "Status", "Written", "Errors", "Duration")
+_RUN_HEADERS = ("Started", "Trigger", "Status", "Reason", "Written", "Errors", "Duration")
 
 
 def run_now(services: Services) -> TriggerResult:
@@ -176,10 +178,24 @@ def _run_dict(run: RunSummary) -> dict[str, str]:
         "Started": utc_text(run.started_at),
         "Trigger": run.trigger,
         "Status": run.status,
+        "Reason": run.reason or "",
         "Written": f"{written} written",
         "Errors": f"{run.error_count} errors" if run.error_count else "no errors",
         "Duration": _run_duration(run),
     }
+
+
+def _failed_note(count: int) -> str:
+    """The runs that failed before their history row (local-install spec §6.2). Each is in the table from its failure
+    record until the next run folds it into the history; the table shows the newest rows up to its limit."""
+    if count == 0:
+        return ""
+    if count == 1:
+        return "1 run failed before it wrote its history row. The next run adds it to the history."
+    return (
+        f"{count} runs failed before they wrote their history row. The next run adds them to the history; the "
+        "table shows the newest of them."
+    )
 
 
 def _run_label(run: RunSummary) -> str:
@@ -235,6 +251,7 @@ def refresh(state: Any, services: Services) -> None:
     selection defaults to the latest run and falls back to it when a stale selection no longer exists."""
     history = services.runs.history()
     state.runs_progress = _progress_text(services, history)
+    state.runs_failed_note = _failed_note(services.runs.unfolded_failures())
     state.runs_rows = table_columns([_run_dict(run) for run in history], _RUN_HEADERS)
     state.runs_run_lov = [(run.run_id, _run_label(run)) for run in history]
     valid = {run.run_id for run in history}

@@ -18,12 +18,13 @@ from typing import Any
 
 import pytest
 from hfkit import reset_lease
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.lease import Lease
 from lakehouse.storage.roots import default_bootstrap_file, open_storage, resolve_roots
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 TAKERS = 6
 REPEATS_ENV = "LAKEHOUSE_RACE_REPEATS"

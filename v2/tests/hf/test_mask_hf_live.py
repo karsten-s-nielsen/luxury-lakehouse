@@ -13,8 +13,10 @@ import subprocess
 import sys
 
 import pytest
+from secretseal import HF_JOB_SECRETS
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+# the masking checks read the gateway secret itself, so it is required here
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS, pytest.mark.secrets("HF_S3_SECRET_ACCESS_KEY")]
 
 _SECRET_ENV = "HF_S3_SECRET_ACCESS_KEY"  # noqa: S105 - an environment variable name, not a secret value
 

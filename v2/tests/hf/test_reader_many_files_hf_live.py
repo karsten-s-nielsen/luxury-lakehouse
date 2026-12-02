@@ -20,6 +20,7 @@ from pathlib import Path
 import duckdb
 import pytest
 from hfkit import RUN, reset_lease
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.bronze.writer import reader_uri
 from lakehouse.catalog.working import WorkingCatalog
@@ -28,7 +29,7 @@ from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.lease import Lease
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 TABLE = "ops_many_files"
 ROWS_PER_FILE = 1000

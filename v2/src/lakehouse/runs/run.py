@@ -54,7 +54,7 @@ from lakehouse.errors import ConfigError, GuardStopError, UnmappedFieldError
 from lakehouse.ids.keys import match_key
 from lakehouse.ids.native import Channel, Provider
 from lakehouse.lineage.model import LineageRow, public_contents, read_lineage
-from lakehouse.logging import get_logger
+from lakehouse.logging import active_masker, get_logger
 from lakehouse.parsers.base import ListingParser, ProviderParser
 from lakehouse.parsers.pining import PiningListingParser
 from lakehouse.platform_info import execution_context_of, resolve_platform
@@ -75,6 +75,13 @@ from lakehouse.runs._common import (
 from lakehouse.runs.budget import JOB_LIMIT_ENV, fit_budget
 from lakehouse.runs.checkpoint import CheckpointPolicy
 from lakehouse.runs.dbt import DbtResult, record_model_spans, run_dbt
+from lakehouse.runs.failures import (
+    MAX_ERROR_CHARS,
+    RUN_FAILED_KIND,
+    FailureRecord,
+    fold_failure_records,
+    write_failure_record,
+)
 from lakehouse.runs.history import (
     ErrorRow,
     MatchStep,
@@ -107,7 +114,15 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
 from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.lease import Lease, SkipRecord, fold_skip_records
-from lakehouse.telemetry import AttributeName, AttributeValue, step_span, tick, write_held_log_lines
+from lakehouse.telemetry import (
+    AttributeName,
+    AttributeValue,
+    Step,
+    last_ok_step,
+    step_span,
+    tick,
+    write_held_log_lines,
+)
 
 __all__ = [
     "EXIT_CODES",
@@ -263,6 +278,8 @@ class _Run:
         self.failed_run = False
         self.maintenance: MaintenanceReport | None = None
         self.terminated = False
+        # set once the run-end commit published the run's `ops_runs` row: a later error needs no failure record
+        self.history_published = False
         self.started_at = now()
         self.progress = Progress(
             run_id=run_id,
@@ -421,6 +438,35 @@ class _Run:
             self.checkpoints.now("fold_skips")  # a barrier: the history row is durable before its skip record goes
 
         fold_skip_records(self.storage, record=record)
+
+    def fold_failures(self) -> None:
+        """Fold the failure records of earlier runs into history (local-install spec §6.2): an `ops_runs` row with
+        status `failed` and the reason, and an `ops_errors` row of kind `run_failed`, durable before the record goes."""
+
+        def record(failure: FailureRecord) -> None:
+            reason = failure.reason
+            write_run(
+                self.cat.conn,
+                RunRow(
+                    failure.run_id,
+                    failure.trigger,
+                    "failed",
+                    reason,
+                    failure.started_at,
+                    failure.ended_at,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+            error = ErrorRow(None, None, None, RUN_FAILED_KIND, "error", reason, failure.ended_at)
+            write_errors(self.cat.conn, failure.run_id, [error])
+            self.checkpoints.now("fold_failures")  # a barrier: the history rows are durable before the record goes
+
+        fold_failure_records(self.storage, record=record)
 
     def settle_moves(self) -> None:
         current = self.cat.current
@@ -888,6 +934,7 @@ class _Run:
         with step_span("lakehouse.run.commit", log=_log) as step:
             # the guard, the run-end commit, then the §10.8 pruning with the grace, under the lease (T3 spec D1, D4)
             step.set("lakehouse.catalog_seq", self.checkpoints.run_end().seq)
+        self.history_published = True
         totals = self.checkpoints.totals()
         _log.info(
             "catalog totals",
@@ -1285,53 +1332,117 @@ def _one_run(
     of the shared part is made one time.
 
     A held lease gives `skipped`. `work` can stop at a safe point (`_Stop`): the run then finishes what it has.
-    `settings` is the config that the caller read already; with None the run reads it, once."""
-    _check_dbt_key(storage, env, dbt)
+    `settings` is the config that the caller read already; with None the run reads it, once.
+
+    An exception that ends the run is on the run span, its log line and its task row (local-install spec §6.1). When
+    it comes before the run-end commit published the run's history row, the run also leaves its failure record, which
+    the next run folds into history (§6.2)."""
     rid = run_id or new_run_id(now())
-    with step_span("lakehouse.run.lease", {"lakehouse.run_id": rid}, log=_log) as step:
-        lease = Lease.acquire(storage, holder_id=holder_id, run_id=rid, clock=now)
-        if lease is not None:
-            step.set("lakehouse.lease_generation", lease.generation)
-    if lease is None:
-        return RunResult(rid, "skipped", RunCounts(skipped=1), [])
-    lease.start_heartbeat()
-    folder = work_dir if work_dir is not None else Path.cwd() / ".lakehouse-work" / rid
-    try:
-        with (
-            _terminate_flag() as flag,
-            step_span("lakehouse.run", _run_attrs(rid, trigger, env), log=_log),
-        ):
-            with step_span("lakehouse.run.config", log=_log):
-                # read once: a later save is not seen by this run
-                loaded = settings if settings is not None else ConfigStore(storage).load()[0]
-            cat = WorkingCatalog.open(storage, loaded, lease, work_dir=folder / "catalog", env=env, clock=now)
+    started = now()
+    run: _Run | None = None
+    with last_ok_step() as stage:
+        try:
+            _check_dbt_key(storage, env, dbt)
+            with step_span("lakehouse.run.lease", {"lakehouse.run_id": rid}, log=_log) as step:
+                lease = Lease.acquire(storage, holder_id=holder_id, run_id=rid, clock=now)
+                if lease is not None:
+                    step.set("lakehouse.lease_generation", lease.generation)
+            if lease is None:
+                return RunResult(rid, "skipped", RunCounts(skipped=1), [])
+            lease.start_heartbeat()
+            folder = work_dir if work_dir is not None else Path.cwd() / ".lakehouse-work" / rid
             try:
-                run = _Run(
-                    storage=storage,
-                    trigger=trigger,
-                    adapters=adapters,
-                    parsers=parsers,
-                    now=now,
-                    run_id=rid,
-                    lease=lease,
-                    settings=loaded,
-                    cat=cat,
-                    work_dir=folder,
-                    stop=lambda: flag.is_set() or (stop is not None and stop()),
-                    card_rows=card_rows,
-                    write_failures=write_failures,
-                )
-                run.fit_compute_budget(env)
-                run.fold_skips()
-                run.settle_moves()
-                try:
-                    work(run)
-                except _Stop:
-                    run.stopped()
-                status = run.finish(dbt=dbt, compute=compute)
-                return RunResult(rid, status, run.counts(), run.errors)
+                with (
+                    _terminate_flag() as flag,
+                    step_span("lakehouse.run", _run_attrs(rid, trigger, env), log=_log) as run_span,
+                    _error_on(run_span),
+                ):
+                    with step_span("lakehouse.run.config", log=_log):
+                        # read once: a later save is not seen by this run
+                        loaded = settings if settings is not None else ConfigStore(storage).load()[0]
+                    cat = WorkingCatalog.open(storage, loaded, lease, work_dir=folder / "catalog", env=env, clock=now)
+                    try:
+                        run = _Run(
+                            storage=storage,
+                            trigger=trigger,
+                            adapters=adapters,
+                            parsers=parsers,
+                            now=now,
+                            run_id=rid,
+                            lease=lease,
+                            settings=loaded,
+                            cat=cat,
+                            work_dir=folder,
+                            stop=lambda: flag.is_set() or (stop is not None and stop()),
+                            card_rows=card_rows,
+                            write_failures=write_failures,
+                        )
+                        run.fit_compute_budget(env)
+                        run.fold_skips()
+                        run.fold_failures()
+                        run.settle_moves()
+                        try:
+                            work(run)
+                        except _Stop:
+                            run.stopped()
+                        status = run.finish(dbt=dbt, compute=compute)
+                        return RunResult(rid, status, run.counts(), run.errors)
+                    finally:
+                        cat.close()
             finally:
-                cat.close()
-    finally:
-        lease.release()
-        shutil.rmtree(folder / "files", ignore_errors=True)
+                lease.release()
+                shutil.rmtree(folder / "files", ignore_errors=True)
+        except Exception as exc:  # re-raised: the failure record keeps the reason (spec §6.2)
+            if run is None or not run.history_published:
+                _keep_failure(
+                    storage, rid=rid, trigger=trigger, started_at=started, ended_at=now(), stage=stage(), error=exc
+                )
+            raise
+
+
+def _masked(text: str) -> str:
+    """`text` with every secret value masked by the process's masker, cut to the record's limit (spec §6.1)."""
+    masker = active_masker()
+    return (masker.mask_text(text) if masker is not None else text)[:MAX_ERROR_CHARS]
+
+
+@contextmanager
+def _error_on(step: Step) -> Generator[None, None, None]:
+    """Put the type and the masked message of an exception that ends the run on the run span (local-install spec
+    §6.1), which carries them to its log line and its task row. The exception goes on."""
+    try:
+        yield
+    except Exception as exc:  # re-raised at once
+        step.set("lakehouse.error_type", type(exc).__name__)
+        step.set("lakehouse.error", _masked(str(exc)))
+        raise
+
+
+def _keep_failure(
+    storage: Storage,
+    *,
+    rid: str,
+    trigger: str,
+    started_at: datetime,
+    ended_at: datetime,
+    stage: str | None,
+    error: Exception,
+) -> None:
+    """Write the failure record of a run that ends with `error` before its history row (local-install spec §6.2). A
+    record that cannot be written gives an error log line; the run's own exception goes on either way."""
+    try:
+        record = FailureRecord(
+            run_id=rid,
+            trigger=trigger,
+            started_at=started_at,
+            ended_at=ended_at,
+            stage=stage,
+            error_type=type(error).__name__,
+            error=_masked(str(error)),
+        )
+        write_failure_record(storage, record)
+    except Exception as problem:  # noqa: BLE001 - logged; the run's own exception propagates (ADR-002)
+        _log.error(
+            "failure record not written",
+            extra={"run_id": rid, "error_type": type(problem).__name__, "error": _masked(str(problem))},
+        )

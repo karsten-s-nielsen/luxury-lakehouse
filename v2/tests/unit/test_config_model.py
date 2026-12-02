@@ -214,5 +214,4 @@ def test_compute_defaults_are_the_cpu_basic_calibration() -> None:
         finish_reserve_seconds=500,
         layer2_reserve_seconds=7200,
         worst_match_seconds=1950,
-        check_every_frames=500,
     )

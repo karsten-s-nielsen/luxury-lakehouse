@@ -17,6 +17,9 @@ class _EmptyRuns:
     def history(self, limit: int = 500) -> list[Any]:
         return []
 
+    def unfolded_failures(self) -> int:
+        return 0
+
 
 def test_runs_display() -> None:
     state = SimpleNamespace()
@@ -71,6 +74,9 @@ def test_settings_display() -> None:
         def get(self) -> Any:
             return schedule_status
 
+        def state(self) -> Any:
+            return SimpleNamespace(status=schedule_status, drift=None, commands=())
+
     state = SimpleNamespace()
     services = SimpleNamespace(settings=_Settings(), schedule=_Schedule())
     settings.refresh(state, cast("Any", services))
@@ -95,6 +101,9 @@ def test_settings_display() -> None:
     class _Broken:
         def get(self) -> Any:
             raise HttpStatusError(403, "scheduled job sched-1: status")
+
+        def state(self) -> Any:
+            return self.get()
 
     broken_state = SimpleNamespace()
     settings.refresh(broken_state, cast("Any", SimpleNamespace(settings=_Settings(), schedule=_Broken())))

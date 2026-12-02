@@ -14,7 +14,8 @@ from lakehouse.sources.cache import MemoryCache
 from lakehouse.sources.github import GitHubClient
 from lakehouse.sources.statsbomb_public import StatsBombPublicAdapter
 
-pytestmark = pytest.mark.live
+# anonymous without the token, at a lower rate limit
+pytestmark = [pytest.mark.live, pytest.mark.secrets(optional=("GITHUB_TOKEN",))]
 
 DEFAULTS = {
     ("9", "281"): ("1. Bundesliga", "2023/2024"),

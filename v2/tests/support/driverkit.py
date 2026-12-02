@@ -221,7 +221,6 @@ def _control(may_start: Sequence[bool] | None, on_written: Callable[[], None] | 
         now=lambda: CLOCK,
         stop=lambda: False,
         on_written=on_written if on_written is not None else (lambda: None),
-        check_every=1,
     )
 
     class _Answering:

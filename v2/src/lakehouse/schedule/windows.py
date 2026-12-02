@@ -3,6 +3,7 @@
 The task definition is Task Scheduler XML, registered with `schtasks /Create /XML ... /F` (idempotent). Task
 Scheduler has no environment setting, so the action runs this module as an entry (`python -m
 lakehouse.schedule.windows --env K=V ... -- <CLI arguments>`), which sets the non-secret variables and calls the CLI.
+A wrapper command runs under `pythonw.exe`, so no console window opens (local-install spec §8, owner decision O8).
 Missed runs: `StartWhenAvailable` runs one late run on wake, and `MultipleInstancesPolicy=IgnoreNew` never starts a
 second one (§17.5). System mode registers the task for the operator account with the `S4U` logon type ("run whether
 user is logged on or not", no stored password) and the least privilege (§18, §20).
@@ -19,7 +20,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Final
 from xml.sax.saxutils import escape
 
@@ -28,19 +29,27 @@ from defusedxml import ElementTree
 from lakehouse.limits import raise_open_file_limit
 from lakehouse.schedule.base import (
     TASK_NAME,
+    WINDOWS_SCHTASKS,
     CronSpec,
+    Drift,
+    PrivilegedSteps,
     ScheduleStatus,
     check_env,
     check_run_as,
+    compare_files,
     default_command,
+    file_digest,
     next_run,
     parse_cron,
     resolve_tool,
+    stage_files,
+    verified_task_step,
 )
 
-__all__ = ["WindowsBackend", "main", "render_task_xml"]
+__all__ = ["TASK_NAMESPACE", "WindowsBackend", "entry_arguments", "main", "render_task_xml", "task_keys"]
 
 _NS: Final = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+TASK_NAMESPACE: Final = _NS  # the namespace of Task Scheduler XML (the web service writes it too)
 _MAX_TRIGGERS: Final = 48  # Task Scheduler's limit per task
 _DAYS: Final = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 _MONTHS: Final = (
@@ -59,6 +68,11 @@ _MONTHS: Final = (
 )
 _NAME: Final = re.compile(r"^[A-Za-z0-9._-]+$")
 _CLI: Final = ("-m", "lakehouse.cli")
+# The process wrapper (local-install spec §5): the entry applies the variables first, so the wrapper sees them too.
+_WRAPPER: Final = ("-m", "lakehouse.mask")
+# The console interpreter and the one without a console, beside it in a venv's `Scripts` folder.
+_CONSOLE: Final = "python.exe"
+_WINDOWLESS: Final = "pythonw.exe"
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -79,14 +93,44 @@ def _quote(argument: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def _entry_arguments(command: Sequence[str], env: Mapping[str, str]) -> tuple[str, str]:
-    if len(command) < 3 or tuple(command[1:3]) != _CLI:
-        raise ValueError("the scheduled command must be '<python> -m lakehouse.cli <arguments>'")
+def _windowless(program: str) -> str:
+    """`pythonw.exe` beside a `python.exe`: Task Scheduler gives a console program a console window of its own, which
+    takes the focus (local-install spec §8, owner decision O8). Any other program stays as it is."""
+    path = PureWindowsPath(program)
+    return str(path.with_name(_WINDOWLESS)) if path.name.lower() == _CONSOLE else program
+
+
+def entry_arguments(command: Sequence[str], env: Mapping[str, str]) -> tuple[str, str]:
+    """The action's program and arguments: this module as the entry, the variables, then `--` and the CLI arguments
+    (`<python> -m lakehouse.cli ...`) or the wrapper's module and arguments (`<python> -m lakehouse.mask ...`). The
+    wrapper runs under `pythonw.exe`, so no console window opens; its log takes its output. The CLI keeps
+    `python.exe`: it writes its result to stdout."""
+    if len(command) < 3 or tuple(command[1:3]) not in (_CLI, _WRAPPER):
+        raise ValueError(
+            "the scheduled command must be '<python> -m lakehouse.cli ...' or '<python> -m lakehouse.mask ...'"
+        )
     arguments = ["-m", "lakehouse.schedule.windows"]
     for key, value in env.items():
         arguments += ["--env", f"{key}={value}"]
-    arguments += ["--", *command[3:]]
-    return command[0], " ".join(_quote(argument) for argument in arguments)
+    wrapped = tuple(command[1:3]) == _WRAPPER
+    rest = command[1:] if wrapped else command[3:]
+    arguments += ["--", *rest]
+    program = _windowless(command[0]) if wrapped else command[0]
+    return program, " ".join(_quote(argument) for argument in arguments)
+
+
+def task_keys(_name: str, data: bytes) -> dict[str, object]:
+    """What the task runs, when, and as whom: Task Scheduler rewrites the rest of the XML that it keeps."""
+    task: Any = ElementTree.fromstring(data)
+    ns = {"t": _NS}
+    description = str(task.findtext("t:RegistrationInfo/t:Description", default="", namespaces=ns))
+    return {
+        "command": task.findtext("t:Actions/t:Exec/t:Command", default="", namespaces=ns),
+        "arguments": task.findtext("t:Actions/t:Exec/t:Arguments", default="", namespaces=ns),
+        "cron": description.split("cron: ", 1)[1] if "cron: " in description else None,
+        "user": task.findtext("t:Principals/t:Principal/t:UserId", default="", namespaces=ns),
+        "logon": task.findtext("t:Principals/t:Principal/t:LogonType", default="", namespaces=ns),
+    }
 
 
 def _schedules(spec: CronSpec) -> list[str]:
@@ -148,7 +192,7 @@ def render_task_xml(
                 f"<CalendarTrigger>{repetition}<StartBoundary>2026-01-01T{hour:02d}:{minute:02d}:00</StartBoundary>"
                 f"<Enabled>true</Enabled>{schedule}</CalendarTrigger>"
             )
-    program, arguments = _entry_arguments(command, checked)
+    program, arguments = entry_arguments(command, checked)
     logon = "S4U" if system else "InteractiveToken"
     return (
         '<?xml version="1.0" encoding="UTF-16"?>\n'
@@ -195,7 +239,8 @@ class WindowsBackend:
         self._tool = tool
         self._user = user
 
-    def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        """The task's XML, in the UTF-16 that it declares and that `schtasks /Create /XML` reads."""
         xml = render_task_xml(
             cron,
             command=self._command,
@@ -204,9 +249,39 @@ class WindowsBackend:
             run_as=run_as,
             user=self._user or _current_user(),
         )
+        return {f"{self._name}.xml": xml.encode("utf-16")}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        rendered = self.render(cron, system=system, env=env, run_as=run_as)
+        found = self._run(
+            [self._tool("schtasks"), "/Query", "/TN", self._name, "/XML"],
+            shell=False,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        kept = found.stdout.strip().encode("utf-16") if found.returncode == 0 and found.stdout.strip() else None
+        return compare_files({f"{self._name}.xml": kept}, rendered, task_keys)
+
+    def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
+        """The task's XML in `folder`, and the command that registers it from an elevated PowerShell (an S4U task of
+        another account needs one), never from Python (local-install spec §7). The step registers a checked copy of the
+        XML, never the staged file that the operator can still change (owner decision O12)."""
+        rendered = self.render(cron, system=True, env=env, run_as=run_as)
+        files = stage_files(folder, rendered)
+        [(name, data)] = rendered.items()
+        register = f"{WINDOWS_SCHTASKS} /Create /TN {self._name} /XML $t /F"
+        return PrivilegedSteps(files, (verified_task_step(folder / name, digest=file_digest(data), register=register),))
+
+    def system_removal(self) -> tuple[str, ...]:
+        """The command that removes the task, from an elevated PowerShell (a system-mode schedule turned off)."""
+        return (f"{WINDOWS_SCHTASKS} /Delete /TN {self._name} /F",)
+
+    def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
+        [xml] = self.render(cron, system=system, env=env, run_as=run_as).values()
         with tempfile.TemporaryDirectory(prefix="lakehouse-task-") as folder:
             path = Path(folder) / "task.xml"
-            path.write_text(xml, encoding="utf-16")
+            path.write_bytes(xml)
             self._run(
                 [self._tool("schtasks"), "/Create", "/TN", self._name, "/XML", str(path), "/F"],
                 shell=False,
@@ -272,6 +347,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         key, value = pair.split("=", 1)
         env[key] = value
     os.environ.update(check_env(env))
+    if tuple(tail[:2]) == _WRAPPER:  # the wrapper, which then starts the run (local-install spec §5, §7)
+        wrapper: Any = importlib.import_module("lakehouse.mask")
+        return int(wrapper.main(tail[2:]))
     cli: Any = importlib.import_module("lakehouse.cli")
     return int(cli.main(tail))
 

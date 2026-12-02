@@ -7,8 +7,9 @@ dimension tables with dbt. The design is in `docs/specs/2026-10-26-v2-ingestion-
 ## Architecture
 
 Open [`architecture.html`](architecture.html) in a browser to explore the C4 diagrams (System Context, Containers,
-Components for the Ops Space and the Job, the schedule/run dynamic flow, and the Hugging Face and local deployments).
-The source is [`architecture.dsl`](architecture.dsl) (Structurizr DSL).
+Components for the Ops Space and the Job, the run and deploy flows, and the Hugging Face and local deployments, with
+the install toolkit: the `lakehouse` CLI, the process wrapper, the credentials file and the install config). The source
+is [`architecture.dsl`](architecture.dsl) (Structurizr DSL).
 
 ## Install
 
@@ -33,6 +34,26 @@ uv run lakehouse --help
 ```
 
 `uv sync --locked` installs the exact versions in `uv.lock`. All the examples below use `uv run lakehouse`.
+
+## Install from a fresh clone
+
+The shortest path to a working install on a laptop: the public modules, no secret, a lake outside the repo. Each step
+is one command; the last one checks the result.
+
+```sh
+cd v2
+uv sync --locked
+uv run lakehouse init --lake "<a folder outside the repo>/lake"
+uv run lakehouse account create <name>
+uv run lakehouse run
+uv run lakehouse doctor
+```
+
+`init` writes `bootstrap.json` and the install manifest `install.json` in the OS config folder. `account create`
+prompts for the operator's password. `run` ingests the default public modules once; `python -m lakehouse.web` serves
+the operator app on `http://localhost:7860`. `doctor` lists each check, what it proves, and the fix of a check that
+fails (`docs/ops/troubleshooting.md`). For an install that runs unattended (a schedule, a web service, the credentials
+file, releases that `lakehouse deploy` switches), follow `docs/ops/deploy.md`, "Local install: the command path".
 
 ## Create a lake
 
@@ -70,7 +91,7 @@ The restricted root comes only from the source that named the lake root. A root 
 `hf://buckets/<namespace>/<name>`. An HF lake must name both buckets.
 
 If a lake folder is missing (for example, a disconnected drive), every command stops with an error and creates
-nothing. If you move a lake, run `relocate` (see below).
+nothing. If you move a lake, run `relocate` (see below); on an install, follow `docs/ops/deploy.md`, "Move a lake".
 
 ## Create the operator account
 
@@ -171,7 +192,7 @@ and the token setup are in [`docs/ops/deploy.md`](docs/ops/deploy.md); failures 
 |---|---|
 | `lakehouse verify` | Checks every kept catalog version in full: the catalog file's size and SHA-256, and every file it names. |
 | `lakehouse restore --to <version>` | Points the lake at a copy of a kept catalog version. The next run continues from it. |
-| `lakehouse relocate --from <old root> --to <new root>` | After you move a lake, rewrites the catalog's file paths in a new version, and updates the bootstrap file. |
+| `lakehouse relocate --from <old root> --to <new root>` | After you move a lake, rewrites the catalog's file paths in a new version, and updates the bootstrap file and the install manifest when they name the old roots. |
 | `lakehouse reparse --all` | Parses again from the raw archive, offline, every match whose parser version changed. |
 | `lakehouse reparse --match <provider>:<match id>` | Parses one match again from the raw archive. |
 | `lakehouse sweep --allow-large` | Repeats a cleanup that stopped because it would delete more than 10 % of the files. Check the list first. |

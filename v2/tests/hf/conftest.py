@@ -16,7 +16,7 @@ from collections.abc import Iterator
 
 import pytest
 from hfkit import JOB_PREFIXES, SPACE_PREFIXES, purge, require_test_lake
-from pydantic import SecretStr
+from secretseal import secret_for_session
 
 from lakehouse.logging import install_secret_masking, remove_secret_masking
 from lakehouse.storage.hf import HfStorage
@@ -54,7 +54,8 @@ def space() -> Iterator[HfStorage]:
     resolved = resolve_roots(
         cli_lake=None, cli_restricted=None, env=os.environ, bootstrap_file=default_bootstrap_file(os.environ)
     )
-    storage = HfStorage(resolved.roots, hf_token=SecretStr(os.environ[HF_TOKEN_ENV]), s3_key=None)
+    # a session fixture runs before the per-test seal: its secret comes through the seal's session read (spec 13.1)
+    storage = HfStorage(resolved.roots, hf_token=secret_for_session(HF_TOKEN_ENV), s3_key=None)
     try:
         yield storage
     finally:
