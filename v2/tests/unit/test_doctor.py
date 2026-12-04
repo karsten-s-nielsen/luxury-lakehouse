@@ -44,7 +44,7 @@ from lakehouse.ops.doctor import (
 )
 from lakehouse.runs.failures import FailureRecord, write_failure_record
 from lakehouse.runs.run import new_run_id, run_ingestion
-from lakehouse.schedule.base import Drift, ScheduleStatus
+from lakehouse.schedule.base import Backend, Drift, ScheduleStatus
 from lakehouse.service.base import ServiceStatus, hold_path
 from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
 from lakehouse.storage.base import Storage
@@ -80,11 +80,12 @@ def _on_volume(env: Any, lake_root: Path | None) -> LoadedCredentials:
 class _Schedule:
     def __init__(self) -> None:
         self.drift_state = Drift("current")
+        self.backend: Backend = "launchd"
         self.last_result: str | None = "0"
         self.next_run: datetime | None = NOW + timedelta(hours=3)
 
     def status(self) -> ScheduleStatus:
-        return ScheduleStatus("launchd", True, True, "0 3 * * *", self.next_run, self.last_result)
+        return ScheduleStatus(self.backend, True, True, "0 3 * * *", self.next_run, self.last_result)
 
     def drift(self, cron: str, *, system: bool, env: Any, run_as: str | None = None) -> Drift:
         return self.drift_state
@@ -92,15 +93,21 @@ class _Schedule:
 
 class _Service:
     def __init__(self) -> None:
+        self.backend = "launchd"
         self.running = True
         self.restarts: int | None = 0
+        self.last_result: str | None = "0"
         self.drift_state = Drift("current")
 
     def status(self) -> ServiceStatus:
-        return ServiceStatus("launchd", True, self.running, 4321 if self.running else None, "0", self.restarts)
+        pid = 4321 if self.running else None
+        return ServiceStatus(self.backend, True, self.running, pid, self.last_result, self.restarts)
 
     def drift(self, *, system: bool, env: Any, run_as: str | None = None) -> Drift:
         return self.drift_state
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        return Path("/Users") / (run_as or "me") / "Library" / "Logs" / "lakehouse" / "lakehouse-v2-web.native.log"
 
 
 @dataclass
@@ -421,6 +428,31 @@ def test_schedule_task_fails_when_the_last_start_failed(install: _Install) -> No
     _bad(install.check("schedule.task"), "schedule.log", "lakehouse run --preflight")
 
 
+def test_schedule_task_names_a_start_that_launchd_could_not_make(install: _Install) -> None:
+    """launchd's exit 78 (EX_CONFIG): launchd could not set the task up, so its program never ran and wrote no log. The
+    fix names launchd's own log lines, not the empty task log (owner decision O15)."""
+    install.schedule.last_result = "78"
+    result = install.check("schedule.task")
+    _bad(result, "/usr/bin/log show", "lakehouse-v2-ingestion")
+    assert "launchd could not start" in result.detail and "EX_CONFIG" in result.detail
+
+
+def test_an_exit_78_under_another_os_manager_is_an_ordinary_failure(install: _Install) -> None:
+    """Only launchd's 78 means that the OS manager could not start the job; under Task Scheduler or systemd it is the
+    job's own exit code, with the usual fixes (review A28)."""
+    install.schedule.backend = "windows"
+    install.schedule.last_result = "78"
+    result = install.check("schedule.task")
+    _bad(result, "schedule.log", "lakehouse run --preflight")
+    assert "launchd" not in result.detail
+    install.service.backend = "systemd"
+    install.service.running = False
+    install.service.last_result = "78"
+    result = install.check("service.web")
+    _bad(result, "lakehouse service status")
+    assert "launchd" not in result.detail and "last exit code 78" in result.detail
+
+
 def test_schedule_task_warns_without_a_next_run(install: _Install) -> None:
     install.schedule.next_run = None
     _bad(install.check("schedule.task"), "lakehouse schedule")
@@ -440,7 +472,21 @@ def test_service_web_fails_with_its_fix(install: _Install) -> None:
 
 def test_service_web_fails_when_the_service_does_not_run(install: _Install) -> None:
     install.service.running = False
-    _bad(install.check("service.web"), "lakehouse service status")
+    install.service.last_result = "1"
+    result = install.check("service.web")
+    _bad(result, "lakehouse service status")
+    assert "last exit code 1" in result.detail
+
+
+def test_service_web_names_a_start_that_launchd_could_not_make(install: _Install) -> None:
+    """The Mac acceptance: launchd could not make the native file on the external disk, so it never started the
+    wrapper (exit 78, EX_CONFIG) and the web log stayed empty. The fix names launchd's own log lines (owner decision
+    O15)."""
+    install.service.running = False
+    install.service.last_result = "78"
+    result = install.check("service.web")
+    _bad(result, "/usr/bin/log show", "lakehouse-v2-web")
+    assert "launchd could not start" in result.detail and "EX_CONFIG" in result.detail
 
 
 def _restart_loop_log(install: _Install) -> None:

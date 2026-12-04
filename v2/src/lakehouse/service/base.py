@@ -34,7 +34,6 @@ __all__ = [
     "service_command",
     "service_environment",
     "service_for_host",
-    "service_native_log",
 ]
 
 SERVICE_NAME: Final = "lakehouse-v2-web"
@@ -74,15 +73,15 @@ class ServiceBackend(Protocol):
 
     def drift(self, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift: ...
 
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        """The OS manager's own capture of the wrapper's output, as a file: launchd's (spec §5, owner decision O15).
+        None for systemd, whose journal keeps it, and for Task Scheduler, which keeps none."""
+        ...
+
 
 def hold_path(manifest: InstallManifest) -> Path:
     """The service's hold file (`lakehouse service restart`, a deploy's switch)."""
     return Path(manifest.install_root) / "run" / "web.hold"
-
-
-def service_native_log(manifest: InstallManifest) -> Path:
-    """launchd's capture of the wrapper's own output, which the wrapper rotates (spec §5)."""
-    return Path(manifest.log_dir) / f"{SERVICE_NAME}.native.log"
 
 
 def service_command(manifest: InstallManifest, *, platform: str | None = None) -> list[str]:
@@ -103,11 +102,12 @@ def service_environment(manifest: InstallManifest) -> dict[str, str]:
 def service_for_host(
     *,
     command: Sequence[str],
-    native_log: Path | None = None,
+    native_log: bool = False,
     platform: str | None = None,
     has_systemd: bool | None = None,
 ) -> ServiceBackend:
-    """The OS manager of this host. cron cannot keep a process running, so a host without systemd has none."""
+    """The OS manager of this host. cron cannot keep a process running, so a host without systemd has none.
+    `native_log` turns on launchd's capture of the wrapper's own output, in the run-as account's home (§5, O15)."""
     chosen = platform if platform is not None else sys.platform
     if chosen == "win32":
         from lakehouse.service.windows import WindowsService

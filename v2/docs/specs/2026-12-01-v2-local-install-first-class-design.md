@@ -3,7 +3,7 @@
 **Status:** APPROVED by the owner on 2026-12-01 ("Approve the spec (Recommended)"). Reviewers A and B approved round 5
 (sha256 `91a0a7c85d1b35698e9852efba4e09ddff16bbee47a9d4afdf60e74258b23f6a`; reports
 `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r5-{A,B}.md`). After that approval the text changed only to
-record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O14, §15) with
+record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O15, §15) with
 the text that each of them changes. Rounds 2 to 5 answered rounds 1 to 4 (§19). The owner's decisions are in §15. No
 code until a plan is written, reviewed and approved.
 
@@ -323,17 +323,26 @@ calls later if a need appears.
   its start function runs: an import error, a broken virtual environment, a credentials error.
 - **What the log cannot keep, and what covers it.**
   - The wrapper's own failure before it opens the log (its interpreter or its import fails). That output goes to the
-    definition's native capture (launchd `StandardOutPath` and `StandardErrorPath`, systemd's journal) in
-    `<install root>/logs/<label>.native.log`; Task Scheduler has no native capture, and the task's last result covers
-    it. The wrapper rotates the native file at its start. A wrapper that cannot import cannot rotate it: each restart
+    definition's native capture: systemd's journal on Linux, and on macOS launchd's `StandardOutPath` and
+    `StandardErrorPath`, the file `<home of the run-as account>/Library/Logs/lakehouse/<label>.native.log` on the
+    internal disk (owner decision O15). Task Scheduler has no native capture, and the task's last result covers it.
+    The wrapper rotates the native file at its start. A wrapper that cannot import cannot rotate it: each restart
     attempt then adds one error, launchd throttles restarts to one per 10 s, and `doctor` check 8 reports the loop.
     This output holds no secret: the task definition holds none (`check_env`), and the loader never prints a value.
+  - Why launchd's file is not on `Development` (O15). macOS does not let launchd's spawn helper create a file on that
+    external disk: the kernel logs `System Policy: xpcproxy(<pid>) deny(1) file-write-create <path>`. launchd then
+    never starts the program, ends the attempt with exit 78 (`EX_CONFIG`), and tries the service again every 10 s. A
+    program that launchd starts may read, write and run from `Development`. The install makes the folder as the run-as
+    account before launchd loads the job: `install` in user mode, and the staging in system mode, which the operator
+    (the run-as account, §18) runs. A root step never makes it, because root acts on no path that the operator's
+    account can change (O12). An install that cannot make the folder stops and names the account that must.
   - The wrapper opens its log before it loads the credentials file, so a credentials error of the wrapper lands in the
     task log, not in the native file.
   - A missing `Development` volume: the interpreter path does not exist, so nothing starts. The OS exit code covers
     it, and `doctor` check 3 names the volume.
 - **Where.** `<install root>/logs/` (on the Mac, `/Volumes/Development/lakehouse/logs/`, on `Development` like the rest
-  of the install, ingestion §22.3): one file per task, one for the service, one for Run-button runs.
+  of the install, ingestion §22.3): one file per task, one for the service, one for Run-button runs. launchd's native
+  capture is the one log off `Development` (above).
 - **The bound.** The wrapper checks the file's size after each write. Above a size cap it closes the file, renames it
   with a numeric suffix, and opens a new one; it keeps a fixed number of old files. So a web service that runs for
   weeks stays within cap × (count + 1). The plan sets the cap and the count.
@@ -515,9 +524,11 @@ calls later if a need appears.
 4. Catalog: `CURRENT` reads, its roots match, and the encryption flag matches the key's presence.
 5. Credentials: the file passes §4.2; each secret that the lake and the active modules need is present.
 6. Pining: with a pining module active, the token lists the module's entries (one read call, no download).
-7. Schedule: the OS task is `current` (§7), its last result is ok, and its next run time is known.
+7. Schedule: the OS task is `current` (§7), its last result is ok, and its next run time is known. A launchd last exit
+   code of 78 (`EX_CONFIG`) means that launchd could not start the task; the fix names the system log (O15).
 8. Service: the OS service is `current`, the wrapper and the web process run, `GET /signin` on localhost answers 200,
-   and neither the OS manager nor the wrapper is in a restart loop.
+   and neither the OS manager nor the wrapper is in a restart loop. A service that does not run gives launchd's last
+   exit code, and for 78 the same fix as check 7 (O15).
 9. Preflight of the task environment (§10.4).
 10. Lease: no live lease, a live lease of a known run, or a live lease of a deploy (its holder `deploy@<host>`).
 11. Last runs: the last scheduled and the last button run ended ok, or their failure reasons.
@@ -827,7 +838,7 @@ question dialog:
 **Made during execution (2026-12-02):**
 - **O6.** On Windows the wrapper restarts the web process in place after a hold (§8).
 - **O7.** The macOS OS tests run from a throwaway copy on the Mac's internal disk, because a LaunchAgent on
-  `/Volumes/Development` fails with EX_CONFIG (78). The plan's ledger (Task 17) records it.
+  `/Volumes/Development` fails with EX_CONFIG (78). The plan's ledger (Task 17) records it. Retired by O15.
 - **O8.** A watchdog trigger on Windows starts a dead wrapper again, on the condition that no console window opens
   (§8).
 - **O9.** `relocate` keeps the install manifest in step (§9).
@@ -846,6 +857,21 @@ question dialog:
 - **O14 (2026-12-03).** A further finding of that review is fixed: the HF deploy wrote the stage from the archive with
   a POSIX check of each member name, so on a Windows workstation a name with a backslash could write outside the stage
   (§12.5). The stage now takes only names of a fixed character set and checks that each write stays inside it.
+
+**Made after the merge of PR #676 (2026-12-04):**
+- **O15.** The Mac acceptance (plan Task 20) found that the system-mode web service never started. macOS denies
+  launchd's spawn helper a new file on the external `Development` disk, so launchd ended each start with exit 78
+  (`EX_CONFIG`) and tried again every 10 s; the nightly task has the same setting. The owner chose "A": launchd's native
+  capture moves to `<home of the run-as account>/Library/Logs/lakehouse/` on the internal disk (§5), a further log off
+  `Development`. The rejected option "B", a capture by the wrapper itself, would lose a failure before the wrapper
+  starts, which is the reason for the capture. With it:
+  - `doctor` names a launchd start that failed this way and the command that shows why (§10.2 checks 7 and 8). The
+    launchd status read `78: EX_CONFIG` as the text `78:`, so check 7 passed a task that launchd could not start; it
+    now reads the number.
+  - O7 is retired. It moved the macOS OS tests off `Development` after the same exit 78, and the cause was not found
+    then (the plan's ledger, Task 17). So no test met the install's own disk. The OS tests now run on `Development` and
+    use the product's location of the capture (§16).
+  - The acceptance checks that the native file belongs to the run-as account, not to root.
 
 **Open:** none.
 
@@ -884,7 +910,9 @@ question dialog:
 - **OS (CI, markers `macos`/`linux`/`windows`):** `service install/status/uninstall/restart` under a test label, as
   `tests/os/test_schedule_macos.py` does for the schedule; per backend, a kill of the web process (the wrapper
   restarts it), a kill of the wrapper (the OS manager restarts it, and no orphan remains), no restart after a normal
-  stop, each within a stated time (the plan sets it); the service definition has no run-time limit.
+  stop, each within a stated time (the plan sets it); the service definition has no run-time limit. On the Mac they
+  run from the tier tree on `Development`, and the service's launchd job writes its native capture where the product
+  puts it, so the tests meet the install's own disk (O15).
 - **HF (`hf_job` tier, test buckets):** `test_a_run_that_fails_before_its_catalog_leaves_a_failure_record`. The plan
   names which other HF tests re-run, because the run path changes.
 - **Install tier (new marker `install`, on a real local install, outside CI):** `doctor` is clean; the preflight with

@@ -88,7 +88,6 @@ from lakehouse.service.base import (
     service_command,
     service_environment,
     service_for_host,
-    service_native_log,
 )
 from lakehouse.services.account import AccountService
 from lakehouse.services.catalog import CatalogReads
@@ -646,7 +645,7 @@ def _deploy_activate(ctx: _Context) -> int:
     def running() -> bool:
         if service is None:
             return False
-        backend = ctx.deps.service_backend(command=service_command(manifest), native_log=service_native_log(manifest))
+        backend = ctx.deps.service_backend(command=service_command(manifest), native_log=True)
         return backend.status().running
 
     result = activate(
@@ -1049,7 +1048,7 @@ def _service(ctx: _Context) -> int:
         )
     system = manifest.mode == "system"
     env = service_environment(manifest)
-    backend = ctx.deps.service_backend(command=service_command(manifest), native_log=service_native_log(manifest))
+    backend = ctx.deps.service_backend(command=service_command(manifest), native_log=True)
     result: dict[str, Any] = {"command": "service", "status": "ok", "action": action}
     result["mode"] = "system" if system else "user"
     if action == "install":

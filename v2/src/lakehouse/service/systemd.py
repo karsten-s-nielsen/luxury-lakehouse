@@ -168,3 +168,7 @@ class SystemdService:
         return compare_files(
             {name: read_installed(folder / name) for name in rendered}, rendered, lambda _name, data: unit_keys(data)
         )
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        """None: systemd's journal keeps the wrapper's own output (spec §5)."""
+        return None

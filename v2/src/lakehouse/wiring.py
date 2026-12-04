@@ -171,7 +171,7 @@ def doctor_context(
     from lakehouse.ops.doctor import DoctorContext, run_child_process
     from lakehouse.ops.preflight import adapter_listing
     from lakehouse.schedule.base import ScheduleBackend, backend_for_host
-    from lakehouse.service.base import ServiceBackend, service_command, service_for_host, service_native_log
+    from lakehouse.service.base import ServiceBackend, service_command, service_for_host
 
     manifest = read_manifest(manifest_path(env))
     checks_env = _with_install_credentials(env, manifest)
@@ -190,7 +190,7 @@ def doctor_context(
     def service_backend() -> ServiceBackend:
         if manifest is None:  # the service checks skip an install without a manifest before they get here
             raise ValueError("the web service runs from an install: lakehouse init --lake <path> writes its manifest")
-        return service_for_host(command=service_command(manifest), native_log=service_native_log(manifest))
+        return service_for_host(command=service_command(manifest), native_log=True)
 
     return DoctorContext(
         env=checks_env,

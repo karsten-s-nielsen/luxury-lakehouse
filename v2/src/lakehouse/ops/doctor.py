@@ -49,9 +49,15 @@ from lakehouse.limits import OPEN_FILES_MINIMUM, raise_open_file_limit
 from lakehouse.mask import Masker, secret_values
 from lakehouse.ops.preflight import ListPining, active_pining
 from lakehouse.runs.failures import list_failure_records
-from lakehouse.schedule.base import ScheduleBackend
-from lakehouse.service.base import WEB_LOG, ServiceBackend, ServiceStatus, hold_path, service_environment
-from lakehouse.service.base import service_native_log as _native_log
+from lakehouse.schedule.base import TASK_NAME, ScheduleBackend
+from lakehouse.service.base import (
+    SERVICE_NAME,
+    WEB_LOG,
+    ServiceBackend,
+    ServiceStatus,
+    hold_path,
+    service_environment,
+)
 from lakehouse.services.runs import RunSummary
 from lakehouse.services.schedule import last_result_text
 from lakehouse.storage.base import Storage
@@ -93,6 +99,9 @@ _SESSION_SECRET: Final = "LAKEHOUSE_SESSION_SECRET"  # noqa: S105 - an environme
 _PINING_OWNER: Final = "PINING_FOR_THE_DATA_TOKEN"
 _PINING_TOKENS: Final = frozenset({_PINING_OWNER, "PINING_LIST_TOKEN"})
 _RUN_ENDED_BADLY: Final = frozenset({"failed", "interrupted"})
+# launchd's last exit code when it could not set a job up (sysexits EX_CONFIG): its program never started, so the job's
+# own logs hold nothing, and launchd's log lines name the job (local-install spec §10.2, owner decision O15).
+_LAUNCHD_SETUP_FAILED: Final = "78"
 _NO_RELEASE: Final = (
     "this install has no release yet: it runs from its clone, so the release checks do not apply; "
     "lakehouse deploy <host> makes one (deploy.md: deploy a release)"
@@ -471,6 +480,17 @@ def _pining_listing(probe: _Probe) -> Finding:
     return "ok", "; ".join(counts), None
 
 
+def _launchd_could_not_start(status_backend: str, last_result: str | None) -> bool:
+    return status_backend == "launchd" and last_result == _LAUNCHD_SETUP_FAILED
+
+
+def _launchd_reason(label: str) -> str:
+    """The fix of a job that launchd could not start: the command that shows launchd's own lines about it, which name
+    the job's label (the denied file, for example its native log, holds the label too)."""
+    command = f"/usr/bin/log show --last 1d --style compact --predicate 'eventMessage CONTAINS \"{label}\"'"
+    return f"{command} shows launchd's reason"
+
+
 def _schedule_task(probe: _Probe) -> Finding:
     manifest = probe.manifest()
     if probe.settings is None:
@@ -487,6 +507,9 @@ def _schedule_task(probe: _Probe) -> Finding:
         return "fail", f"the OS task is {drift.state}{differing}", fix
     status = backend.status()
     last = last_result_text(status)
+    if _launchd_could_not_start(status.backend, status.last_result):
+        detail = "the last start failed (exit 78): launchd could not start the task (EX_CONFIG), so it wrote no log"
+        return "fail", detail, _launchd_reason(TASK_NAME)
     if last.startswith("failed"):
         log = Path(manifest.log_dir) / SCHEDULE_LOG
         return "fail", f"the last start {last}", f"see {log}; lakehouse run --preflight names the step that fails"
@@ -508,7 +531,12 @@ def _service_web(probe: _Probe) -> Finding:
     log = Path(manifest.log_dir) / WEB_LOG
     status = probe.service_status
     if not status.running:
-        return "fail", "the service does not run", f"lakehouse service status; see {log}"
+        if _launchd_could_not_start(status.backend, status.last_result):
+            detail = "the service does not run: launchd could not start it (last exit code 78, EX_CONFIG)"
+            return "fail", detail, _launchd_reason(SERVICE_NAME)
+        code = status.last_result
+        known = f" (last exit code {code})" if code is not None and code.removeprefix("-").isdigit() else ""
+        return "fail", f"the service does not run{known}", f"lakehouse service status; see {log}"
     answer = probe.ctx.http_status(manifest.app_port)
     if answer != 200:
         return "fail", f"GET /signin on 127.0.0.1:{manifest.app_port} gave {answer or 'no answer'}", f"see {log}"
@@ -522,7 +550,8 @@ def _service_web(probe: _Probe) -> Finding:
     if delay is not None and delay >= RESTART_BACKOFF_S[-1] and web_young:
         loops.append("the wrapper restarts the web process at its longest pause")
     if loops:
-        return "fail", "; ".join(loops), f"see {log} and {_native_log(manifest)}"
+        native = backend.native_log_path(system=system, run_as=manifest.run_as)
+        return "fail", "; ".join(loops), f"see {log}" + (f" and {native}" if native is not None else "")
     return "ok", f"current, runs (wrapper pid {status.pid}), GET /signin answers 200", None
 
 
