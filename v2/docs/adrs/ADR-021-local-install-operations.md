@@ -11,7 +11,9 @@ decisions O10 to O12: the Windows check of the credentials file reads SIDs (owne
 install a staged file only from a checked copy (decision 1). Amended 2026-12-03 by owner decision O13: the credentials
 file is checked and read through one open of it (decision 1), and `init` finds its tools only in the absolute folders
 of its PATH (decision 5). Amended 2026-12-03 by owner decision O14: the HF deploy's stage refuses a member name that a
-Windows write reads as another path (decision 9).
+Windows write reads as another path (decision 9). Amended 2026-12-04 by owner decision O15: on macOS, launchd's native
+capture lives in the run-as account's `~/Library/Logs/lakehouse/` on the internal disk, because macOS does not let
+launchd create it on the external `Development` disk (decision 3).
 
 ## Context
 
@@ -69,6 +71,12 @@ Windows write reads as another path (decision 9).
      lasting stop on Windows is `lakehouse service uninstall`, not `schtasks /End`. The tasks run the wrapper with
      `pythonw.exe`, and the wrapper gives its child a console without a window, so no console window opens and takes
      the focus (the owner's condition).
+   - **Why launchd's native capture is on the internal disk (O15):** the wrapper's own failure before its log opens
+     goes to launchd's `StandardOutPath`. On the Mac the install is on the external `Development` disk, and macOS does
+     not let launchd's spawn helper create a file there (`System Policy: xpcproxy deny(1) file-write-create`), so
+     launchd never started the job and reported exit 78 (`EX_CONFIG`). The file is now
+     `~/Library/Logs/lakehouse/<label>.native.log` of the run-as account, which the install makes as that account,
+     never as root. A capture by the wrapper alone was rejected: it loses a failure before the wrapper starts.
 4. **The failure record.** A run that fails before its history row writes `runs/failed/<run id>.json` with the error
    type and the masked message; the next run folds it into the history (ADR-012 amendment 2026-12-01). A failed run is
    never silent again.

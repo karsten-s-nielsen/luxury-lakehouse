@@ -2,12 +2,16 @@
 test-only label, the real wrapper, and a tiny heartbeat child in place of the web app.
 
 What it proves: the wrapper starts a killed child again; launchd starts a killed wrapper again and its process group
-dies with it (no orphan); a normal stop (`launchctl kill SIGTERM`) is not started again.
+dies with it (no orphan); a normal stop (`launchctl kill SIGTERM`) is not started again; and launchd makes its native
+capture where the product puts it. On the Mac the tier tree and `tmp_path` are on the external `Development` disk, as
+the install is: a capture there stopped launchd from starting the job (exit 78, owner decision O15).
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Generator
@@ -24,14 +28,19 @@ pytestmark = pytest.mark.macos
 
 @pytest.fixture
 def service(tmp_path: Path) -> Generator[tuple[LaunchdService, Path], None, None]:
+    """The service as an install puts it: launchd's native capture in this account's ~/Library/Logs/lakehouse (the
+    product's place), the program and its own logs in `tmp_path`. The test removes its own capture file only."""
     command, beat, env = service_parts(tmp_path)
     name = f"com.lakehouse.v2-test-web-{uuid.uuid4().hex[:8]}"
-    backend = LaunchdService(name=name, command=command, native_log=tmp_path / "native.log")
+    backend = LaunchdService(name=name, command=command, native_log=True)
+    native = backend.native_log_path(system=False, run_as=None)
     backend.install_user(env=env)
     try:
         yield backend, beat
     finally:
         backend.uninstall()
+        if native is not None:
+            native.unlink(missing_ok=True)
 
 
 def _job_state(backend: LaunchdService) -> str:
@@ -53,6 +62,10 @@ def test_install_status_uninstall(service: tuple[LaunchdService, Path]) -> None:
     status = backend.status()
     assert (status.installed, status.running) == (True, True)
     assert status.pid == wrapper_pid(child)  # launchd's pid of the job is the wrapper's
+    assert sys.platform == "darwin"  # the module runs on macOS only; this also tells pyright on the other platforms
+    native = backend.native_log_path(system=False, run_as=None)
+    assert native is not None and native.is_file()  # launchd made its capture where the product puts it (O15)
+    assert native.stat().st_uid == os.getuid()  # as this account, not as root
 
 
 def test_a_killed_child_is_restarted_by_the_wrapper(service: tuple[LaunchdService, Path]) -> None:

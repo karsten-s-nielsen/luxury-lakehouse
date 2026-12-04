@@ -17,7 +17,7 @@ from typing import Final
 
 from lakehouse.credentials import CREDENTIALS_FILE_ENV, SECRET_REGISTRY
 from lakehouse.install.manifest import InstallManifest, manifest_path, read_manifest
-from lakehouse.schedule.base import TASK_NAME, check_env
+from lakehouse.schedule.base import check_env
 from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
 from lakehouse.wrapper.release import CHILD_PYTHON, CURRENT_LINK
 
@@ -136,14 +136,15 @@ def task_child_environment(manifest: InstallManifest, env: Mapping[str, str], *,
 @dataclass(frozen=True)
 class ScheduleSetup:
     """What a schedule backend and its service need on this install: the task environment, the mode and the run-as
-    account, the wrapper command (None: no manifest, the backend's own command), launchd's native capture, and the
-    folder of a system-mode task's rendered files. The CLI and the web composition both build it here (spec §3.5)."""
+    account, the wrapper command (None: no manifest, the backend's own command), whether launchd keeps its native
+    capture (in the run-as account's home, spec §5, owner decision O15), and the folder of a system-mode task's
+    rendered files. The CLI and the web composition both build it here (spec §3.5)."""
 
     env: dict[str, str]
     system: bool
     run_as: str | None
     command: list[str] | None
-    native_log: Path | None
+    native_log: bool
     stage_folder: Path | None
     manifest: InstallManifest | None
 
@@ -157,13 +158,13 @@ def schedule_setup(env: Mapping[str, str], *, lake_root: str, restricted_root: s
         named = env.get(CREDENTIALS_FILE_ENV)
         if named:
             task_env[CREDENTIALS_FILE_ENV] = str(Path(named).absolute())
-        return ScheduleSetup(check_env(task_env), False, None, None, None, None, None)
+        return ScheduleSetup(check_env(task_env), False, None, None, False, None, None)
     return ScheduleSetup(
         env=task_environment(manifest),
         system=manifest.mode == "system",
         run_as=manifest.run_as,
         command=task_command(manifest, log_name=SCHEDULE_LOG, child=SCHEDULE_CHILD),
-        native_log=Path(manifest.log_dir) / f"{TASK_NAME}.native.log",
+        native_log=True,
         stage_folder=Path(manifest.install_root) / STAGED_FOLDER,
         manifest=manifest,
     )

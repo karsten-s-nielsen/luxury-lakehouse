@@ -13,6 +13,7 @@ before anything is written.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shlex
 import sys
@@ -25,6 +26,7 @@ from typing import Final, Literal, Protocol
 from lakehouse.credentials import SECRET_REGISTRY
 
 __all__ = [
+    "NATIVE_LOG_FOLDER",
     "STOP_GRACE_SECONDS",
     "TASK_NAME",
     "WINDOWS_SCHTASKS",
@@ -34,12 +36,15 @@ __all__ = [
     "PrivilegedSteps",
     "ScheduleBackend",
     "ScheduleStatus",
+    "account_home",
     "backend_for_host",
     "check_env",
     "check_run_as",
     "compare_files",
     "default_command",
     "file_digest",
+    "make_native_log_folder",
+    "native_log_file",
     "next_run",
     "parse_cron",
     "read_installed",
@@ -52,6 +57,10 @@ __all__ = [
 ]
 
 TASK_NAME: Final = "lakehouse-v2-ingestion"
+# launchd's own capture of a job's output, in the run-as account's home on the internal disk (local-install spec §5,
+# owner decision O15). macOS does not let launchd's spawn helper create a file on an external disk such as the Mac's
+# `Development`, and launchd then never starts the job (exit 78, EX_CONFIG).
+NATIVE_LOG_FOLDER: Final = ("Library", "Logs", "lakehouse")
 # The time between SIGTERM and SIGKILL that a rendered launchd or systemd task gives a stopping run, which then
 # publishes its pending work at the run end (T3 spec D1; owner decision, 2026-10-31). launchd's own default is
 # "system-defined" (launchd.plist(5)), so the grace is set explicitly. HF Jobs kills about 2 s after SIGTERM and has no
@@ -257,6 +266,51 @@ def check_run_as(run_as: str | None, *, system: bool) -> str | None:
     return run_as
 
 
+def native_log_file(label: str, *, home: Path) -> Path:
+    """launchd's native capture of the job `label` for the account whose home folder is `home`: the file into which
+    launchd writes the job's own output, the wrapper's failure before its log opens (spec §5, owner decision O15)."""
+    return home.joinpath(*NATIVE_LOG_FOLDER, f"{label}.native.log")
+
+
+def account_home(user: str) -> Path:
+    """The home folder of the account `user`, from the user database: a system-mode launchd job writes its native
+    capture there (spec §5, O15). An account that this host does not know is an error, never a guessed folder."""
+    if sys.platform == "win32":  # launchd and its run-as accounts exist on macOS only
+        raise ValueError(f"the run-as account {user!r} has no POSIX home folder on Windows")
+    import pwd
+
+    try:
+        return Path(pwd.getpwnam(user).pw_dir)
+    except KeyError:
+        raise ValueError(f"the run-as account {user!r} does not exist on this host") from None
+
+
+def make_native_log_folder(path: Path, *, home: Path, account: str) -> None:
+    """Make the folder of launchd's native capture `path` as the account that runs the install, before launchd loads
+    the job: launchd creates the file but not its folder (spec §5, owner decision O15). A root step never makes it,
+    because root acts on no path that the operator's account can change (O12). An install run as root stops: the folder
+    it made would belong to root, and launchd's file there would fail again (review A29). A home folder that does not
+    exist, or a folder that this account cannot make, stops the install with the account that must make it."""
+    geteuid: Callable[[], int] | None = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        raise ValueError(
+            f"the install makes {path.parent} as {account}, not as root: run it without sudo; it prints the steps "
+            "that need root (local-install spec §7)"
+        )
+    if not home.is_dir():
+        raise ValueError(
+            f"the home folder {home} of the run-as account {account!r} does not exist: launchd's native log goes to "
+            f"{path} (local-install spec §5)"
+        )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot make {path.parent} for launchd's native log ({exc.strerror or exc}): make it as {account} with "
+            f"mkdir -p {shlex.quote(str(path.parent))}"
+        ) from exc
+
+
 _TOOLS: Final = {
     "schtasks": (r"%SystemRoot%\System32\schtasks.exe",),
     "powershell": (r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe",),
@@ -374,11 +428,11 @@ def backend_for_host(
     platform: str | None = None,
     has_systemd: bool | None = None,
     command: Sequence[str] | None = None,
-    native_log: Path | None = None,
+    native_log: bool = False,
 ) -> ScheduleBackend:
     """The native backend of this host: Task Scheduler, launchd, a systemd timer, or cron without systemd. `command`
     is the task's command (the install's wrapper command, local-install spec §7; None: `default_command()`), and
-    `native_log` launchd's capture of the job's own output (§5)."""
+    `native_log` turns on launchd's capture of the job's own output, in the run-as account's home (§5, O15)."""
     chosen = platform if platform is not None else sys.platform
     if chosen == "win32":
         from lakehouse.schedule.windows import WindowsBackend

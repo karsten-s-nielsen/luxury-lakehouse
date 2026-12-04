@@ -3,9 +3,12 @@ The real installs on each OS are `tests/os/test_schedule_*.py`."""
 
 from __future__ import annotations
 
+import os
 import plistlib
+import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +21,7 @@ from lakehouse.limits import OPEN_FILES_TARGET
 from lakehouse.schedule.base import (
     STOP_GRACE_SECONDS,
     TASK_NAME,
+    account_home,
     backend_for_host,
     check_env,
     command_line,
@@ -29,6 +33,7 @@ from lakehouse.schedule.hf_jobs import HfJobsSchedule
 from lakehouse.schedule.launchd import LaunchdBackend, render_plist
 from lakehouse.schedule.systemd import SystemdBackend, render_units
 from lakehouse.schedule.windows import WindowsBackend, render_task_xml
+from lakehouse.services.schedule import last_result_text
 
 COMMAND = ["C:/Program Files/Python/python.exe", "-m", "lakehouse.cli", "run", "--trigger", "schedule"]
 ENV = {"LAKEHOUSE_LAKE_ROOT": "D:/My Lake", "HF_HOME": "/Volumes/Development/hf"}
@@ -492,12 +497,121 @@ def test_each_backend_renders_the_wrapper_command(tmp_path: Path) -> None:
     assert command_line(WRAPPED).replace("%", r"\%") in line
 
 
+def _native(home: Path) -> Path:
+    return home / "Library" / "Logs" / "lakehouse" / f"{TASK_NAME}.native.log"
+
+
 def test_launchd_renders_the_side_file_and_the_native_log_keys(tmp_path: Path) -> None:
-    native = tmp_path / "logs" / f"{TASK_NAME}.native.log"
-    backend = LaunchdBackend(command=WRAPPED, home=tmp_path, native_log=native)
-    files = backend.render(WRAP_CRON, system=True, env=ENV, run_as="ops")
+    """launchd's native capture is in the run-as account's ~/Library/Logs/lakehouse on the internal disk: macOS does not
+    let launchd create it on the Mac's external `Development` disk, and the task then never starts (owner decision
+    O15). System mode takes the run-as account's home, user mode the backend's own; no install, no capture."""
+    homes = tmp_path / "homes"
+    backend = LaunchdBackend(command=WRAPPED, home=tmp_path / "me", native_log=True, home_of=lambda user: homes / user)
+    files = backend.render(WRAP_CRON, system=True, env=ENV, run_as="ops:staff")
     assert list(files) == [f"{TASK_NAME}.plist", f"{TASK_NAME}.cron"]
     plist = plistlib.loads(files[f"{TASK_NAME}.plist"])
-    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(native)
-    assert plist["EnvironmentVariables"]["LAKEHOUSE_NATIVE_LOG"] == str(native)
+    assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(_native(homes / "ops"))
+    assert plist["EnvironmentVariables"]["LAKEHOUSE_NATIVE_LOG"] == str(_native(homes / "ops"))
     assert files[f"{TASK_NAME}.cron"] == f"{WRAP_CRON}\n".encode()
+    user = plistlib.loads(backend.render(WRAP_CRON, system=False, env=ENV)[f"{TASK_NAME}.plist"])
+    assert user["StandardOutPath"] == str(_native(tmp_path / "me"))
+    bare = LaunchdBackend(command=WRAPPED, home=tmp_path).render(WRAP_CRON, system=False, env=ENV)
+    assert "StandardOutPath" not in plistlib.loads(bare[f"{TASK_NAME}.plist"])
+
+
+def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_path: Path) -> None:
+    """launchd creates the native file but not its folder. The install makes the folder as the run-as account: in user
+    mode before `bootstrap`, in system mode at the staging, which the operator runs (owner decision O15)."""
+    folder = _native(tmp_path).parent
+    seen: list[bool] = []
+
+    def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if list(args)[1:2] == ["bootstrap"]:
+            seen.append(folder.is_dir())
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    LaunchdBackend(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501, native_log=True).install(
+        WRAP_CRON, system=False, env=ENV
+    )
+    assert seen == [True]
+    homes = tmp_path / "homes"
+    (homes / "ops").mkdir(parents=True)
+    staged = LaunchdBackend(
+        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+    )
+    staged.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
+    assert _native(homes / "ops").parent.is_dir()
+
+
+def test_a_native_log_folder_that_the_staging_cannot_make_stops_with_the_account(tmp_path: Path) -> None:
+    """A home that does not exist, or a file where the folder must be: the staging stops and names the account that must
+    make the folder, before any file is staged (owner decision O15)."""
+    homes = tmp_path / "homes"
+
+    def stage(user: str) -> None:
+        backend = LaunchdBackend(
+            command=WRAPPED,
+            home=tmp_path,
+            native_log=True,
+            home_of=lambda name: homes / name,
+            system_dir=tmp_path / "d",
+        )
+        backend.stage_system(WRAP_CRON, env=ENV, run_as=user, folder=tmp_path / "staged")
+
+    with pytest.raises(ValueError, match=r"home folder .* of the run-as account 'ghost' does not exist"):
+        stage("ghost")
+    (homes / "ops" / "Library").mkdir(parents=True)
+    (homes / "ops" / "Library" / "Logs").write_text("a file where the folder must be", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"make it as ops"):
+        stage("ops")
+    assert not (tmp_path / "staged").exists()
+
+
+def test_launchd_status_reads_the_number_of_a_named_exit_code(tmp_path: Path) -> None:
+    """`launchctl print` names a sysexits code: `last exit code = 78: EX_CONFIG`. The status took `78:`, which no reader
+    counts as a failure, so `doctor` passed a task that launchd could not start (owner decision O15)."""
+    shown = "\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n"
+    launchd = LaunchdBackend(
+        command=WRAPPED, run=Recorder({("launchctl", "print"): (0, shown)}), tool=str, home=tmp_path
+    )
+    launchd.install(WRAP_CRON, system=False, env=ENV)
+    assert launchd.status().last_result == "78"
+    assert last_result_text(launchd.status()) == "failed (exit 78)"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the POSIX user database")
+def test_account_home_reads_the_user_database() -> None:
+    """The default `home_of` of a system-mode launchd job: the account's home from the user database, never a guessed
+    `/Users/<name>`, and an unknown account is the declared error (review A27: every other test injects `home_of`, so a
+    guessed home passed them all, and on the Mac a wrong home gives exit 78 again)."""
+    assert sys.platform != "win32"  # the skip above; this also tells pyright on Windows
+    import pwd
+
+    me = pwd.getpwuid(os.getuid())
+    assert account_home(me.pw_name) == Path(me.pw_dir)
+    unknown = "lakehouse-no-such-account-0f3a"
+    with pytest.raises(
+        ValueError, match=rf"^{re.escape(f'the run-as account {unknown!r} does not exist on this host')}$"
+    ):
+        account_home(unknown)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows has no POSIX user database")
+def test_account_home_is_an_error_on_windows() -> None:
+    with pytest.raises(ValueError, match="no POSIX home folder on Windows"):
+        account_home("ops")
+
+
+def test_the_native_log_folder_is_never_made_as_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A staging run with `sudo` would make a root-owned folder in the run-as account's home, and launchd's file there
+    would fail again with exit 78 (review A29). The install refuses before it makes the folder or stages a file: it
+    prints its root steps and runs as the operator (spec §7)."""
+    homes = tmp_path / "homes"
+    (homes / "ops").mkdir(parents=True)
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    backend = LaunchdBackend(
+        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+    )
+    with pytest.raises(ValueError, match="not as root"):
+        backend.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
+    assert not (homes / "ops" / "Library").exists() and not (tmp_path / "staged").exists()

@@ -226,3 +226,8 @@ class WindowsService:
         found = self._schtasks("/Query", "/TN", self._name, "/XML", check=False)
         kept = found.stdout.strip().encode("utf-16") if found.returncode == 0 and found.stdout.strip() else None
         return compare_files({f"{self._name}.xml": kept}, rendered, task_keys)
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        """None: Task Scheduler keeps no native capture, and the task's last result covers the wrapper's own failure
+        (spec §5)."""
+        return None

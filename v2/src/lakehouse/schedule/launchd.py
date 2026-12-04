@@ -9,6 +9,7 @@ does not read.
 
 from __future__ import annotations
 
+import getpass
 import itertools
 import os
 import plistlib
@@ -28,11 +29,14 @@ from lakehouse.schedule.base import (
     Drift,
     PrivilegedSteps,
     ScheduleStatus,
+    account_home,
     check_env,
     check_run_as,
     compare_files,
     default_command,
     file_digest,
+    make_native_log_folder,
+    native_log_file,
     next_run,
     parse_cron,
     read_installed,
@@ -45,7 +49,9 @@ from lakehouse.wrapper.logsink import NATIVE_LOG_ENV
 __all__ = ["LaunchdBackend", "render_plist"]
 
 _MAX_INTERVALS: Final = 500
-_LAST_EXIT: Final = re.compile(r"last exit code = (\S+)")
+# The number only: `launchctl print` names a sysexits code (`last exit code = 78: EX_CONFIG`), and a reader that took
+# `78:` counted no failure (owner decision O15).
+_LAST_EXIT: Final = re.compile(r"last exit code = (\(never exited\)|-?\d+)")
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -136,7 +142,8 @@ class LaunchdBackend:
         home: Path | None = None,
         system_dir: Path = Path("/Library/LaunchDaemons"),
         uid: int | None = None,
-        native_log: Path | None = None,
+        native_log: bool = False,
+        home_of: Callable[[str], Path] = account_home,
     ) -> None:
         self._name = name
         self._command = list(command) if command is not None else default_command()
@@ -147,11 +154,33 @@ class LaunchdBackend:
         getuid: Callable[[], int] | None = getattr(os, "getuid", None)
         self._uid = uid if uid is not None else (getuid() if getuid is not None else 0)
         self._native_log = native_log
+        self._home_of = home_of
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
             return self._system_dir / f"{self._name}.plist", "system"
         return self._home / "Library" / "LaunchAgents" / f"{self._name}.plist", f"gui/{self._uid}"
+
+    def _native_home(self, system: bool, run_as: str | None) -> Path:
+        """The home folder of the account that the job runs as: the run-as account's in system mode, this backend's in
+        user mode."""
+        if not system:
+            return self._home
+        return self._home_of(_user_group(check_run_as(run_as, system=True) or "")[0])
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        """launchd's native capture of this task, on the internal disk (local-install spec §5, owner decision O15), or
+        None when the task keeps none (an install without a manifest)."""
+        if not self._native_log:
+            return None
+        return native_log_file(self._name, home=self._native_home(system, run_as))
+
+    def _make_native_folder(self, *, system: bool, run_as: str | None) -> None:
+        """Make the native capture's folder as this account, before launchd loads the task (O15)."""
+        native = self.native_log_path(system=system, run_as=run_as)
+        if native is not None:
+            account = _user_group(run_as or "")[0] if system else getpass.getuser()
+            make_native_log_folder(native, home=self._native_home(system, run_as), account=account)
 
     def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
         """The plist and its `.cron` side file, which launchd does not read (`status` does)."""
@@ -162,7 +191,7 @@ class LaunchdBackend:
             env=env,
             system=system,
             run_as=run_as,
-            native_log=self._native_log,
+            native_log=self.native_log_path(system=system, run_as=run_as),
         )
         return {f"{self._name}.plist": plist, f"{self._name}.cron": (parse_cron(cron).text + "\n").encode("utf-8")}
 
@@ -172,8 +201,10 @@ class LaunchdBackend:
         return compare_files({name: read_installed(folder / name) for name in rendered}, rendered, _keyed)
 
     def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
-        """The LaunchDaemon's files in `folder`, and the commands that put them in place (local-install spec §7)."""
+        """The LaunchDaemon's files in `folder`, and the commands that put them in place (local-install spec §7). The
+        native capture's folder is made first, as the operator (the run-as account), never by a root step (O12, O15)."""
         rendered = self.render(cron, system=True, env=env, run_as=run_as)
+        self._make_native_folder(system=True, run_as=run_as)
         files = stage_files(folder, rendered)
         plist = shlex.quote(str(self._system_dir / f"{self._name}.plist"))
         # root installs each file from a checked copy, never the staged file that the operator can still change (O12)
@@ -199,6 +230,7 @@ class LaunchdBackend:
 
     def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
         files = self.render(cron, system=system, env=env, run_as=run_as)  # a refused secret writes nothing
+        self._make_native_folder(system=system, run_as=run_as)  # launchd creates the file but not its folder (O15)
         path, domain = self._place(system)
         path.parent.mkdir(parents=True, exist_ok=True)
         for name, data in files.items():

@@ -14,7 +14,7 @@ import hashlib
 import plistlib
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,16 +37,66 @@ ENV = {"LAKEHOUSE_LAKE_ROOT": "/inst/lake", "APP_PORT": "7860"}
 NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
+def _native(home: Path) -> Path:
+    return home / "Library" / "Logs" / "lakehouse" / f"{SERVICE_NAME}.native.log"
+
+
+def _homes(tmp_path: Path) -> Callable[[str], Path]:
+    """The user database of a test: each account's home folder under `tmp_path/homes`."""
+    return lambda user: tmp_path / "homes" / user
+
+
 def test_launchd_service_keeps_alive_on_failure_only(tmp_path: Path) -> None:
-    native = tmp_path / "logs" / f"{SERVICE_NAME}.native.log"
-    files = LaunchdService(command=WRAPPED, home=tmp_path, native_log=native).render(system=True, env=ENV, run_as="ops")
+    """The native capture is in the run-as account's ~/Library/Logs/lakehouse on the internal disk, never in the
+    install's logs folder: on the Mac's external `Development` disk launchd cannot create it and never starts the
+    service (owner decision O15)."""
+    backend = LaunchdService(command=WRAPPED, home=tmp_path, native_log=True, home_of=_homes(tmp_path))
+    files = backend.render(system=True, env=ENV, run_as="ops")
     plist = plistlib.loads(files[f"{SERVICE_NAME}.plist"])
+    native = _native(tmp_path / "homes" / "ops")
     assert plist["KeepAlive"] == {"SuccessfulExit": False} and plist["RunAtLoad"] is True
     assert "AbandonProcessGroup" not in plist  # launchd kills the job's process group when the wrapper dies
     assert plist["StandardOutPath"] == plist["StandardErrorPath"] == str(native)
     assert plist["EnvironmentVariables"]["LAKEHOUSE_NATIVE_LOG"] == str(native)
+    assert backend.native_log_path(system=True, run_as="ops") == native
+    assert backend.native_log_path(system=False, run_as=None) == _native(tmp_path)
     assert plist["ExitTimeOut"] == SERVICE_STOP_SECONDS
     assert plist["ProgramArguments"] == WRAPPED and (plist["UserName"], plist["GroupName"]) == ("ops", "staff")
+
+
+def test_launchd_service_makes_the_native_log_folder_before_launchd_loads_it(tmp_path: Path) -> None:
+    """launchd creates the native file but not its folder: `install_user` makes the folder before `bootstrap` (owner
+    decision O15)."""
+    seen: list[bool] = []
+
+    def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if list(args)[1:2] == ["bootstrap"]:
+            seen.append(_native(tmp_path).parent.is_dir())
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    LaunchdService(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501, native_log=True).install_user(env=ENV)
+    assert seen == [True]
+
+
+def test_launchd_service_status_reads_the_number_of_a_named_exit_code(tmp_path: Path) -> None:
+    """`launchctl print` says `last exit code = 78: EX_CONFIG` for a service that launchd could not start; the status
+    keeps the number, which `doctor` explains (owner decision O15)."""
+    shown = "\tstate = spawn scheduled\n\truns = 7\n\tlast exit code = 78: EX_CONFIG\n"
+
+    def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(args), 0, shown if list(args)[1:2] == ["print"] else "", "")
+
+    backend = LaunchdService(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501)
+    backend.install_user(env=ENV)
+    status = backend.status()
+    assert (status.running, status.last_result, status.restarts) == (False, "78", 6)
+
+
+def test_only_launchd_has_a_native_log_file(tmp_path: Path) -> None:
+    """systemd keeps the wrapper's own output in its journal, and Task Scheduler keeps none (spec §5)."""
+    assert SystemdService(command=WRAPPED, home=tmp_path).native_log_path(system=True, run_as="ops") is None
+    assert WindowsService(command=WRAPPED, user=r"host\ops").native_log_path(system=True, run_as=r"host\ops") is None
+    assert LaunchdService(command=WRAPPED, home=tmp_path).native_log_path(system=False, run_as=None) is None
 
 
 def test_systemd_service_restarts_on_failure_in_its_control_group(tmp_path: Path) -> None:
@@ -209,9 +259,12 @@ def test_posix_system_services_install_the_staged_file_through_the_check(tmp_pat
     """Root installs the staged unit or plist only from a checked copy (owner decision O12): no `sudo cp` of a file
     that the operator's account can still change."""
     daemons, units = Path("/Library/LaunchDaemons"), Path("/etc/systemd/system")
-    native = tmp_path / "logs" / f"{SERVICE_NAME}.native.log"
-    launchd = LaunchdService(command=WRAPPED, home=tmp_path, native_log=native, system_dir=daemons)
+    (tmp_path / "homes" / "ops").mkdir(parents=True)
+    launchd = LaunchdService(
+        command=WRAPPED, home=tmp_path, native_log=True, home_of=_homes(tmp_path), system_dir=daemons
+    )
     steps = launchd.stage_system(env=ENV, run_as="ops", folder=tmp_path / "staged")
+    assert _native(tmp_path / "homes" / "ops").parent.is_dir()  # made as the operator, never by a root step (O12, O15)
     [plist] = steps.files
     digest = hashlib.sha256(plist.read_bytes()).hexdigest()
     assert steps.commands == (

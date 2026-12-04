@@ -6,7 +6,9 @@
 **Status:** APPROVED by the owner on 2026-12-01 ("Approve the plan (Recommended)"), with the spec amendments PA-1 to
 PA-3. Reviewers A and B approved round 3 (sha256 `cd2db6c41898c0e3ea2106a43c7c57a03b7701c098e04cd173698e33d77ae8aa`;
 reports `D:\Development\_reviews\2026-12-01-v2-local-install-plan-r3-{A,B}.md`). After that approval the text changed
-only to record the owner's approval in this status line. Rounds 2 and 3 answered rounds 1 and 2 (§ "Dispositions").
+to record the owner's approval in this status line and, after the merge of PR #676, to add Task 23, which carries out
+owner decision O15 (the owner chose option "A" on 2026-12-04; spec §15). The owner approved the text of Task 23 on
+2026-12-04 ("Approve Task 23 (Recommended)"). Rounds 2 and 3 answered rounds 1 and 2 (§ "Dispositions").
 
 **Goal:** Make a local v2 install, first the Mac Mini, a first-class install like HF: scheduled and button runs that get
 their secrets and keep their output, a failure reason for every run, the web app as a supervised OS service, the
@@ -901,6 +903,53 @@ folder `/Volumes/Development/lakehouse/tier/layout-proof/`.
 - [ ] **Step 4:** the push, the pull request and, after CI (all three OS tiers, PA-3) is green, the merge: each on its
   own owner yes. A CI failure is fixed in the same cycle commit: the amended commit needs the owner's yes, and its
   force-push needs a separate yes; then Step 3 runs again.
+
+### Task 23: launchd's native capture on the internal disk (owner decision O15, after the merge of PR #676)
+
+Task 20 Step 5 put both LaunchDaemons in place, but launchd never started the web service: macOS denied launchd's
+spawn helper the native file on `Development` (spec §5, §15 O15). One branch `fix/v2-launchd-native-log` from `main`,
+one commit, each gate on the owner's yes.
+
+**Files:**
+- Modify: `src/lakehouse/schedule/base.py` (the location rule `native_log_file`, `account_home`), `schedule/launchd.py`
+  and `service/launchd.py` (the backends find the file at render time, make its folder before launchd loads the job,
+  and read the exit code's number), `service/base.py` (the backend names its native file; `service_native_log` goes),
+  `service/systemd.py`, `service/windows.py`, `install/taskenv.py` (`ScheduleSetup.native_log` becomes a switch),
+  `cli.py`, `wiring.py`, `ops/doctor.py` (checks 7 and 8 name a launchd start that failed with 78).
+- Test: `tests/unit/test_schedule_render.py` (the location rule, the folder, `account_home`, no staging as root, the
+  exit code's number), `test_service_render.py`, `test_doctor.py`, and `tests/os/test_service_macos.py` (the
+  product's location, on `Development`).
+- Docs: spec §5, §10.2, §15, §16; ADR-021; `deploy.md` (step 4: the SSH login for the printed commands, the native
+  log's folder); `troubleshooting.md`; `TODO.md`; the `v2` version 0.3.1 with `uv lock`.
+
+**Interfaces:**
+- `native_log_file(label: str, *, home: Path) -> Path` in `schedule/base.py`: `home/Library/Logs/lakehouse/<label>.native.log`.
+- `account_home(user: str) -> Path` in `schedule/base.py`: the account's home folder from the user database; an
+  unknown account is a `ValueError`.
+- `LaunchdBackend` and `LaunchdService` take `native_log: bool` and `home_of: Callable[[str], Path] = account_home`, and
+  give `native_log_path(*, system: bool, run_as: str | None) -> Path | None`: the run-as account's home in system mode,
+  the backend's `home` in user mode. `ServiceBackend.native_log_path` is `None` for systemd and Windows.
+
+- [ ] **Step 1: RED on the Mac.** Run `tests/os/test_service_macos.py` of `main` from the tier tree on `Development`
+  (no O7 copy). Expected: FAIL; launchd shows `last exit code = 78: EX_CONFIG` and the native file never appears.
+- [ ] **Step 2: Write the failing unit tests.** The plist's `StandardOutPath` is `<home>/Library/Logs/lakehouse/
+  <label>.native.log` for each mode (the run-as account's home in system mode); `install` and `stage_system` make the
+  folder before `launchctl bootstrap`, and a folder that the install cannot make stops with the account's name; the
+  status reads `78` from `last exit code = 78: EX_CONFIG`; `last_result_text` gives `failed (exit 78)`; `doctor`
+  checks 7 and 8 fail on 78 with `/usr/bin/log show` and the label in the fix. Expected: each fails. After the A/B
+  review (A27 to A29): `account_home` gives a known account's home from the user database and refuses an unknown one
+  (a guessed `/Users/<name>` fails it); an exit 78 under Task Scheduler or systemd is an ordinary failure; the
+  staging refuses to make the native log's folder as root.
+- [ ] **Step 3: Implement** to the interfaces above. Expected: the unit tests pass; ruff, format and pyright for
+  Windows, Linux and Darwin are clean.
+- [ ] **Step 4: GREEN on the Mac.** The OS tests from `Development` with the product's location, then the full Mac tier.
+  Expected: all pass; the test's native file is in `~/Library/Logs/lakehouse/` and the test removes it.
+- [ ] **Step 5:** the docs above, the version and `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 6 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI; then
+  `deploy mac-mini` (and the HF targets, if the owner says so) and the re-stage of both LaunchDaemons.
+- [ ] **Step 7 (owner):** the printed `sudo` commands: log in with `ssh karsten@192.168.68.59` and paste them at the
+  Mac's prompt (an `ssh host '<command>'` line loses its inner quotes in Windows PowerShell 5.1).
+- [ ] **Step 8:** Task 20 Steps 7 to 9 (`doctor`, the acceptance, one reboot), and the native files belong to `karsten`.
 
 ---
 
