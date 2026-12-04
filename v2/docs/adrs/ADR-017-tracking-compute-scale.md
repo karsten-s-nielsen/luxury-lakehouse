@@ -158,8 +158,9 @@ match and of the code, which is what the skip key states. A change of `compute/f
 so every tracking match was computed again once after this change.
 
 **The stop check (item 5).** A scorer checks for a stop before each wave (pitch_control) or each chunk
-(shape_graphs). No code reads `compute.check_every_frames` any more. The setting stays in the settings model,
-because `Settings` forbids unknown keys and a saved config holds the key.
+(shape_graphs). No code reads `compute.check_every_frames` any more. Amendment 2026-12 (TODO V2-3, local-install
+spec §13.3): the setting and `ComputeControl.check_every` are gone. A saved config that still holds the key loads,
+because the loader drops a retired key with one warning; `lakehouse config prune` removes it from a lake's config.
 
 **The gates that moved with the two scorers (the last paragraph of item 9), on the Mac lake on 2026-11-26**
 (264 matches, 169 with tracking; Apple M4 Pro; numba backend):

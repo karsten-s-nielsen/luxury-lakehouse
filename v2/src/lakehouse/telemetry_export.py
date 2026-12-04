@@ -79,6 +79,8 @@ class LakeSpanExporter(SpanExporter):
                     flavour=flavour,
                     cost_usd=cost_usd,
                     cost_error=cost_error,
+                    error_type=_str_or_none(attrs.get("lakehouse.error_type")),
+                    error=_str_or_none(attrs.get("lakehouse.error")),
                 )
             )
         if rows:

@@ -1,6 +1,6 @@
 [project]
 name = "lakehouse"
-version = "0.2.1"
+version = "0.3.0"
 description = "Lakehouse v2: ingestion of open soccer data into a DuckLake catalog with typed bronze and conformed dimensions."
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -101,6 +101,8 @@ markers = [
     "hf_job: runs inside an owner-launched HF Job with the Job secrets",
     "hf_space: runs inside an owner-launched HF Job that holds only the Space token",
     "bench: production-scale benchmark (Mac Mini)",
+    "install: runs on a real local install, outside CI (local-install spec 16)",
+    "secrets(*names, optional=()): the registry secrets that an opt-in test needs (local-install spec 13.1)",
     "integration: exercises the web/socket.io stack end to end (spec §11)",
     "windows: needs a Windows host",
     "macos: needs a macOS host",
@@ -164,7 +166,12 @@ name = "Only storage and the HF Jobs scheduler import huggingface_hub"
 type = "forbidden"
 source_modules = ["lakehouse"]
 forbidden_modules = ["huggingface_hub"]
-ignore_imports = ["lakehouse.storage.** -> huggingface_hub", "lakehouse.schedule.hf_jobs -> huggingface_hub"]
+ignore_imports = [
+    "lakehouse.storage.** -> huggingface_hub",
+    "lakehouse.schedule.hf_jobs -> huggingface_hub",
+    "lakehouse.deploy.hf -> huggingface_hub",
+    "lakehouse.ops.doctor_hf -> huggingface_hub",
+]
 unmatched_ignore_imports_alerting = "none"
 
 [[tool.importlinter.contracts]]

@@ -43,7 +43,6 @@ def test_for_layer_deadlines() -> None:
     assert one.soft_deadline == hard_one - timedelta(seconds=config.worst_match_seconds)
     assert two.hard_deadline == hard_two
     assert two.soft_deadline == hard_two - timedelta(seconds=config.worst_match_seconds)
-    assert one.check_every == config.check_every_frames
 
 
 def test_may_start_match_and_should_stop() -> None:

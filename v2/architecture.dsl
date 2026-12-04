@@ -25,6 +25,10 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
             lakeBucket = container "Lake bucket" "Published data, the DuckLake catalog, config and run records. Local folder or hf://buckets/<ns>/lake." "DuckLake on Parquet" "Database"
             restrictedBucket = container "Restricted bucket" "Bronze and raw files of private matches only. Never shared or made public." "Parquet" "Database"
             controlRepo = container "Lease ledger" "Single-writer lease on the HF lake: a private dataset repo whose head advances only by a parent-matched commit (T6)." "HF dataset repo" "Database"
+            cli = container "lakehouse CLI" "The install toolkit: init, doctor (17 local and 6 HF checks), status, deploy (a release over SSH, or the HF Spaces), schedule, service, relocate. Each printed fix runs as written." "Python, argparse"
+            wrapper = container "Process wrapper" "python -m lakehouse.mask: loads the credentials file, masks secrets in a rotating log, keeps the web process alive and holds it during a deploy (ADR-021)." "Python"
+            credentialsFile = container "Credentials file" "credentials.env in the user config folder, owner-only: one NAME=value line per registry secret. The secret store of a local install." "File" "Database"
+            installConfig = container "Install config" "bootstrap.json (the lake's roots) and install.json (the install manifest: roots, mode, tools, task records, deployed build). No secret." "JSON files" "Database"
         }
 
         pining = softwareSystem "Pining API" "The owner's private data API; lists and serves private-tier provider entries (needs an owner or list-only token)." "External"
@@ -35,8 +39,8 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
         operator -> opsSpace "Signs in and operates" "HTTPS, websocket"
         viewer -> opsSpace "Views monitoring only" "HTTPS"
         opsSpace -> hfPlatform "OAuth sign-in; triggers/reschedules the Job" "HTTPS, Jobs API"
-        opsSpace -> lakeBucket "Reads a local, sha256-checked copy of the published catalog version, and the config; writes config" "hf:// + HF_TOKEN"
-        opsSpace -> jobImage "Run now / schedule triggers the Job" "HF Jobs API"
+        opsSpace -> lakeBucket "Reads a local, sha256-checked copy of the published catalog version, and the config; writes config" "HF bucket + HF_TOKEN"
+        opsSpace -> jobImage "Run now / schedule triggers the Job; on a local install, Run now starts a run under the wrapper" "HF Jobs API, process"
         jobImage -> providers "Downloads deliveries" "HTTPS"
         jobImage -> pining "Lists and fetches private entries" "HTTPS + token"
         jobImage -> lakeBucket "Writes bronze, catalog, gold marts" "S3 gateway + DuckLake"
@@ -49,7 +53,7 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
         workflows -> services "Reads the card records, the detail of a card and the run timeline (WorkflowService)" "Python call"
         services -> schedule "Reads schedule status; applies changes" "Python call"
         schedule -> hfPlatform "Inspect/reschedule/suspend/resume/trigger" "Jobs API"
-        services -> lakeBucket "Reads a local, sha256-checked copy of the published catalog version, and the config; writes config" "hf:// + HF_TOKEN"
+        services -> lakeBucket "Reads a local, sha256-checked copy of the published catalog version, and the config; writes config" "HF bucket + HF_TOKEN"
         auth -> hfPlatform "OAuth authorization-code flow" "HTTPS"
 
         runEngine -> adapters "Fetches and parses each module" "Python call"
@@ -68,6 +72,15 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
         telemetry -> lakeBucket "Writes ops_card_matches, ops_card_counts and ops_card_runs, and the steps and log objects of the run" "DuckLake + objects"
         publishSink -> hfPlatform "Would publish gold datasets (OPTIONAL seam; build deferred)" "HF Hub API"
 
+        operator -> cli "Runs init, doctor, status, deploy and relocate; reads each fix" "Terminal, SSH"
+        cli -> installConfig "Writes the bootstrap file and the manifest; reads them for every check" "JSON"
+        cli -> lakeBucket "Reads the catalog for status and doctor; takes the lease of a deploy; relocates" "DuckLake"
+        cli -> wrapper "Holds the web process for a deploy or a restart" "Hold file"
+        cli -> hfPlatform "Deploys the two Spaces and checks them (doctor --hf)" "HF Hub API, deploy token"
+        wrapper -> credentialsFile "Loads the secrets at start; drops them from the child's environment" "File read"
+        wrapper -> opsSpace "Starts the web process from the current release and keeps it alive" "Process"
+        wrapper -> jobImage "Starts the scheduled run and the Run-button run; logs their output, masked" "Process"
+
         production = deploymentEnvironment "Hugging Face" {
             deploymentNode "Hugging Face" "The HF platform" "SaaS" {
                 deploymentNode "karstenskyt/ops Space" "Docker Space, 1 replica, OAuth" "Docker" {
@@ -85,14 +98,36 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
         }
 
         local = deploymentEnvironment "Local / Mac" {
-            deploymentNode "Operator machine (Windows / macOS / Linux)" "uv-run CLI and local Taipy app; native OS scheduled task" "uv, Python 3.12" {
-                localOps = containerInstance opsSpace
-                localJob = containerInstance jobImage
-                deploymentNode "Local disk" "A lake folder and a sibling restricted folder" "Filesystem" {
-                    localLake = containerInstance lakeBucket
-                    localRestricted = containerInstance restrictedBucket
+            # Each machine is a deployment group, so a model relationship joins instances on the same machine only:
+            # the workstation's CLI reaches the install through SSH alone.
+            workstationGroup = deploymentGroup "Workstation"
+            installGroup = deploymentGroup "Install"
+            deploymentNode "Workstation" "A clone of the repo, the hosts file and the workstation's credentials file" "Windows, macOS or Linux; uv" {
+                workstationCli = containerInstance cli workstationGroup
+                sshClient = infrastructureNode "SSH client" "Key-only; on the install, each tool runs by the absolute path of the manifest" "OpenSSH"
+            }
+            deploymentNode "Local install" "The Mac Mini, or any macOS, Linux or Windows host; system or user mode" "Python 3.12, uv" {
+                deploymentNode "OS service manager" "Runs the nightly run and the web service, each under the wrapper" "launchd, systemd or Task Scheduler" {
+                    localWrapper = containerInstance wrapper installGroup
+                }
+                deploymentNode "Current release" "releases/<v2 tree> with its venv and BUILD.json; the current link names it" "Filesystem" {
+                    localOps = containerInstance opsSpace installGroup
+                    localJob = containerInstance jobImage installGroup
+                    installCli = containerInstance cli installGroup
+                }
+                deploymentNode "Config folder" "The install's config folder (LAKEHOUSE_CONFIG_DIR)" "Filesystem" {
+                    localConfig = containerInstance installConfig installGroup
+                }
+                deploymentNode "Home folder" "The user config folder on the internal disk (owner decision O4)" "Filesystem" {
+                    localCredentials = containerInstance credentialsFile installGroup
+                }
+                deploymentNode "Lake volume" "A lake folder and a sibling restricted folder" "Filesystem" {
+                    localLake = containerInstance lakeBucket installGroup
+                    localRestricted = containerInstance restrictedBucket installGroup
                 }
             }
+            workstationCli -> sshClient "Sends a release (git archive) and the install's commands" "Process"
+            sshClient -> installCli "Runs the unpack, the build, the switch and doctor on the install" "SSH, key-only"
         }
     }
 
@@ -126,6 +161,16 @@ workspace "Luxury Lakehouse v2" "Serverless soccer-data lakehouse (DuckDB + Duck
             jobImage -> restrictedBucket "Writes private-match files"
             jobImage -> lakeBucket "Writes bronze and the card rows, builds dbt marts, publishes a catalog version"
             opsSpace -> lakeBucket "Reads the new catalog for the Runs, Monitoring and Workflows pages"
+            autoLayout
+        }
+
+        dynamic lakehouse "Dynamic_deploy" {
+            operator -> cli "Runs lakehouse deploy <host> on a workstation"
+            cli -> installConfig "Reads the install manifest: tools, roots, deployed build"
+            cli -> wrapper "Holds the web process (the hold file)"
+            cli -> lakeBucket "Takes the lease in its deploy form; switches current"
+            cli -> installConfig "Records the new build, still under the lease"
+            wrapper -> opsSpace "After the lease and the hold end, starts the web process again from the new release"
             autoLayout
         }
 

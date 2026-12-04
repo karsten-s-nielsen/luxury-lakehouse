@@ -5,11 +5,16 @@ writes `config/history/<version>.json`, so each version keeps who saved it, when
 version that the operator loaded and writes the next version, and the check and the write are one atomic step under
 `ConfigLock`: an in-process lock per lake (the Space is one process), plus an OS file lock on local storage (the app
 and the CLI can both write). A stale save raises `StaleSaveError`, which names the newer version and who saved it.
+
+A key that v2 no longer reads (`config/retired.py`) is dropped on load, with one warning that names it, so a lake's
+config keeps loading after the release that retired the key; `prune` saves the config without it (local-install
+spec §13.3).
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -20,6 +25,7 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from lakehouse.config.model import Settings
+from lakehouse.config.retired import RETIRED_KEYS, retired_keys_in, without_retired
 from lakehouse.errors import ConflictError, StaleSaveError
 from lakehouse.storage.base import Storage
 from lakehouse.storage.roots import normalise_root
@@ -32,6 +38,8 @@ _LOCK_DIR: Final = ".locks"
 _LOCK_NAME: Final = "config.lock"
 _LOCK_TIMEOUT_S: Final = 30.0
 _FIRST_SAVE: Final = "first save"
+# the standard logger: `lakehouse.logging` reaches the masker, and the config is below it
+_log = logging.getLogger("lakehouse.config.store")
 
 _registry_lock = threading.Lock()
 _process_locks: dict[str, threading.Lock] = {}
@@ -139,28 +147,85 @@ class ConfigStore:
         self._storage = storage
         self._lock = ConfigLock(storage)
 
-    def _read(self) -> _Document | None:
+    def _read_saved(self) -> _Document | None:
+        """The saved document as it is, retired keys included; None before the first save."""
         try:
             raw = self._storage.get("lake", CONFIG_KEY)
         except FileNotFoundError:
             return None
-        return self._parse(raw, CONFIG_KEY)
+        try:
+            return _Document.model_validate_json(raw)
+        except ValidationError as exc:
+            raise ValueError(f"{CONFIG_KEY} is not a valid config (check its schema_version): {exc}") from exc
+
+    def _read(self) -> _Document | None:
+        document = self._read_saved()
+        return None if document is None else self._checked(document, CONFIG_KEY)
 
     @staticmethod
-    def _parse(raw: bytes, key: str) -> _Document:
+    def _checked(document: _Document, key: str) -> _Document:
+        """The document without its retired keys, its settings checked."""
+        cleaned = document.model_copy(update={"settings": without_retired(document.settings)})
         try:
-            document = _Document.model_validate_json(raw)
-            Settings.model_validate(document.settings)
+            Settings.model_validate(cleaned.settings)
         except ValidationError as exc:
             raise ValueError(f"{key} is not a valid config (check its schema_version): {exc}") from exc
-        return document
+        return cleaned
+
+    @classmethod
+    def _parse(cls, raw: bytes, key: str) -> _Document:
+        try:
+            document = _Document.model_validate_json(raw)
+        except ValidationError as exc:
+            raise ValueError(f"{key} is not a valid config (check its schema_version): {exc}") from exc
+        return cls._checked(document, key)
 
     def load(self) -> tuple[Settings, int]:
-        """The saved config and its version. Before the first save, raise `FileNotFoundError`."""
-        document = self._read()
+        """The saved config and its version. A retired key is dropped, with one warning that names it. Before the
+        first save, raise `FileNotFoundError`."""
+        document = self._read_saved()
         if document is None:
             raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY}): save the install defaults first")
-        return Settings.model_validate(document.settings), document.version
+        for key in retired_keys_in(document.settings):
+            _log.warning(
+                "retired config key",
+                extra={"key": key, "reason": RETIRED_KEYS[key], "fix": "lakehouse config prune removes it"},
+            )
+        return Settings.model_validate(self._checked(document, CONFIG_KEY).settings), document.version
+
+    def retired_keys(self) -> list[str]:
+        """The retired keys that the saved config still holds (`doctor` warns; `prune` removes them). Before the first
+        save, raise `FileNotFoundError`."""
+        document = self._read_saved()
+        if document is None:
+            raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY})")
+        return retired_keys_in(document.settings)
+
+    def prune(self, *, operator: str) -> int:
+        """Save the config without its retired keys (`lakehouse config prune`, spec §13.3): the new version, or the
+        current one when the config holds no retired key (then nothing is written)."""
+        if not operator:
+            raise ValueError("a config save needs the operator's name")
+        with self._lock:
+            document = self._read_saved()
+            if document is None:
+                raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY})")
+            found = retired_keys_in(document.settings)
+            if not found:
+                return document.version
+            pruned = self._checked(document, CONFIG_KEY)
+            changes = [f"{key}: removed ({RETIRED_KEYS[key]})" for key in found]
+            return self._write(pruned.settings, version=document.version + 1, operator=operator, changes=changes)
+
+    def _write(self, settings: dict[str, Any], *, version: int, operator: str, changes: list[str]) -> int:
+        document = _Document(
+            version=version, saved_by=operator, saved_at=datetime.now(UTC), changes=changes, settings=settings
+        )
+        payload = document.model_dump_json(indent=2).encode("utf-8")
+        # History first: a crash between the two writes leaves the old version current, never a lost history.
+        self._storage.put("lake", _history_key(document.version), payload)
+        self._storage.put("lake", CONFIG_KEY, payload)
+        return document.version
 
     def save(self, draft: Settings, *, expected_version: int, operator: str) -> int:
         """Save `draft` as the next version. `expected_version` is the version the operator loaded (0 before the
@@ -179,18 +244,8 @@ class ConfigStore:
                     "Reload the config and make your change again."
                 )
             changes = [_FIRST_SAVE] if current is None else _changes(Settings.model_validate(current.settings), draft)
-            document = _Document(
-                version=current_version + 1,
-                saved_by=operator,
-                saved_at=datetime.now(UTC),
-                changes=changes,
-                settings=draft.model_dump(mode="json"),
-            )
-            payload = document.model_dump_json(indent=2).encode("utf-8")
-            # History first: a crash between the two writes leaves the old version current, never a lost history.
-            self._storage.put("lake", _history_key(document.version), payload)
-            self._storage.put("lake", CONFIG_KEY, payload)
-            return document.version
+            settings = draft.model_dump(mode="json")
+            return self._write(settings, version=current_version + 1, operator=operator, changes=changes)
 
     def history(self, limit: int = 500) -> list[ConfigVersionInfo]:
         """The saved versions, newest first, at most `limit`."""

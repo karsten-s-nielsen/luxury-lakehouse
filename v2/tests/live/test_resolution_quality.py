@@ -18,7 +18,8 @@ from lakehouse.resolve.truthset import measure, read_truthset, truthset_file, va
 from lakehouse.storage.local import LocalStorage
 from lakehouse.storage.roots import LAKE_ROOT_ENV, default_bootstrap_file, resolve_roots
 
-pytestmark = pytest.mark.live
+# the live lake it reads may be encrypted (the Mac's is)
+pytestmark = [pytest.mark.live, pytest.mark.secrets(optional=("LAKEHOUSE_ENCRYPTION_KEY",))]
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "truthset"
 PRECISION_TARGET = 0.99

@@ -60,6 +60,7 @@ __all__ = [
     "ItemSum",
     "LimitBreach",
     "Missing",
+    "StepCompleteness",
     "TimelineItem",
     "WorkflowOverview",
     "WorkflowPage",
@@ -236,6 +237,21 @@ class WorkflowPage:
 
 
 #: The limit check of one card run: its breaches, and a note for each measure that had no check.
+@dataclass(frozen=True)
+class StepCompleteness:
+    """How far one compute card got with the matches of one provider (local-install spec §11). Each match counts by
+    its newest visit of the card."""
+
+    card: str  # the card id
+    name: str  # the card's name, for a reader
+    provider: str
+    total: int  # the provider's matches in the lake
+    done: int  # the newest visit left a current result: written, done (current already) or empty (no rows)
+    failed: int  # the newest visit failed
+    deferred: int  # the newest visit was stopped (a deadline or a stop ended it); the next run continues
+    not_computed: int  # never visited: not reached in time, or new since the card's newest run
+
+
 _Verdict = tuple[tuple[LimitBreach, ...], Mapping[str, str]]
 
 
@@ -279,6 +295,34 @@ _NEWEST_RUN_SQL: Final = """
 SELECT run_id FROM workflow_runs GROUP BY run_id ORDER BY min(started_at) DESC, run_id DESC LIMIT 1
 """
 _IN_RUN_SQL: Final = "SELECT * FROM workflow_runs WHERE run_id = ?"
+# The completeness of each compute card for each provider (local-install spec §11). Each match counts by its newest
+# visit of the card. A provider counts for a card once the card visited one of its matches: a tracking card never
+# visits an events-only provider, which then is not "not computed" for it.
+_COMPLETENESS_SQL: Final = """
+WITH newest AS (
+    SELECT card, match_key, outcome,
+        row_number() OVER (PARTITION BY card, match_key ORDER BY started_at DESC, run_id DESC) AS n
+    FROM lake.main.ops_card_matches
+),
+visited AS (
+    SELECT newest.card, m.provider, newest.outcome
+    FROM newest JOIN lake.main.ops_matches AS m USING (match_key)
+    WHERE newest.n = 1
+),
+totals AS (
+    SELECT provider, count(DISTINCT match_key) AS total FROM lake.main.ops_matches GROUP BY provider
+)
+SELECT
+    v.card,
+    v.provider,
+    any_value(t.total) AS total,
+    count(*) AS visited,
+    count(*) FILTER (WHERE v.outcome IN ('written', 'done', 'empty')) AS done,
+    count(*) FILTER (WHERE v.outcome = 'failed') AS failed,
+    count(*) FILTER (WHERE v.outcome = 'abandoned') AS deferred
+FROM visited AS v JOIN totals AS t USING (provider)
+GROUP BY v.card, v.provider
+"""
 # The sums of the window, exact over every run in it, and the cost and note of the newest run in the window.
 _COSTS_SQL: Final = """
 WITH in_window AS (
@@ -536,6 +580,26 @@ class WorkflowService:
     def records(self) -> list[CardRecord]:
         """One record for each card, in the order of the cards."""
         return self.overview().records
+
+    def completeness(self) -> list[StepCompleteness]:
+        """How far each compute card got with the matches of each provider, from one read of the catalog
+        (local-install spec §11), in the order of the cards."""
+        rows = self._reads.read(lambda conn: _rows(conn, _COMPLETENESS_SQL), empty=[])
+        order = {card.id: index for index, card in enumerate(self._cards)}
+        found = [
+            StepCompleteness(
+                card=str(row["card"]),
+                name=self._by_id[str(row["card"])].name if str(row["card"]) in self._by_id else str(row["card"]),
+                provider=str(row["provider"]),
+                total=int(row["total"]),
+                done=int(row["done"]),
+                failed=int(row["failed"]),
+                deferred=int(row["deferred"]),
+                not_computed=int(row["total"]) - int(row["visited"]),
+            )
+            for row in rows
+        ]
+        return sorted(found, key=lambda item: (order.get(item.card, len(order)), item.card, item.provider))
 
     def _records(self, lake: _Lake) -> list[CardRecord]:
         states = self._lease_states(self._open_runs(lake.last.values()))

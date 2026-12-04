@@ -152,3 +152,17 @@ process may use. They are resource attributes of the run's tracer provider (ADR-
 **The key of the rate table.** `RATES_USD_PER_HOUR` is keyed by (platform, instance type) and dated by
 `RATE_TABLE_DATE`. A card row holds the rate and the date that priced it, so a later change of the table does not
 change an old estimate.
+
+## Amendment (2026-12-01, local-install cycle)
+
+**The error of a step.** A step that raises keeps its attributes on its span, and the span, its log line and its
+`TaskRow` carry `error_type` (the class name) and `error` (the message, masked and cut at 4,000 characters). Before
+this amendment a failed step showed only that it failed; the Runs page and `lakehouse status` now show why.
+
+**The failure record.** A run that fails before its history row is written (a missing key, a catalog that does not
+open, a crash before the run's commit) leaves no `ops_runs` row, so it was invisible. It now writes
+`runs/failed/<run id>.json` (`runs/failures.py`): the run id, the trigger, the start and end times, the last step
+that ended ok, and the error type and masked message. The next run folds each record into `ops_runs` (status
+`failed`) and `ops_errors` (kind `run_failed`) and removes it. Until then the Runs page, `lakehouse status` and
+`doctor` (`runs.last`, `runs.failures`) read the record itself, so a failed run is never silent (local-install spec
+§6).

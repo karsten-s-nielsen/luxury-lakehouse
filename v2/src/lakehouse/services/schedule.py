@@ -11,14 +11,16 @@ its OS task; `install` and `set` read the setting from the lake.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Final, Protocol, runtime_checkable
 
 from lakehouse.config.model import ScheduleConfig
 from lakehouse.runs.run import EXIT_CODES
-from lakehouse.schedule.base import ScheduleBackend, ScheduleStatus
+from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleBackend, ScheduleStatus, rendered_digest
 from lakehouse.services.settings import SettingsService
 
-__all__ = ["HfSchedule", "ScheduleService", "last_result_text"]
+__all__ = ["HfSchedule", "ScheduleService", "ScheduleState", "last_result_text"]
 
 #: The two results of the Windows Task Scheduler that are not the result of a start: the task has not run yet
 #: (`SCHED_S_TASK_HAS_NOT_RUN`, 0x41303) and the task runs now (`SCHED_S_TASK_RUNNING`, 0x41301).
@@ -62,6 +64,17 @@ class HfSchedule(Protocol):
     def status(self) -> ScheduleStatus: ...
 
 
+@dataclass(frozen=True)
+class ScheduleState:
+    """The OS task against the saved schedule (local-install spec §7): its status, its drift (None on HF), and the
+    exact commands that make a system-mode task current (empty when it is current, and in user mode, where saving the
+    schedule installs it)."""
+
+    status: ScheduleStatus
+    drift: Drift | None
+    commands: tuple[str, ...] = ()
+
+
 class ScheduleService:
     def __init__(
         self,
@@ -71,32 +84,85 @@ class ScheduleService:
         env: Mapping[str, str],
         system: bool = False,
         run_as: str | None = None,
+        stage_folder: Path | None = None,
     ) -> None:
         self._settings = settings
         self._backend = backend
         self._env = env
         self._system = system
         self._run_as = run_as
+        self._stage_folder = stage_folder
+
+    @property
+    def task_env(self) -> dict[str, str]:
+        """The environment that a task definition gets (`install.taskenv.schedule_setup`)."""
+        return dict(self._env)
+
+    @property
+    def system(self) -> bool:
+        return self._system
 
     def get(self) -> ScheduleStatus:
         return self._backend.status()
 
     def install(self) -> ScheduleStatus:
-        """`lakehouse schedule install`: install the saved schedule as the native OS task (idempotent); no save."""
+        """`lakehouse schedule install` in user mode: install the saved schedule as the native OS task (idempotent)."""
+        if self._system:
+            raise ValueError("a system-mode task is put in place with sudo: stage it (lakehouse schedule install)")
         backend = self._native()
+        backend.install(self._saved_cron(), system=False, env=self._env, run_as=self._run_as)
+        return backend.status()
+
+    def stage(self) -> PrivilegedSteps:
+        """System mode, without Python as root (spec §7): the task's files in the install folder, and the commands."""
+        if self._stage_folder is None:
+            raise ValueError("a system-mode task is staged in the install folder: write the manifest (lakehouse init)")
+        return self._native().stage_system(
+            self._saved_cron(), env=self._env, run_as=self._run_as, folder=self._stage_folder
+        )
+
+    def removal(self) -> tuple[str, ...]:
+        """System mode: the commands that remove the OS task."""
+        return self._native().system_removal()
+
+    def digest(self) -> str:
+        """The digest of the rendered task files: the install manifest records the installed task by it (spec §9)."""
+        rendered = self._native().render(self._saved_cron(), system=self._system, env=self._env, run_as=self._run_as)
+        return rendered_digest(rendered)
+
+    def state(self) -> ScheduleState:
+        """The status, the drift against the saved schedule, and (system mode) the commands that fix it."""
+        backend = self._backend
+        status = backend.status()
+        if isinstance(backend, HfSchedule) or self._settings is None:
+            return ScheduleState(status, None)
+        cfg = self._settings.load()[0].schedule
+        if cfg.enabled and cfg.cron is not None:
+            drift = backend.drift(cfg.cron, system=self._system, env=self._env, run_as=self._run_as)
+            if drift.state != "current" and self._system:
+                return ScheduleState(status, drift, self.stage().commands)
+            return ScheduleState(status, drift)
+        if status.installed:  # the saved schedule is off, and the OS task still runs
+            return ScheduleState(status, Drift("stale", ("enabled",)), backend.system_removal() if self._system else ())
+        return ScheduleState(status, Drift("current"))
+
+    def uninstall(self) -> ScheduleStatus:
+        """`lakehouse schedule uninstall` in user mode: remove the native OS task; the saved setting stays."""
+        if self._system:
+            raise ValueError(
+                "a system-mode task is removed with sudo: lakehouse schedule uninstall prints the commands"
+            )
+        backend = self._native()
+        backend.uninstall()
+        return backend.status()
+
+    def _saved_cron(self) -> str:
         cfg = self._service().load()[0].schedule
         if not cfg.enabled or cfg.cron is None:
             raise ValueError(
                 "the saved schedule is off: set schedule.cron and then schedule.enabled with lakehouse config set"
             )
-        backend.install(cfg.cron, system=self._system, env=self._env, run_as=self._run_as)
-        return backend.status()
-
-    def uninstall(self) -> ScheduleStatus:
-        """`lakehouse schedule uninstall`: remove the native OS task; the saved setting stays as it is."""
-        backend = self._native()
-        backend.uninstall()
-        return backend.status()
+        return cfg.cron
 
     def _service(self) -> SettingsService:
         if self._settings is None:
@@ -109,6 +175,9 @@ class ScheduleService:
         return self._backend
 
     def set(self, cfg: ScheduleConfig, *, expected_version: int, operator: str) -> ScheduleStatus:
+        """Save the schedule, then apply it. In system mode the web process cannot install the OS task (it runs as the
+        operator): it stages the files, and the page shows the commands (`state`); it never installs a second,
+        user-level task (spec §7)."""
         service = self._service()
         settings, _ = service.load()
         service.save(
@@ -121,8 +190,11 @@ class ScheduleService:
                 backend.resume()
             else:
                 backend.suspend()
+        elif self._system:
+            if cfg.enabled and cfg.cron is not None:
+                self.stage()
         elif cfg.enabled and cfg.cron is not None:
-            backend.install(cfg.cron, system=self._system, env=self._env, run_as=self._run_as)
+            backend.install(cfg.cron, system=False, env=self._env, run_as=self._run_as)
         else:
             backend.uninstall()
         return backend.status()

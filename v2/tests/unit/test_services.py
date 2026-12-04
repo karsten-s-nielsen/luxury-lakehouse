@@ -33,7 +33,7 @@ from lakehouse.resolve.model import ENTITIES
 from lakehouse.runs.progress import Progress as RunProgress
 from lakehouse.runs.progress import write_progress
 from lakehouse.runs.run import run_ingestion
-from lakehouse.schedule.base import ScheduleStatus
+from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleStatus
 from lakehouse.services.account import AccountService
 from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.filters import FilterDiff, FilterService
@@ -458,6 +458,19 @@ class FakeBackend:
     def status(self) -> ScheduleStatus:
         return ScheduleStatus("systemd", True, True, "0 6 * * *", None, None)
 
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        return {"task": cron.encode()}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        return Drift("current")
+
+    def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
+        self.calls.append(("stage", cron))
+        return PrivilegedSteps((), ())
+
+    def system_removal(self) -> tuple[str, ...]:
+        return ()
+
 
 class FakeHf:
     def __init__(self) -> None:
@@ -526,7 +539,7 @@ def test_schedule_install_and_uninstall_the_saved_schedule(kit: LakeKit) -> None
     save_settings(kit.storage, [active("idsse_public")])
     settings = SettingsService(kit.storage, ResolvedRoots(roots=kit.roots, source="cli"))
     backend = FakeBackend()
-    service = ScheduleService(settings, backend, env={"LAKEHOUSE_X": "1"}, system=True, run_as="ops")
+    service = ScheduleService(settings, backend, env={"LAKEHOUSE_X": "1"})
     with pytest.raises(ValueError, match="off"):
         service.install()
     assert backend.calls == []
@@ -535,7 +548,13 @@ def test_schedule_install_and_uninstall_the_saved_schedule(kit: LakeKit) -> None
     settings.save(on, expected_version=version, operator="ops")
     assert service.install().installed
     service.uninstall()
-    assert backend.calls == [("install", ("0 6 * * *", True, {"LAKEHOUSE_X": "1"})), ("uninstall", None)]
+    assert backend.calls == [("install", ("0 6 * * *", False, {"LAKEHOUSE_X": "1"})), ("uninstall", None)]
+    # system mode never installs or removes from Python (local-install spec §7): it stages and prints commands
+    system = ScheduleService(settings, backend, env={"LAKEHOUSE_X": "1"}, system=True, run_as="ops")
+    with pytest.raises(ValueError, match="sudo"):
+        system.install()
+    with pytest.raises(ValueError, match="sudo"):
+        system.uninstall()
     assert settings.load()[1] == version + 1  # install saved nothing
     with pytest.raises(ValueError, match="HF"):
         ScheduleService(settings, FakeHf(), env={}).install()

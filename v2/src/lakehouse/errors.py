@@ -8,6 +8,7 @@ __all__ = [
     "ArtifactUnavailableError",
     "ConfigError",
     "ConflictError",
+    "DeployError",
     "GuardStopError",
     "HttpStatusError",
     "InexactValueError",
@@ -21,6 +22,7 @@ __all__ = [
     "MissingRootError",
     "RateLimitedError",
     "RootMismatchError",
+    "ServiceError",
     "StaleCatalogError",
     "StaleSaveError",
     "StorageLimitError",
@@ -104,6 +106,16 @@ class LedgerUnavailableError(LakehouseError):
 class LeaseLedgerError(LakehouseError):
     """The lease ledger stopped an acquisition: a rate limit, an outage or an outcome it cannot decide. The run
     writes nothing; the CLI exits 1 (T6 spec D1)."""
+
+
+class DeployError(LakehouseError):
+    """A deploy stopped (local-install spec §12): a damaged copy, a release that does not build, or a rollback with
+    nothing to go back to. The message names the reason and the next step; the CLI exits 1."""
+
+
+class ServiceError(LakehouseError):
+    """The OS manager did not do what a `service` command needs (local-install spec §8), for example a web service that
+    still runs after its end was asked. The message names the reason and the next step; the CLI exits 1."""
 
 
 class StorageLimitError(LakehouseError):

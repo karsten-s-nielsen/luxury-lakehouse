@@ -53,8 +53,18 @@ jobs:
         run: uv run pyright
       - name: import-linter
         run: uv run lint-imports
+      - name: A user systemd manager for the Linux service tests
+        if: runner.os == 'Linux'
+        # A runner has no login session, so `systemctl --user` finds no manager; lingering starts one for this user.
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          runtime="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do [ -S "$runtime/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="$runtime" systemctl --user show-environment > /dev/null
       - name: pytest (default tier)
-        run: uv run pytest -m "not live and not hf and not bench"
+        run: uv run pytest -m "not live and not hf and not bench and not install"
         env:
           # the OS tests install and remove a real user-level task of this runner's OS (plan Task 24)
           LAKEHOUSE_OS_TESTS: "1"

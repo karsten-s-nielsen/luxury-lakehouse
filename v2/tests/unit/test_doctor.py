@@ -1,0 +1,700 @@
+"""`lakehouse doctor` (local-install spec §10.1, §10.2; plan Task 10): each of the 17 checks gives `ok` on a fixture
+install, and `warn` or `fail` with its exact fix when the install is broken the way the check is about.
+
+The breaks these catch: a check that cannot fail (each `..._fails_with_its_fix` test, and each test of a further
+condition of a check, watches it fail), a fix text that leaves the operator guessing, a doctor that prints a secret,
+an exit code that hides a failure, a JSON form that is not one object per check, and a table that hides the fix.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from clikit import Cli, refused_commands
+from credkit import write_credentials
+from lakekit import LakeKit
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
+
+import lakehouse.ops.doctor as doctor_module
+from lakehouse.config.model import ScheduleConfig
+from lakehouse.config.store import CONFIG_KEY, ConfigStore
+from lakehouse.credentials import CREDENTIALS_FILE_ENV, LoadedCredentials, read_credentials
+from lakehouse.errors import HttpStatusError, RootMismatchError
+from lakehouse.install.manifest import BuildRef, InstallManifest, TaskRecord
+from lakehouse.install.stamp import BUILD_FILE, BuildStamp, read_stamp, release_digest, write_stamp
+from lakehouse.install.taskenv import MINIMAL_PATH
+from lakehouse.ops.doctor import (
+    CHECK_IDS,
+    CheckResult,
+    ChildResult,
+    DoctorContext,
+    ServiceProcesses,
+    doctor_table,
+    run_check,
+    run_local_checks,
+)
+from lakehouse.runs.failures import FailureRecord, write_failure_record
+from lakehouse.runs.run import new_run_id, run_ingestion
+from lakehouse.schedule.base import Drift, ScheduleStatus
+from lakehouse.service.base import ServiceStatus, hold_path
+from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
+from lakehouse.storage.base import Storage
+from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
+from lakehouse.storage.lease import DEPLOY_RUN_ID_PREFIX, Lease, lease_key
+from lakehouse.wrapper.logsink import WRAPPER_LOG_PREFIX
+from lakehouse.wrapper.supervise import RESTART_BACKOFF_S, restart_note
+
+COMMIT, TREE, VERSION = "c0ffee" * 6 + "abcd", "7ee" * 13 + "e", "0.3.0"
+SESSION = "fake-session-secret-0123456789abcdef"
+PINING = "fake-pining-owner-token-0123456789abcdef"
+_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+CLOCK = NOW + timedelta(hours=1)
+_CREDENTIALS = f"LAKEHOUSE_SESSION_SECRET={SESSION}\nPINING_FOR_THE_DATA_TOKEN={PINING}\n"
+
+
+def _link(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)  # noqa: S603, S607
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def _off_volume(env: Any, lake_root: Path | None) -> LoadedCredentials:
+    """This fixture's credentials file counts as off the lake's volume (a test has one temporary volume only)."""
+    return read_credentials(env, lake_root=None)
+
+
+def _on_volume(env: Any, lake_root: Path | None) -> LoadedCredentials:
+    return read_credentials(env, lake_root=lake_root)
+
+
+class _Schedule:
+    def __init__(self) -> None:
+        self.drift_state = Drift("current")
+        self.last_result: str | None = "0"
+        self.next_run: datetime | None = NOW + timedelta(hours=3)
+
+    def status(self) -> ScheduleStatus:
+        return ScheduleStatus("launchd", True, True, "0 3 * * *", self.next_run, self.last_result)
+
+    def drift(self, cron: str, *, system: bool, env: Any, run_as: str | None = None) -> Drift:
+        return self.drift_state
+
+
+class _Service:
+    def __init__(self) -> None:
+        self.running = True
+        self.restarts: int | None = 0
+        self.drift_state = Drift("current")
+
+    def status(self) -> ServiceStatus:
+        return ServiceStatus("launchd", True, self.running, 4321 if self.running else None, "0", self.restarts)
+
+    def drift(self, *, system: bool, env: Any, run_as: str | None = None) -> Drift:
+        return self.drift_state
+
+
+@dataclass
+class _Install:
+    """A fixture install on the Mac's form: a lake after one scheduled run, a release with its stamp behind `current`,
+    the manifest, a credentials file, fake schedule and service backends, and every outside probe faked."""
+
+    kit: LakeKit
+    root: Path
+    release: Path
+    manifest: InstallManifest
+    env: dict[str, str]
+    schedule: _Schedule = field(default_factory=_Schedule)
+    service: _Service = field(default_factory=_Service)
+    child: ChildResult = field(default_factory=lambda: ChildResult(0, "preflight ok"))
+    children: list[tuple[list[str], dict[str, str], Path | None]] = field(
+        default_factory=list[tuple[list[str], dict[str, str], Path | None]]
+    )
+    http: int | None = 200
+    account: bool = True
+    pining: int | Exception = 3
+    wrapper_started: datetime = NOW - timedelta(hours=2)
+    web_started: datetime | None = NOW
+    open_files: int | None = 65_536
+    free: int = 100 * 2**30
+    credentials: Any = _off_volume
+
+    def run_child(self, argv: Any, env: Any, cwd: Path | None) -> ChildResult:
+        self.children.append((list(argv), dict(env), cwd))
+        return self.child
+
+    def list_pining(self, storage: Storage, settings: Any, module: Any) -> int:
+        if isinstance(self.pining, Exception):
+            raise self.pining
+        return self.pining
+
+    def history(self, storage: Storage) -> list[RunSummary]:
+        return RunService(
+            storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=self.kit.reads
+        ).history()
+
+    def processes(self, pid: int | None, hold: Path) -> ServiceProcesses | None:
+        return ServiceProcesses(self.wrapper_started, self.web_started)
+
+    def context(self) -> DoctorContext:
+        return DoctorContext(
+            env=self.env,
+            manifest=self.manifest,
+            open_storage=lambda: self.kit.storage,
+            schedule_backend=lambda: self.schedule,  # type: ignore[arg-type,return-value]
+            service_backend=lambda: self.service,  # type: ignore[arg-type,return-value]
+            clock=lambda: CLOCK,
+            run_child=self.run_child,
+            history=self.history,
+            account_exists=lambda storage: self.account,
+            list_pining=self.list_pining,
+            read_credentials=self.credentials,
+            http_status=lambda port: self.http,
+            service_processes=self.processes,
+            open_files=lambda: self.open_files,
+            free_bytes=lambda path: self.free,
+            platform="darwin",
+        )
+
+    def check(self, check_id: str) -> CheckResult:
+        return run_check(check_id, self.context())
+
+
+@pytest.fixture
+def install(kit: LakeKit, tmp_path: Path) -> _Install:
+    save_settings(kit.storage, [active("idsse_public")])
+    adapter = FakeAdapter(
+        "idsse_public", "idsse", "public", [entry("idsse_public", "J03WPY")], {("J03WPY", "events"): b"a"}
+    )
+    run_ingestion(
+        storage=kit.storage,
+        trigger="schedule",
+        adapters={adapter.module_id: adapter},  # type: ignore[dict-item]
+        parsers={adapter.provider: FakeParser(adapter.provider)},  # type: ignore[dict-item]
+        now=lambda: NOW,
+        work_dir=kit.base / "work",
+        dbt=None,
+    )
+    save_settings(kit.storage, [active("idsse_public"), active("idsse_pining")])
+    store = ConfigStore(kit.storage)
+    saved, version = store.load()
+    scheduled = saved.model_copy(update={"schedule": ScheduleConfig(enabled=True, cron="0 3 * * *")})
+    store.save(scheduled, expected_version=version, operator="ops")
+    root = tmp_path / "install"
+    release = root / "releases" / "r1"
+    (release / "src").mkdir(parents=True)
+    (release / "pyproject.toml").write_text("[project]\nname = 'lakehouse'\n", encoding="utf-8")
+    (release / "src" / "a.py").write_text("print('a')\n", encoding="utf-8")
+    stamp = BuildStamp(
+        stamp_version=1,
+        commit=COMMIT,
+        tree=TREE,
+        root_tree=None,
+        version=VERSION,
+        deployed_at=NOW,
+        files_digest=release_digest(release),
+        previous=None,
+        floor=True,
+        rollback_note=None,
+    )
+    write_stamp(release, stamp)
+    _link(root / "current", release)
+    (root / "duckdb").mkdir()
+    credentials = write_credentials(tmp_path / "credentials.env", _CREDENTIALS)
+    day_ago = (NOW - timedelta(days=1)).timestamp()
+    os.utime(credentials, (day_ago, day_ago))
+    lake, restricted = kit.roots.lake.local_path, kit.roots.restricted.local_path
+    assert lake is not None and restricted is not None
+    manifest = InstallManifest(
+        kind="local",
+        install_root=str(root),
+        lake_root=str(lake),
+        restricted_root=str(restricted),
+        mode="system",
+        run_as="ops",
+        environment={"LAKEHOUSE_DUCKDB_EXTENSION_DIR": str(root / "duckdb")},
+        credentials_file=str(credentials),
+        log_dir=str(root / "logs"),
+        app_port=7860,
+        app_origins=[],
+        tools={"uv": str(root / "bin" / "uv"), "git": str(root / "bin" / "git")},
+        schedule=TaskRecord(backend="launchd", label="lakehouse-v2-ingestion", digest="d1"),
+        service=TaskRecord(backend="launchd", label="lakehouse-v2-web", digest="d2"),
+        build=BuildRef(commit=COMMIT, tree=TREE, version=VERSION),
+        updated_at=NOW,
+    )
+    # doctor's environment after its start function loaded the credentials file
+    env = {
+        CREDENTIALS_FILE_ENV: str(credentials),
+        "LAKEHOUSE_SESSION_SECRET": SESSION,
+        "PINING_FOR_THE_DATA_TOKEN": PINING,
+        "HOME": str(tmp_path),
+    }
+    return _Install(kit, root, release, manifest, env)
+
+
+def _returning(results: list[CheckResult]) -> Callable[[Mapping[str, str]], list[CheckResult]]:
+    """`Deps.doctor_checks` in a test: the given results, whatever the environment."""
+
+    def checks(env: Mapping[str, str]) -> list[CheckResult]:
+        return results
+
+    return checks
+
+
+def _bad(result: CheckResult, *words: str) -> None:
+    """A failed (or warned) check whose fix names each of `words`, and whose `lakehouse ...` commands the CLI accepts
+    as printed (review A12: a printed fix runs as written)."""
+    assert result.result in ("warn", "fail"), result
+    assert result.fix is not None and all(word in result.fix for word in words), result
+    assert refused_commands(result.fix) == [], result
+
+
+def _failure(run_id: str, ended: datetime, error: str) -> FailureRecord:
+    return FailureRecord(
+        run_id=run_id,
+        trigger="schedule",
+        started_at=ended - timedelta(minutes=1),
+        ended_at=ended,
+        stage=None,
+        error_type="ConfigError",
+        error=error,
+    )
+
+
+# 1. install.code
+
+
+def test_install_code_ok(install: _Install) -> None:
+    result = install.check("install.code")
+    assert result.result == "ok" and VERSION in result.detail and COMMIT[:12] in result.detail
+
+
+def test_install_code_fails_with_its_fix(install: _Install) -> None:
+    (install.release / "src" / "a.py").write_text("print('changed')\n", encoding="utf-8")
+    _bad(install.check("install.code"), "lakehouse deploy")
+
+
+def test_install_code_fails_without_a_stamp(install: _Install) -> None:
+    (install.release / BUILD_FILE).unlink()
+    _bad(install.check("install.code"), "lakehouse deploy")
+
+
+def test_install_code_fails_when_the_manifest_names_another_build(install: _Install) -> None:
+    install.manifest = install.manifest.model_copy(
+        update={"build": BuildRef(commit=COMMIT, tree=TREE, version="0.2.9")}
+    )
+    _bad(install.check("install.code"), "lakehouse deploy")
+
+
+# 2. install.venv
+
+
+def test_install_venv_ok(install: _Install) -> None:
+    assert install.check("install.venv").result == "ok"
+
+
+def test_install_venv_fails_with_its_fix(install: _Install) -> None:
+    install.child = ChildResult(1, "Would uninstall 1 package")
+    _bad(install.check("install.venv"), "sync --locked")
+
+
+def test_the_venv_check_runs_the_manifest_uv_with_a_minimal_path(install: _Install) -> None:
+    install.check("install.venv")
+    [(argv, env, cwd)] = install.children
+    assert argv == [install.manifest.tools["uv"], "sync", "--locked", "--check"]
+    assert env["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin" == MINIMAL_PATH and cwd == install.release
+    assert env[CREDENTIALS_FILE_ENV] == install.manifest.credentials_file and "LAKEHOUSE_SESSION_SECRET" not in env
+
+
+def test_the_venv_check_fails_with_the_fix_when_uv_has_no_check_option(install: _Install) -> None:
+    install.child = ChildResult(2, "error: unexpected argument '--check' found")
+    _bad(install.check("install.venv"), "uv", "0.9.28")
+
+
+# 3. lake.roots
+
+
+def test_lake_roots_ok(install: _Install) -> None:
+    assert install.check("lake.roots").result == "ok"
+
+
+def test_lake_roots_fails_with_its_fix(install: _Install) -> None:
+    install.manifest = install.manifest.model_copy(update={"lake_root": str(install.root / "gone")})
+    _bad(install.check("lake.roots"), "mount")
+
+
+def test_lake_roots_fails_when_the_restricted_root_is_a_file(install: _Install, tmp_path: Path) -> None:
+    file = tmp_path / "restricted-file"
+    file.write_text("x", encoding="utf-8")
+    install.manifest = install.manifest.model_copy(update={"restricted_root": str(file)})
+    _bad(install.check("lake.roots"), "mount")
+
+
+# 4. lake.catalog
+
+
+def test_lake_catalog_ok(install: _Install) -> None:
+    assert install.check("lake.catalog").result == "ok"
+
+
+def test_lake_catalog_fails_with_its_fix(install: _Install) -> None:
+    install.env[ENCRYPTION_KEY_ENV] = _KEY  # an unencrypted lake with a key: the fail-closed check
+    _bad(install.check("lake.catalog"), ENCRYPTION_KEY_ENV)
+
+
+def test_lake_catalog_names_a_relocate_that_the_cli_accepts(install: _Install, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The catalog records other roots: the fix is a `relocate` with both `--from` and `--to` (`_bad` parses it)."""
+
+    def moved(*args: object) -> None:
+        raise RootMismatchError("the catalog records other roots")
+
+    monkeypatch.setattr(doctor_module, "check_roots", moved)
+    _bad(install.check("lake.catalog"), "lakehouse relocate", "--to")
+
+
+# 5. secrets.file
+
+
+def test_secrets_file_ok(install: _Install) -> None:
+    assert install.check("secrets.file").result == "ok"
+
+
+def test_secrets_file_fails_with_its_fix(install: _Install) -> None:
+    write_credentials(Path(install.env[CREDENTIALS_FILE_ENV]), "HF_TOKN=x\n")
+    _bad(install.check("secrets.file"), install.env[CREDENTIALS_FILE_ENV])
+
+
+def test_secrets_file_warns_without_a_session_secret_for_a_service(install: _Install) -> None:
+    write_credentials(Path(install.env[CREDENTIALS_FILE_ENV]), f"PINING_FOR_THE_DATA_TOKEN={PINING}\n")
+    _bad(install.check("secrets.file"), "LAKEHOUSE_SESSION_SECRET")
+
+
+def test_secrets_file_warns_without_a_pining_token_for_a_pining_module(install: _Install) -> None:
+    write_credentials(Path(install.env[CREDENTIALS_FILE_ENV]), f"LAKEHOUSE_SESSION_SECRET={SESSION}\n")
+    _bad(install.check("secrets.file"), "PINING_FOR_THE_DATA_TOKEN")
+
+
+def test_secrets_file_warns_when_the_file_is_on_the_lake_volume(install: _Install) -> None:
+    install.credentials = _on_volume
+    _bad(install.check("secrets.file"), "another volume")
+
+
+# 6. pining.listing
+
+
+def test_pining_listing_ok(install: _Install) -> None:
+    result = install.check("pining.listing")
+    assert result.result == "ok" and "idsse_pining: 3 tournaments" in result.detail
+
+
+def test_pining_listing_fails_with_its_fix(install: _Install) -> None:
+    install.pining = HttpStatusError(401, "https://pining.example/list")
+    _bad(install.check("pining.listing"), "PINING_FOR_THE_DATA_TOKEN")
+
+
+# 7. schedule.task
+
+
+def test_schedule_task_ok(install: _Install) -> None:
+    assert install.check("schedule.task").result == "ok"
+
+
+def test_schedule_task_fails_with_its_fix(install: _Install) -> None:
+    install.schedule.drift_state = Drift("stale", ("lakehouse-v2-ingestion.plist:ProgramArguments",))
+    result = install.check("schedule.task")
+    _bad(result, "lakehouse schedule install")
+    assert "ProgramArguments" in result.detail
+
+
+def test_schedule_task_fails_when_the_last_start_failed(install: _Install) -> None:
+    install.schedule.last_result = "1"
+    _bad(install.check("schedule.task"), "schedule.log", "lakehouse run --preflight")
+
+
+def test_schedule_task_warns_without_a_next_run(install: _Install) -> None:
+    install.schedule.next_run = None
+    _bad(install.check("schedule.task"), "lakehouse schedule")
+
+
+# 8. service.web
+
+
+def test_service_web_ok(install: _Install) -> None:
+    assert install.check("service.web").result == "ok"
+
+
+def test_service_web_fails_with_its_fix(install: _Install) -> None:
+    install.http = None
+    _bad(install.check("service.web"), "web.log")
+
+
+def test_service_web_fails_when_the_service_does_not_run(install: _Install) -> None:
+    install.service.running = False
+    _bad(install.check("service.web"), "lakehouse service status")
+
+
+def _restart_loop_log(install: _Install) -> None:
+    log = Path(install.manifest.log_dir) / "web.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    note = restart_note(1, RESTART_BACKOFF_S[-1])
+    log.write_text(f'{{"msg": "web up"}}\n{WRAPPER_LOG_PREFIX} {note}\n', encoding="utf-8")
+
+
+def test_service_web_fails_on_a_wrapper_restart_loop(install: _Install) -> None:
+    _restart_loop_log(install)
+    install.web_started = CLOCK - timedelta(seconds=40)  # the newest start, after the longest pause
+    _bad(install.check("service.web"), "web.log")
+
+
+def test_service_web_is_ok_once_the_web_process_ran_healthy_after_a_loop(install: _Install) -> None:
+    _restart_loop_log(install)  # the newest wrapper line is the loop's, but the web process has run 1 h since
+    assert install.check("service.web").result == "ok"
+
+
+def test_service_web_fails_on_an_os_manager_restart_loop(install: _Install) -> None:
+    install.service.restarts = 6
+    install.wrapper_started = CLOCK - timedelta(seconds=30)
+    _bad(install.check("service.web"), "lakehouse-v2-web.native.log")
+
+
+# 9. schedule.preflight
+
+
+def test_schedule_preflight_ok(install: _Install) -> None:
+    assert install.check("schedule.preflight").result == "ok"
+    [(argv, env, _cwd)] = install.children
+    assert argv[1:] == ["-m", "lakehouse.cli", "run", "--preflight"] and "lakehouse.mask" not in argv
+    assert Path(argv[0]).parts[-3:] == (".venv", "bin", "python") and "current" not in Path(argv[0]).parts
+    assert env[CREDENTIALS_FILE_ENV] == install.manifest.credentials_file and env["PATH"] == MINIMAL_PATH
+
+
+def test_schedule_preflight_fails_with_its_fix(install: _Install) -> None:
+    message = "encryption: this lake is encrypted: set LAKEHOUSE_ENCRYPTION_KEY to open it"
+    install.child = ChildResult(1, json.dumps({"command": "run", "status": "failed", "message": message}))
+    result = install.check("schedule.preflight")
+    _bad(result, "lakehouse run --preflight")
+    assert result.detail == message
+
+
+# 10. lake.lease
+
+
+def test_lake_lease_ok(install: _Install) -> None:
+    assert install.check("lake.lease").result == "ok"
+
+
+def test_lake_lease_fails_with_its_fix(install: _Install) -> None:
+    install.kit.storage.put("lake", lease_key(99), b"not json")  # the newest generation cannot be read
+    _bad(install.check("lake.lease"), "runs/lease")
+
+
+def test_lake_lease_names_a_live_deploy(install: _Install) -> None:
+    deploy_id = DEPLOY_RUN_ID_PREFIX + new_run_id(CLOCK)
+    lease = Lease.acquire(install.kit.storage, holder_id="deploy@mac", run_id=deploy_id, clock=lambda: CLOCK)
+    assert lease is not None
+    try:
+        result = install.check("lake.lease")
+    finally:
+        lease.release()
+    assert result.result == "ok" and "a deploy holds the lease (deploy@mac)" in result.detail
+
+
+# 11. runs.last
+
+
+def test_runs_last_ok(install: _Install) -> None:
+    assert install.check("runs.last").result == "ok"
+
+
+def test_runs_last_fails_with_its_fix(install: _Install) -> None:
+    reason = "this lake is encrypted: set LAKEHOUSE_ENCRYPTION_KEY to open it"
+    write_failure_record(install.kit.storage, _failure("20261027T130500Z-0000aaaa", NOW + timedelta(minutes=6), reason))
+    result = install.check("runs.last")
+    _bad(result, "schedule.log", "button-runs.log")
+    assert "LAKEHOUSE_ENCRYPTION_KEY" in result.detail
+
+
+# 12. runs.failures
+
+
+def test_runs_failures_ok(install: _Install) -> None:
+    assert install.check("runs.failures").result == "ok"
+
+
+def test_runs_failures_fails_with_its_fix(install: _Install) -> None:
+    old = _failure("20261026T030000Z-0000bbbb", NOW - timedelta(days=1), "an old failure")
+    write_failure_record(install.kit.storage, old)  # older than the last good run, and still not folded
+    _bad(install.check("runs.failures"), "lakehouse run")
+
+
+# 13. host.limits
+
+
+def test_host_limits_ok(install: _Install) -> None:
+    assert install.check("host.limits").result == "ok"
+
+
+def test_host_limits_fails_with_its_fix(install: _Install) -> None:
+    install.open_files = 256
+    result = install.check("host.limits")
+    _bad(result, "open-file limit")
+    assert result.result == "fail"
+
+
+def test_host_limits_warns_without_the_duckdb_extension_folder(install: _Install) -> None:
+    (install.root / "duckdb").rmdir()
+    _bad(install.check("host.limits"), "create")
+
+
+def test_host_limits_warns_on_little_free_space(install: _Install) -> None:
+    install.free = 2**30
+    _bad(install.check("host.limits"), "free space")
+
+
+# 14. account.operator
+
+
+def test_account_operator_ok(install: _Install) -> None:
+    assert install.check("account.operator").result == "ok"
+
+
+def test_account_operator_fails_with_its_fix(install: _Install) -> None:
+    install.account = False
+    _bad(install.check("account.operator"), "lakehouse account create")
+
+
+# 15. service.secrets_age
+
+
+def test_service_secrets_age_ok(install: _Install) -> None:
+    assert install.check("service.secrets_age").result == "ok"
+
+
+def test_service_secrets_age_fails_with_its_fix(install: _Install) -> None:
+    install.web_started = NOW - timedelta(days=2)  # before the credentials file changed
+    result = install.check("service.secrets_age")
+    _bad(result, "lakehouse service restart")
+    assert result.result == "warn"
+
+
+# 16. config.retired_keys
+
+
+def test_config_retired_keys_ok(install: _Install) -> None:
+    assert install.check("config.retired_keys").result == "ok"
+
+
+def test_config_retired_keys_fails_with_its_fix(install: _Install) -> None:
+    raw = json.loads(install.kit.storage.get("lake", CONFIG_KEY))
+    raw["settings"]["compute"]["check_every_frames"] = 500  # where a saved config holds it
+    install.kit.storage.put("lake", CONFIG_KEY, json.dumps(raw).encode("utf-8"))
+    result = install.check("config.retired_keys")
+    _bad(result, "lakehouse config prune")
+    assert "compute.check_every_frames" in result.detail
+
+
+# 17. service.hold
+
+
+def test_service_hold_ok(install: _Install) -> None:
+    assert install.check("service.hold").result == "ok"
+
+
+def test_service_hold_fails_with_its_fix(install: _Install) -> None:
+    hold = hold_path(install.manifest)
+    hold.parent.mkdir(parents=True, exist_ok=True)
+    hold.write_text(json.dumps({"holder": "deploy 1111111", "since": "2026-10-27T09:00:00+00:00", "token": "t"}))
+    three_hours_ago = (CLOCK - timedelta(hours=3)).timestamp()
+    os.utime(hold, (three_hours_ago, three_hours_ago))
+    _bad(install.check("service.hold"), str(hold))
+
+
+# the whole run, the output forms, the exit code
+
+
+def test_doctor_never_prints_a_secret(install: _Install) -> None:
+    install.child = ChildResult(1, f"a child that printed {SESSION}")  # a careless child: doctor masks its output
+    results = run_local_checks(install.context())
+    assert [result.id for result in results] == list(CHECK_IDS)
+    assert SESSION not in json.dumps([asdict(result) for result in results])
+    assert "***" in next(result.detail for result in results if result.id == "schedule.preflight")
+
+
+def test_doctor_exits_1_when_a_check_fails(tmp_path: Path) -> None:
+    env = {"LAKEHOUSE_CONFIG_DIR": str(tmp_path / "config")}
+    failing = [CheckResult("lake.roots", "the roots are folders", "fail", "missing", "mount the volume")]
+    code, lines = Cli(env, doctor_checks=_returning(failing))("doctor", "--json")
+    assert code == 1 and lines[0]["result"] == "fail"
+    passing = [replace(failing[0], result="warn")]
+    assert Cli(env, doctor_checks=_returning(passing))("doctor", "--json")[0] == 0
+
+
+def test_doctor_json_gives_one_object_per_check(install: _Install, tmp_path: Path) -> None:
+    results = run_local_checks(install.context())
+    env = {"LAKEHOUSE_CONFIG_DIR": str(tmp_path / "config")}
+    code, lines = Cli(env, doctor_checks=_returning(results))("doctor", "--json")
+    assert [line["id"] for line in lines] == list(CHECK_IDS)
+    assert all(set(line) == {"id", "proves", "result", "detail", "fix"} for line in lines)
+    assert code == (1 if any(result.result == "fail" for result in results) else 0)
+
+
+def test_the_fixture_install_passes_every_check(install: _Install) -> None:
+    """The fixture is a healthy install: with every check `ok`, each failing test above changed one thing only."""
+    assert [(result.id, result.result) for result in run_local_checks(install.context())] == [
+        (check_id, "ok") for check_id in CHECK_IDS
+    ]
+
+
+def test_the_doctor_table_names_each_check_its_proof_and_its_fix() -> None:
+    results = [
+        CheckResult("lake.roots", "the roots are folders", "fail", "the lake root /x is missing", "mount the volume"),
+        CheckResult("account.operator", "the operator account exists", "ok", "the account exists"),
+    ]
+    table = doctor_table(results)
+    assert "FAIL  lake.roots        the roots are folders" in table and "fix: mount the volume" in table
+    assert "ok    account.operator  the operator account exists" in table
+    assert table.rstrip().endswith("2 checks: 1 ok, 0 warned, 1 failed, 0 skipped; exit 1 (a check failed)")
+
+
+def test_the_stamp_of_a_release_reads_back(install: _Install) -> None:
+    stamp = read_stamp(install.release)
+    assert stamp is not None and (stamp.commit, stamp.tree, stamp.version) == (COMMIT, TREE, VERSION)
+    assert stamp.deployed_at == NOW and stamp.deployed_at.tzinfo == UTC
+
+
+def _without_release(install: _Install) -> None:
+    link = install.root / "current"
+    os.rmdir(link) if sys.platform == "win32" else link.unlink()
+
+
+def test_a_clone_install_without_a_release_skips_the_release_checks(install: _Install) -> None:
+    """The README's fresh-clone path: `init` on a laptop, no deploy, no schedule; doctor ends it with no failure."""
+    _without_release(install)
+    install.manifest = install.manifest.model_copy(update={"build": None})
+    store = ConfigStore(install.kit.storage)
+    saved, version = store.load()
+    store.save(saved.model_copy(update={"schedule": ScheduleConfig()}), expected_version=version, operator="ops")
+    results = {check: install.check(check) for check in ("install.code", "install.venv", "schedule.preflight")}
+    assert {check: result.result for check, result in results.items()} == dict.fromkeys(results, "skip")
+    assert "lakehouse deploy" in results["install.code"].detail and install.children == []
+
+
+def test_a_deployed_install_that_lost_its_release_fails(install: _Install) -> None:
+    _without_release(install)  # the manifest still names the deployed build
+    _bad(install.check("install.code"), "lakehouse deploy")
+
+
+def test_a_schedule_without_a_release_fails_the_preflight(install: _Install) -> None:
+    _without_release(install)
+    install.manifest = install.manifest.model_copy(update={"build": None})
+    _bad(install.check("schedule.preflight"), "lakehouse deploy")

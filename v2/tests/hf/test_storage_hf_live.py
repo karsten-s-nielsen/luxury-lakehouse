@@ -13,13 +13,14 @@ from pathlib import Path
 import pytest
 from botocore.exceptions import ClientError
 from hfkit import MIB, RUN
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.errors import ConflictError
 from lakehouse.storage import hf
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.keys import ROOTS, Root
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 
 @pytest.mark.parametrize("root", ROOTS)

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from clikit import refused_commands
 
 from lakehouse import cli
 from lakehouse.catalog import publish
@@ -245,8 +246,10 @@ def test_roots_mismatch_with_current(tmp_path: Path) -> None:
         storage_roots=other,
     )
     publish_current(storage, moved, expected=current)
-    with pytest.raises(RootMismatchError, match="elsewhere"):
+    with pytest.raises(RootMismatchError, match="elsewhere") as caught:
         _open(storage)
+    # the message names a relocate that the CLI accepts as written (reviews A13, R4-C01)
+    assert "--to" in str(caught.value) and refused_commands(str(caught.value)) == []
     with pytest.raises(RootMismatchError, match="elsewhere"), CatalogReader(storage).session():
         pass
 
@@ -367,6 +370,6 @@ def test_read_back_mismatch_exits_1(monkeypatch: pytest.MonkeyPatch, capsys: pyt
         def parse_args(self, argv: list[str]) -> argparse.Namespace:
             return argparse.Namespace(command="run", handler=handler)
 
-    monkeypatch.setattr(cli, "_parser", _Parser)
+    monkeypatch.setattr(cli, "build_parser", _Parser)
     assert cli.main([]) == 1
     assert '"status": "failed"' in capsys.readouterr().out

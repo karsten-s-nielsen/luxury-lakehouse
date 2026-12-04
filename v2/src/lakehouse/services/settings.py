@@ -31,6 +31,14 @@ class SettingsService:
     def load(self) -> tuple[Settings, int]:
         return self._store.load()
 
+    def retired_keys(self) -> list[str]:
+        """The retired keys that the saved config still holds (local-install spec §13.3)."""
+        return self._store.retired_keys()
+
+    def prune(self, *, operator: str) -> int:
+        """Save the config without its retired keys: the new version, or the current one when none is left."""
+        return self._store.prune(operator=operator)
+
     def save(self, draft: Settings, *, expected_version: int, operator: str) -> int:
         return self._store.save(draft, expected_version=expected_version, operator=operator)
 

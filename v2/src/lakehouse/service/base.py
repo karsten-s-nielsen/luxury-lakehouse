@@ -1,0 +1,124 @@
+"""The web service's shared parts (local-install spec §8).
+
+The service's command is `<install root>/current/.venv/bin/python -m lakehouse.mask --log <logs>/web.log --keep-alive
+--hold-file <install root>/run/web.hold -- python -m lakehouse.web`. Two layers of restart: the wrapper restarts the
+web process after an abnormal end (wrapper/supervise.py), and the OS manager restarts the wrapper when it dies (launchd
+`KeepAlive {SuccessfulExit = false}`, systemd `Restart=on-failure`, Task Scheduler's restart settings). The web process
+dies with its wrapper (the process group, the control group, the job object). Its environment is the install's task
+environment with the app's port and LAN origins, from the install manifest.
+"""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Protocol
+
+from lakehouse.install.manifest import InstallManifest
+from lakehouse.install.taskenv import task_command, task_environment
+from lakehouse.schedule.base import Drift, PrivilegedSteps
+from lakehouse.wrapper.release import CHILD_PYTHON
+
+__all__ = [
+    "APP_ORIGINS_ENV",
+    "APP_PORT_ENV",
+    "SERVICE_NAME",
+    "SERVICE_STOP_SECONDS",
+    "WEB_CHILD",
+    "WEB_LOG",
+    "ServiceBackend",
+    "ServiceStatus",
+    "hold_path",
+    "service_command",
+    "service_environment",
+    "service_for_host",
+    "service_native_log",
+]
+
+SERVICE_NAME: Final = "lakehouse-v2-web"
+WEB_CHILD: Final = (CHILD_PYTHON, "-m", "lakehouse.web")
+WEB_LOG: Final = "web.log"
+# SIGTERM to SIGKILL for the OS manager's stop: the wrapper passes SIGTERM on, and the web process ends in seconds.
+SERVICE_STOP_SECONDS: Final = 60
+APP_PORT_ENV: Final = "APP_PORT"
+APP_ORIGINS_ENV: Final = "LAKEHOUSE_APP_ORIGINS"
+
+
+@dataclass(frozen=True)
+class ServiceStatus:
+    """The service as its OS manager sees it. `pid` is the wrapper's; `restarts` counts the OS manager's restarts of
+    the wrapper (None when the manager keeps no count)."""
+
+    backend: str
+    installed: bool
+    running: bool
+    pid: int | None
+    last_result: str | None
+    restarts: int | None
+
+
+class ServiceBackend(Protocol):
+    def render(self, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]: ...
+
+    def install_user(self, *, env: Mapping[str, str]) -> None: ...
+
+    def stage_system(self, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps: ...
+
+    def system_removal(self) -> tuple[str, ...]: ...
+
+    def uninstall(self) -> None: ...
+
+    def status(self) -> ServiceStatus: ...
+
+    def drift(self, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift: ...
+
+
+def hold_path(manifest: InstallManifest) -> Path:
+    """The service's hold file (`lakehouse service restart`, a deploy's switch)."""
+    return Path(manifest.install_root) / "run" / "web.hold"
+
+
+def service_native_log(manifest: InstallManifest) -> Path:
+    """launchd's capture of the wrapper's own output, which the wrapper rotates (spec §5)."""
+    return Path(manifest.log_dir) / f"{SERVICE_NAME}.native.log"
+
+
+def service_command(manifest: InstallManifest, *, platform: str | None = None) -> list[str]:
+    return task_command(
+        manifest, log_name=WEB_LOG, child=WEB_CHILD, keep_alive=True, hold_file=hold_path(manifest), platform=platform
+    )
+
+
+def service_environment(manifest: InstallManifest) -> dict[str, str]:
+    """The install's task environment with the web app's port and LAN origins (spec §8)."""
+    env = task_environment(manifest)
+    env[APP_PORT_ENV] = str(manifest.app_port)
+    if manifest.app_origins:
+        env[APP_ORIGINS_ENV] = ",".join(manifest.app_origins)
+    return env
+
+
+def service_for_host(
+    *,
+    command: Sequence[str],
+    native_log: Path | None = None,
+    platform: str | None = None,
+    has_systemd: bool | None = None,
+) -> ServiceBackend:
+    """The OS manager of this host. cron cannot keep a process running, so a host without systemd has none."""
+    chosen = platform if platform is not None else sys.platform
+    if chosen == "win32":
+        from lakehouse.service.windows import WindowsService
+
+        return WindowsService(command=command)
+    if chosen == "darwin":
+        from lakehouse.service.launchd import LaunchdService
+
+        return LaunchdService(command=command, native_log=native_log)
+    if has_systemd if has_systemd is not None else Path("/run/systemd/system").is_dir():
+        from lakehouse.service.systemd import SystemdService
+
+        return SystemdService(command=command)
+    raise ValueError("the web service needs launchd, systemd or Task Scheduler: this host has none of them")

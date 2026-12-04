@@ -12,27 +12,43 @@ before anything is written.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import shlex
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Final, Literal, Protocol
+
+from lakehouse.credentials import SECRET_REGISTRY
 
 __all__ = [
     "STOP_GRACE_SECONDS",
     "TASK_NAME",
+    "WINDOWS_SCHTASKS",
     "Backend",
     "CronSpec",
+    "Drift",
+    "PrivilegedSteps",
     "ScheduleBackend",
     "ScheduleStatus",
     "backend_for_host",
     "check_env",
     "check_run_as",
+    "compare_files",
     "default_command",
+    "file_digest",
     "next_run",
     "parse_cron",
+    "read_installed",
+    "rendered_digest",
     "resolve_tool",
+    "stage_files",
+    "unit_keys",
+    "verified_root_copy",
+    "verified_task_step",
 ]
 
 TASK_NAME: Final = "lakehouse-v2-ingestion"
@@ -66,12 +82,150 @@ class ScheduleStatus:
     last_result: str | None
 
 
+@dataclass(frozen=True)
+class Drift:
+    """How the installed task compares with the one that the current code renders (local-install spec §7):
+    `current`, `stale` with the keys that differ (`<file>:<key>`), or `missing`."""
+
+    state: Literal["current", "stale", "missing"]
+    differing: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PrivilegedSteps:
+    """A system-mode install without Python as root (local-install spec §7): the rendered files, written into the
+    install's folder by the operator, and the exact commands that the owner runs with `sudo` (or elevated)."""
+
+    files: tuple[Path, ...]
+    commands: tuple[str, ...]
+
+
 class ScheduleBackend(Protocol):
     def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None: ...
 
     def uninstall(self) -> None: ...
 
     def status(self) -> ScheduleStatus: ...
+
+    def render(
+        self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None
+    ) -> dict[str, bytes]: ...
+
+    def stage_system(
+        self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path
+    ) -> PrivilegedSteps: ...
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift: ...
+
+    def system_removal(self) -> tuple[str, ...]: ...
+
+
+def compare_files(
+    installed: Mapping[str, bytes | None],
+    rendered: Mapping[str, bytes],
+    keyed: Callable[[str, bytes], Mapping[str, object]],
+) -> Drift:
+    """Compare the installed files with the rendered ones. The first rendered file is the definition: without it the
+    task is `missing`. A file that differs is compared key by key (`keyed`), so the report names what changed; the
+    keys decide, because an OS manager can rewrite a file it keeps (Task Scheduler reorders and adds XML elements)."""
+    names = list(rendered)
+    if installed.get(names[0]) is None:
+        return Drift("missing")
+    differing: list[str] = []
+    for name in names:
+        old, new = installed.get(name), rendered[name]
+        if old == new:
+            continue
+        if old is None:
+            differing.append(name)
+            continue
+        before, after = keyed(name, old), keyed(name, new)
+        differing += [f"{name}:{key}" for key in sorted(set(before) | set(after)) if before.get(key) != after.get(key)]
+    return Drift("stale", tuple(differing)) if differing else Drift("current")
+
+
+def rendered_digest(rendered: Mapping[str, bytes]) -> str:
+    """The digest of rendered task or service files: the install manifest records an installed one by it (spec §9)."""
+    digest = hashlib.sha256()
+    for name in sorted(rendered):
+        digest.update(name.encode("utf-8") + b"\0" + rendered[name] + b"\0")
+    return digest.hexdigest()
+
+
+def read_installed(path: Path) -> bytes | None:
+    """An installed file, or None when it is not there (or not readable: then it cannot be current either)."""
+    try:
+        return path.read_bytes()
+    except (FileNotFoundError, PermissionError):
+        return None
+
+
+def stage_files(folder: Path, rendered: Mapping[str, bytes]) -> tuple[Path, ...]:
+    """Write the rendered files of a system-mode task into the install's staging folder (as the operator)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    staged: list[Path] = []
+    for name, data in rendered.items():
+        path = folder / name
+        path.write_bytes(data)
+        path.chmod(0o644)
+        staged.append(path)
+    return tuple(staged)
+
+
+# Printed elevated PowerShell steps name schtasks by its absolute path, so a planted schtasks.exe in the folder where
+# the prompt stands is never the one that runs (owner decision O12).
+WINDOWS_SCHTASKS: Final = '& "$env:SystemRoot\\System32\\schtasks.exe"'
+
+
+def file_digest(data: bytes) -> str:
+    """The SHA-256 of one rendered file, as the printed root steps check it."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def verified_root_copy(staged: Path, target: Path, *, digest: str, group: str, sha256: str, sudo: str = "sudo") -> str:
+    """One printed root step that installs a staged file only when its bytes are the rendered ones. Root copies it into
+    a new temporary file that only root can read or write (mode 0600), checks that copy's SHA-256 against `digest`
+    (taken from the rendered bytes, never from the staged file), and only then installs it at `target` with `install`,
+    which writes a new file there, so it takes the target folder's own security label (review R14-C01). The step
+    always removes its copy and keeps the status of the chain. A staged file that the operator's account changed after
+    the render, or a staged path that names another file, stops the step before `target` and leaves no readable copy
+    (owner decision O12; review R14-S01). `sudo=""` gives the same step without privileges, for a real-shell test."""
+    run = f"{sudo} " if sudo else ""
+    owner = f" -o root -g {group}" if sudo else ""
+    return (
+        f'T=$({run}mktemp) && {{ {run}install -m 0600 {shlex.quote(str(staged))} "$T" && '
+        f"printf '%s  %s\\n' {digest} \"$T\" | {run}{sha256} -c - && "
+        f'{run}install -m 0644{owner} "$T" {shlex.quote(str(target))}; S=$?; {run}rm -f "$T"; [ "$S" -eq 0 ]; }}'
+    )
+
+
+def verified_task_step(staged: Path, *, digest: str, register: str) -> str:
+    """One printed elevated PowerShell step that registers a staged task XML only when its bytes are the rendered
+    ones. It copies the XML into a new file under %SystemRoot%\\Temp, which the elevated account makes and the
+    operator's account cannot change, checks that copy's SHA-256, runs `register` on it (`$t` names the copy), and
+    removes it. A staged XML that changed after the render stops the step before `register` (owner decision O12)."""
+    literal = str(staged).replace("'", "''")
+    return (
+        "$t = Join-Path $env:SystemRoot ('Temp\\lakehouse-' + [guid]::NewGuid() + '.xml'); "
+        f"Copy-Item -LiteralPath '{literal}' -Destination $t; "
+        f"if ((Get-FileHash -Algorithm SHA256 -LiteralPath $t).Hash -ne '{digest}') "
+        "{ Remove-Item -LiteralPath $t; throw 'the staged task file changed after lakehouse rendered it' }; "
+        f"try {{ {register} }} finally {{ Remove-Item -LiteralPath $t }}"
+    )
+
+
+def unit_keys(data: bytes) -> dict[str, object]:
+    """The `[Section]Key` values of an INI-like file (a systemd unit, a cron.d file's variable lines)."""
+    keys: dict[str, list[str]] = {}
+    section = ""
+    for raw in data.decode("utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+        elif "=" in line and not line.startswith("#"):
+            key, _, value = line.partition("=")
+            keys.setdefault(f"{section}{key}", []).append(value)
+    return dict(keys)
 
 
 def check_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -80,7 +234,7 @@ def check_env(env: Mapping[str, str]) -> dict[str, str]:
     for key, value in sorted(env.items()):
         if not _ENV_KEY.match(key):
             raise ValueError(f"{key!r} is not an environment variable name")
-        if _SECRET_KEY.search(key.upper()):
+        if key in SECRET_REGISTRY or _SECRET_KEY.search(key.upper()):
             raise ValueError(f"{key} looks like a secret: a task definition never holds one")
         if "\n" in value or "\r" in value or "\x00" in value:
             raise ValueError(f"the value of {key} holds a line break or a NUL")
@@ -215,27 +369,33 @@ def next_run(spec: CronSpec, after: datetime) -> datetime | None:
     return None
 
 
-def backend_for_host(*, platform: str | None = None, has_systemd: bool | None = None) -> ScheduleBackend:
-    """The native backend of this host: Task Scheduler, launchd, a systemd timer, or cron without systemd."""
-    from pathlib import Path
-
+def backend_for_host(
+    *,
+    platform: str | None = None,
+    has_systemd: bool | None = None,
+    command: Sequence[str] | None = None,
+    native_log: Path | None = None,
+) -> ScheduleBackend:
+    """The native backend of this host: Task Scheduler, launchd, a systemd timer, or cron without systemd. `command`
+    is the task's command (the install's wrapper command, local-install spec §7; None: `default_command()`), and
+    `native_log` launchd's capture of the job's own output (§5)."""
     chosen = platform if platform is not None else sys.platform
     if chosen == "win32":
         from lakehouse.schedule.windows import WindowsBackend
 
-        return WindowsBackend()
+        return WindowsBackend(command=command)
     if chosen == "darwin":
         from lakehouse.schedule.launchd import LaunchdBackend
 
-        return LaunchdBackend()
+        return LaunchdBackend(command=command, native_log=native_log)
     systemd = has_systemd if has_systemd is not None else Path("/run/systemd/system").is_dir()
     if systemd:
         from lakehouse.schedule.systemd import SystemdBackend
 
-        return SystemdBackend()
+        return SystemdBackend(command=command)
     from lakehouse.schedule.cron import CronBackend
 
-    return CronBackend()
+    return CronBackend(command=command)
 
 
 def command_line(command: Sequence[str]) -> str:

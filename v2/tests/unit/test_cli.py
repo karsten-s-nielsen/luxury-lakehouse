@@ -7,6 +7,9 @@ through the real services on a lake that `lakehouse init` made. The two re-parse
 from __future__ import annotations
 
 import dataclasses
+import re
+import shlex
+import sys
 import tomllib
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -14,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from clikit import Cli, FakeBackend, Recorder
+from clikit import Cli, FakeBackend, Recorder, backend_factory, refused_commands
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
 
@@ -29,6 +32,7 @@ from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
 from lakehouse.config.model import load_defaults
 from lakehouse.errors import GuardStopError, LeaseMarkerError
 from lakehouse.ids.keys import match_key
+from lakehouse.install.manifest import InstallManifest, TaskRecord, manifest_path, read_manifest, write_manifest
 from lakehouse.resolve.decisions import DecisionStore, MustLink
 from lakehouse.resolve.model import RecordRef
 from lakehouse.runs.run import RunCounts, RunError, RunResult, reparse_matches, run_ingestion
@@ -44,10 +48,13 @@ PASSWORD = "correct horse battery staple"  # noqa: S105 - a test value
 
 @pytest.fixture
 def env(tmp_path: Path) -> dict[str, str]:
+    """A home of the test's own: a default path (the credentials file) never names the operator's (the Mac has one)."""
     return {
         "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "config"),
         "LAKEHOUSE_CACHE_DIR": str(tmp_path / "cache"),
         "USERNAME": "ops",
+        "HOME": str(tmp_path / "home"),
+        "APPDATA": str(tmp_path / "appdata"),
     }
 
 
@@ -269,6 +276,105 @@ def test_relocate_moves_the_bootstrap(tmp_path: Path, env: dict[str, str]) -> No
     assert Cli(env, relocate=relocate)("--lake", str(new), "relocate", "--from", str(old), "--to", str(new))[0] == 2
 
 
+def _moved_install(tmp_path: Path, env: Mapping[str, str], *, other_roots: bool = False) -> InstallManifest:
+    """An install at `old` with its schedule and service installed, then the lake and its restricted folder moved to
+    `new`. With `other_roots`, the manifest names roots that are not the old ones."""
+    _init(env, tmp_path / "old")
+    manifest = read_manifest(manifest_path(env))
+    assert manifest is not None
+    installed = TaskRecord(backend="test", label="test", digest="0")
+    update: dict[str, object] = {"schedule": installed, "service": installed}
+    if other_roots:
+        update |= {"lake_root": str(tmp_path / "other"), "restricted_root": str(tmp_path / "other-restricted")}
+    manifest = manifest.model_copy(update=update)
+    write_manifest(manifest_path(env), manifest)
+    (tmp_path / "old").rename(tmp_path / "new")
+    (tmp_path / "old-restricted").rename(tmp_path / "new-restricted")
+    return manifest
+
+
+def test_relocate_keeps_the_install_manifest_in_step(tmp_path: Path, env: dict[str, str]) -> None:
+    """Every task of a local install takes its roots from the install manifest (local-install spec §7, §9), so relocate
+    rewrites them with the bootstrap file and names the commands that render the installed task files again (owner
+    decision O9). Before it, a moved install kept the old roots, and `doctor` asked for a relocate again."""
+    _moved_install(tmp_path, env)
+    old, new = tmp_path / "old", tmp_path / "new"
+    code, [line] = Cli(env, relocate=Recorder(_version(7)))("relocate", "--from", str(old), "--to", str(new))
+    moved = read_manifest(manifest_path(env))
+    assert moved is not None and (code, line["bootstrap"], line["manifest"]) == (0, "updated", "updated")
+    assert (moved.lake_root, moved.restricted_root) == (str(new), str(tmp_path / "new-restricted"))
+    for command in ("lakehouse schedule install", "lakehouse service install", "lakehouse doctor"):
+        assert command in line["message"]
+    assert refused_commands(line["message"]) == []
+
+
+def test_relocate_without_the_install_config_folder_names_the_init_that_records_the_new_roots(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """In a shell without the install's `LAKEHOUSE_CONFIG_DIR`, relocate finds neither the bootstrap file nor the
+    manifest (review A15). The catalog moved and nothing records the new roots, and a second relocate is refused (its
+    old roots no longer match), so the message names the config folder and the `init` that records them."""
+    _moved_install(tmp_path, env)
+    elsewhere = {**env, "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "another-config")}
+    old, new = tmp_path / "old", tmp_path / "new"
+    code, [line] = Cli(elsewhere, relocate=Recorder(_version(7)))("relocate", "--from", str(old), "--to", str(new))
+    assert (code, line["bootstrap"], line["manifest"]) == (0, "unchanged", "absent")
+    assert "LAKEHOUSE_CONFIG_DIR" in line["message"] and f"lakehouse init --lake {new}" in line["message"]
+    assert refused_commands(line["message"]) == []
+
+
+def test_relocate_from_the_config_folder_of_another_lake_names_the_init_too(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """A config folder whose bootstrap file and manifest belong to another lake records nothing of this one either
+    (review R6-C01: the message was only for a folder without a manifest)."""
+    _moved_install(tmp_path, env)
+    elsewhere = {**env, "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "another-config")}
+    _init(elsewhere, tmp_path / "laptop-lake")
+    old, new = tmp_path / "old", tmp_path / "new"
+    code, [line] = Cli(elsewhere, relocate=Recorder(_version(7)))("relocate", "--from", str(old), "--to", str(new))
+    assert (code, line["bootstrap"], line["manifest"]) == (0, "unchanged", "unchanged")
+    assert "LAKEHOUSE_CONFIG_DIR" in line["message"] and refused_commands(line["message"]) == []
+
+
+def _shell_words(line: str) -> list[str]:
+    """The words of a command line as this machine's shell reads them (for paths without quotes in them)."""
+    if sys.platform == "win32":
+        return [quoted or plain for quoted, plain in re.findall(r'"([^"]*)"|(\S+)', line)]
+    return shlex.split(line)
+
+
+def test_relocate_prints_an_init_that_the_shell_reads_back_with_a_root_that_has_a_space(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """Each root of the printed `init` is one word for this machine's shell (review R6-C02: a root with a space printed
+    as two words, and `init` refused the rest)."""
+    base = tmp_path / "with space"
+    base.mkdir()
+    _moved_install(base, env)
+    elsewhere = {**env, "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "another-config")}
+    old, new = base / "old", base / "new"
+    code, [line] = Cli(elsewhere, relocate=Recorder(_version(7)))("relocate", "--from", str(old), "--to", str(new))
+    command = line["message"].split(" and run ", 1)[1].split(" (deploy.md", 1)[0]
+    assert code == 0 and _shell_words(command) == [
+        "lakehouse",
+        "init",
+        "--lake",
+        str(new),
+        "--restricted",
+        str(base / "new-restricted"),
+    ]
+
+
+def test_relocate_leaves_a_manifest_that_names_other_roots(tmp_path: Path, env: dict[str, str]) -> None:
+    """A manifest that does not name the old roots is not the record of this lake: relocate leaves it as it is."""
+    manifest = _moved_install(tmp_path, env, other_roots=True)
+    old, new = tmp_path / "old", tmp_path / "new"
+    code, [line] = Cli(env, relocate=Recorder(_version(7)))("relocate", "--from", str(old), "--to", str(new))
+    assert (code, line["manifest"]) == (0, "unchanged") and "message" not in line
+    assert read_manifest(manifest_path(env)) == manifest
+
+
 def test_reparse_targets(tmp_path: Path, env: dict[str, str]) -> None:
     _init(env, tmp_path / "lake")
     reparse = Recorder(RunResult("run-3", "ok", RunCounts(changed=1), []))
@@ -424,19 +530,23 @@ def test_hf_catalog_commands_need_gateway(env: dict[str, str]) -> None:
 
 
 def test_schedule_install_uninstall_status(tmp_path: Path, env: dict[str, str]) -> None:
-    _init(env, tmp_path / "lake")
-    backend = FakeBackend()
+    """The mode and the task environment come from the install manifest (local-install spec §7, §9): user mode
+    installs, system mode stages the files and prints the commands (no Python as root)."""
     passed = {"LAKEHOUSE_X": "1", "UV_CACHE_DIR": "u", "UV_PYTHON_INSTALL_DIR": "p", "HF_HOME": "h", "TMPDIR": "t"}
-    c = Cli({**env, **passed, "PATH": "/bin", "OTHER": "o"}, schedule_backend=lambda: backend)
+    shell = {**env, **passed, "PATH": "/bin", "OTHER": "o"}
+    assert Cli(shell)("init", "--lake", str(tmp_path / "lake"))[0] == 0  # the manifest keeps the install variables
+    backend = FakeBackend()
+    c = Cli(shell, schedule_backend=backend_factory(backend))
     code, [line] = c("schedule", "install")
     assert code == 2 and "off" in line["message"] and backend.calls == []
     assert c("config", "set", "schedule.cron", "0 6 * * *")[0] == 0
     assert c("config", "set", "schedule.enabled", "true")[0] == 0
-    assert c("schedule", "install", "--system")[0] == 2  # --system needs --run-as
-    code, [line] = c("schedule", "install", "--system", "--run-as", "ops")
-    assert (code, line["installed"], line["cron"]) == (0, True, "0 6 * * *")
+    code, [line] = c("schedule", "install", "--system", "--run-as", "ops")  # the manifest says user mode
+    assert code == 2 and "lakehouse init --mode" in line["message"]
+    code, [line] = c("schedule", "install")
+    assert (code, line["mode"], line["installed"], line["cron"]) == (0, "user", True, "0 6 * * *")
     [(kind, (cron, system, task_env, run_as))] = backend.calls
-    assert (kind, cron, system, run_as) == ("install", "0 6 * * *", True, "ops")
+    assert (kind, cron, system, run_as) == ("install", "0 6 * * *", False, None)
     assert task_env == {
         **passed,
         "LAKEHOUSE_CONFIG_DIR": env["LAKEHOUSE_CONFIG_DIR"],
@@ -445,10 +555,23 @@ def test_schedule_install_uninstall_status(tmp_path: Path, env: dict[str, str]) 
         "LAKEHOUSE_RESTRICTED_ROOT": str(tmp_path / "lake-restricted"),
     }
     code, [line] = c("schedule", "status")
-    assert (code, line["backend"], line["next_run"]) == (0, "systemd", "2026-10-28T06:00:00+00:00")
+    assert (code, line["backend"], line["next_run"], line["drift"]) == (
+        0,
+        "systemd",
+        "2026-10-28T06:00:00+00:00",
+        "current",
+    )
     assert c("schedule", "uninstall")[0] == 0 and backend.calls[-1] == ("uninstall", None)
+    assert Cli(shell)("init", "--lake", str(tmp_path / "lake"), "--mode", "system", "--run-as", "ops")[0] == 0
+    code, [line] = c("schedule", "install")
+    assert (code, line["mode"], line["commands"]) == (0, "system", ["sudo install the task"])
+    assert backend.calls[-1][0] == "stage" and all(kind != "install" for kind, _ in backend.calls[1:])
+    code, [line] = c("schedule", "uninstall")
+    assert (code, line["commands"]) == (0, ["sudo remove the task"])
     # status and uninstall never open the lake: a lost or disconnected lake can still lose its task
-    nowhere = Cli({**env, "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "no-bootstrap")}, schedule_backend=lambda: backend)
+    nowhere = Cli(
+        {**env, "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "no-bootstrap")}, schedule_backend=backend_factory(backend)
+    )
     assert nowhere("schedule", "status")[0] == 0
     assert nowhere("schedule", "uninstall")[0] == 0 and backend.calls[-1] == ("uninstall", None)
     assert nowhere("schedule", "install")[0] == 2

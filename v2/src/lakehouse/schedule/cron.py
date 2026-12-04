@@ -7,22 +7,41 @@ run it missed while the machine was off (§17.5). The command runs through `env`
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 
 from lakehouse.schedule.base import (
     TASK_NAME,
+    Drift,
+    PrivilegedSteps,
     ScheduleStatus,
     check_env,
     check_run_as,
     command_line,
+    compare_files,
     default_command,
+    file_digest,
     next_run,
     parse_cron,
+    read_installed,
     resolve_tool,
+    stage_files,
+    verified_root_copy,
 )
+
+# The rendered name of a user-mode task: one marked line of the user's crontab, not a file.
+CRONTAB: Final = "crontab"
+
+
+def _line_keys(_name: str, data: bytes) -> dict[str, object]:
+    """The task's lines (comments aside): what cron runs."""
+    lines = [line for line in data.decode("utf-8").splitlines() if line.strip() and not line.startswith("# ")]
+    return {"line": "\n".join(lines)}
+
 
 __all__ = ["CronBackend", "render_cron_file", "render_cron_line"]
 
@@ -87,14 +106,47 @@ class CronBackend:
     def _others(self) -> list[str]:
         return [line for line in self._crontab() if not line.rstrip().endswith(f"# {self._name}")]
 
-    def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        """System mode: the `/etc/cron.d` file. User mode: the task's marked crontab line (`CRONTAB`)."""
         if system:
             text = render_cron_file(cron, name=self._name, command=self._command, env=env, run_as=run_as)
-            self._system_dir.mkdir(parents=True, exist_ok=True)
-            (self._system_dir / self._name).write_text(text, encoding="utf-8")
-            return
+            return {self._name: text.encode("utf-8")}
         line = render_cron_line(cron, name=self._name, command=self._command, env=env)
-        self._write([*self._others(), line])
+        return {CRONTAB: (line + "\n").encode("utf-8")}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        rendered = self.render(cron, system=system, env=env, run_as=run_as)
+        if system:
+            installed = {self._name: read_installed(self._system_dir / self._name)}
+        else:
+            mine = [line for line in self._crontab() if line.rstrip().endswith(f"# {self._name}")]
+            installed = {CRONTAB: (mine[0] + "\n").encode("utf-8") if mine else None}
+        return compare_files(installed, rendered, _line_keys)
+
+    def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
+        """The `/etc/cron.d` file in `folder`, and the commands that put it in place (local-install spec §7)."""
+        rendered = self.render(cron, system=True, env=env, run_as=run_as)
+        files = stage_files(folder, rendered)
+        # root installs the file from a checked copy, never the staged file that the operator can still change (O12)
+        commands = tuple(
+            verified_root_copy(
+                folder / name, self._system_dir / name, digest=file_digest(data), group="root", sha256="sha256sum"
+            )
+            for name, data in rendered.items()
+        )
+        return PrivilegedSteps(files, commands)
+
+    def system_removal(self) -> tuple[str, ...]:
+        """The command that removes the /etc/cron.d file (a system-mode schedule that was turned off)."""
+        return (f"sudo rm -f {shlex.quote(str(self._system_dir / self._name))}",)
+
+    def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
+        rendered = self.render(cron, system=system, env=env, run_as=run_as)
+        if system:
+            self._system_dir.mkdir(parents=True, exist_ok=True)
+            (self._system_dir / self._name).write_bytes(rendered[self._name])
+            return
+        self._write([*self._others(), rendered[CRONTAB].decode("utf-8").rstrip("\n")])
 
     def uninstall(self) -> None:
         (self._system_dir / self._name).unlink(missing_ok=True)

@@ -57,6 +57,7 @@ CONFIG = PageConfig(
                 ),
                 Table("schedule_rows"),
                 Text("schedule_status_note"),
+                Text("schedule_drift_note"),
                 Control(
                     "input",
                     "draft_cron",
@@ -90,6 +91,7 @@ draft_enabled: bool = False
 schedule_version: int = 0
 schedule_rows: dict[str, list[str]] = {}  # the schedule-status native table (one row)
 schedule_status_note: str = ""  # shown when the schedule status could not be read, so the config section still renders
+schedule_drift_note: str = ""  # the OS task against the saved schedule, with a system install's commands (spec §7)
 cfg_prose: str = ""  # the saved version, and how many sources are active
 cfg_roots: str = ""  # where the lake lives
 cfg_retention: str = ""  # retention and compute
@@ -167,6 +169,7 @@ def refresh(state: Any, services: Services) -> None:
     # (`taipy/gui/state.py`, `_set_context`), so a write from the page-less helper fell into the shell's context on a
     # navigation, and the page never showed it (telemetry plan Task 37).
     state.schedule_rows, state.draft_cron = view.rows, view.cron
+    state.schedule_drift_note = view.drift_note
     state.draft_enabled, state.schedule_version = view.enabled, view.version
     state.cfg_prose, state.cfg_roots, state.cfg_retention = _config_texts(services)
     state.cfg_history_rows = table_columns(_history_dicts(services), _HISTORY_HEADERS)

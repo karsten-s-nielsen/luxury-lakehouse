@@ -25,6 +25,7 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.hf import HfStorage, S3Credentials
 from lakehouse.storage.keys import ROOTS, RootMap, StorageRootInfo
 from lakehouse.storage.local import LocalStorage
+from lakehouse.user_folders import user_config_folder
 
 __all__ = [
     "BOOTSTRAP_FILE_NAME",
@@ -68,15 +69,7 @@ def default_bootstrap_file(env: Mapping[str, str]) -> Path:
     override = env.get(CONFIG_DIR_ENV)
     if override:
         return Path(override) / BOOTSTRAP_FILE_NAME
-    if sys.platform == "win32":
-        appdata = env.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support"
-    else:
-        xdg = env.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "lakehouse" / BOOTSTRAP_FILE_NAME
+    return user_config_folder(env) / "lakehouse" / BOOTSTRAP_FILE_NAME
 
 
 def write_bootstrap(path: Path, *, lake: str, restricted: str | None) -> None:

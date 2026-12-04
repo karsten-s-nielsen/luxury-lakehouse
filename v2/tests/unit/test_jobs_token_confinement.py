@@ -22,13 +22,16 @@ _SEAM: Final = "schedule/hf_jobs.py"  # the one module allowed to read the jobs 
 def _reads_jobs_token(source: str) -> bool:
     """Whether the module READS the jobs-token env — the constant `JOBS_TOKEN_ENV`, or the literal used as an env
     lookup key (`env.get("…")`, `os.environ["…"]`). A module that only NAMES the secret in a user-facing string (a
-    help note telling the operator which secret to set) does not read it, so it is not a confinement breach."""
+    help note telling the operator which secret to set) does not read it, so it is not a confinement breach. Nor does
+    the secret registry's declaration `SecretSpec("…", …)` (`credentials.py`, local-install spec §4.3): it names every
+    secret so that masking and the loader know it, and it never uses one."""
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == "JOBS_TOKEN_ENV":
             return True  # the shared constant — the right way to read it, allowed only in the seam
         if isinstance(node, ast.Call):  # env.get("LAKEHOUSE_HF_JOBS_TOKEN") / os.getenv("…")
-            if any(isinstance(a, ast.Constant) and a.value == JOBS_TOKEN_ENV for a in node.args):
+            declares = isinstance(node.func, ast.Name) and node.func.id == "SecretSpec"
+            if not declares and any(isinstance(a, ast.Constant) and a.value == JOBS_TOKEN_ENV for a in node.args):
                 return True
         if isinstance(node, ast.Subscript):  # env["LAKEHOUSE_HF_JOBS_TOKEN"]
             key = node.slice

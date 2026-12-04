@@ -21,6 +21,7 @@ import duckdb
 import pytest
 from hfkit import RUN, reset_lease
 from runkit import FakeAdapter, FakeParser, active, entry, save_settings
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.catalog.publish import listed_sequences, read_current, version_key
 from lakehouse.config.model import CheckpointConfig
@@ -32,7 +33,7 @@ from lakehouse.services.catalog import CatalogReads
 from lakehouse.storage.hf import HfStorage
 from lakehouse.storage.lease import anchor_key, marker_key
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 MODULE = "skillcorner_public"
 PROVIDER = "skillcorner"

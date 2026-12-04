@@ -48,6 +48,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 
 from lakehouse.clock import utc_now
 from lakehouse.errors import (
+    ConfigError,
     IntegrityError,
     LeaseLedgerError,
     LeaseLostError,
@@ -61,6 +62,7 @@ from lakehouse.storage.ledger import LeaseLedger, LedgerEntry, LedgerHead
 
 __all__ = [
     "COMMIT_MARGIN",
+    "DEPLOY_RUN_ID_PREFIX",
     "HEARTBEAT",
     "LEASE_PREFIX",
     "LEASE_TTL",
@@ -69,6 +71,7 @@ __all__ = [
     "AnchorInterval",
     "Clock",
     "Lease",
+    "LeaseHolder",
     "LeaseState",
     "LeaseStatus",
     "RunAnchor",
@@ -77,12 +80,15 @@ __all__ = [
     "anchor_intervals",
     "anchor_key",
     "fold_skip_records",
+    "is_deploy_run_id",
+    "lease_holder",
     "lease_key",
     "marker_key",
     "remove_anchors",
     "run_lease_status",
     "run_lease_statuses",
     "unended_run_states",
+    "unreadable_generation",
     "write_skip_record",
 ]
 
@@ -100,6 +106,11 @@ _ANCHOR_KEY: Final = re.compile(r"^runs/lease/(\d{12})\.anchor$")
 _MARKER_KEY: Final = re.compile(r"^runs/lease/(\d{12})\.acquired$")
 _RUN_ID: Final = re.compile(r"^[A-Za-z0-9_.-]+$")
 _RUN_IN_PROGRESS: Final = "skipped: run in progress"
+# A local deploy takes the lease with the run id `deploy-` + a `new_run_id` (local-install spec §12.6). The prefix, not
+# a field of the generation object, tells a deploy from a run (plan amendment PA-1: `LeaseState` forbids extra fields,
+# so an older reader could not read a new field).
+DEPLOY_RUN_ID_PREFIX: Final = "deploy-"
+_DEPLOY_HELD: Final = "skipped: a deploy held the lease"
 
 Clock = Callable[[], datetime]
 #: Whether a run still holds the lease (`run_lease_statuses`).
@@ -108,6 +119,17 @@ LeaseStatus = Literal["live", "ended", "unknown"]
 UnendedState = Literal["running", "interrupted"]
 
 _log = get_logger(__name__)
+
+
+def is_deploy_run_id(run_id: str) -> bool:
+    """True for the run id of a local deploy's lease (local-install spec §12.6, PA-1)."""
+    return run_id.startswith(DEPLOY_RUN_ID_PREFIX)
+
+
+def _refusal(blocking_run_id: str | None, detail: str) -> str:
+    """The reason of a skip record: a deploy that holds the lease is named as a deploy (spec §12.3, §12.6)."""
+    held = blocking_run_id is not None and is_deploy_run_id(blocking_run_id)
+    return f"{_DEPLOY_HELD if held else _RUN_IN_PROGRESS} ({detail})"
 
 
 def lease_key(generation: int) -> str:
@@ -210,6 +232,42 @@ class SkipRecord(BaseModel):
     reason: str
     at: AwareDatetime
     blocking_run_id: str | None
+
+
+@dataclass(frozen=True)
+class LeaseHolder:
+    """Who holds, or last held, the lease: a run or a deploy (by the run id's prefix, PA-1). `live` is True while the
+    generation is not released and its time has not run out."""
+
+    kind: Literal["run", "deploy"]
+    run_id: str
+    holder_id: str
+    since: datetime
+    live: bool
+
+
+def unreadable_generation(storage: Storage) -> str | None:
+    """The key of the newest lease generation when its object cannot be read (for example a partial write), else
+    None. `lease_holder` reads past it as no holder; `doctor` check 10 names it."""
+    generations = _generations(storage)
+    if not generations or _read_state(storage, generations[-1]) is not None:
+        return None
+    return lease_key(generations[-1])
+
+
+def lease_holder(storage: Storage, *, clock: Clock = utc_now) -> LeaseHolder | None:
+    """The holder of the newest lease generation (`status`, `doctor` check 10). None before the first generation or
+    when the newest generation object cannot be read."""
+    generations = _generations(storage)
+    if not generations:
+        return None
+    top = generations[-1]
+    state = _read_state(storage, top)
+    if state is None:
+        return None
+    live = not state.released and clock() <= _held_until(storage, top, state)
+    kind: Literal["run", "deploy"] = "deploy" if is_deploy_run_id(state.run_id) else "run"
+    return LeaseHolder(kind, state.run_id, state.holder_id, state.started_at, live)
 
 
 def _skip_key(run_id: str) -> str:
@@ -412,12 +470,28 @@ class Lease:
         return self._state.run_id
 
     @classmethod
-    def acquire(cls, storage: Storage, *, holder_id: str, run_id: str, clock: Clock = utc_now) -> Lease | None:
-        """Take the next generation, or write a skip record and return `None`."""
+    def acquire(
+        cls, storage: Storage, *, holder_id: str, run_id: str, clock: Clock = utc_now, record_skip: bool = True
+    ) -> Lease | None:
+        """Take the next generation, or write a skip record and return `None`.
+
+        `record_skip=False` is the deploy form (local-install spec §12.6): a refusal writes no skip record, because a
+        deploy reports the blocking run itself and is no run of the history. An HF lake (a lease ledger) refuses the
+        deploy form: an HF deploy takes no lake lease (§12.5)."""
         _skip_key(run_id)  # validate the run id before any write
         ledger = storage.lease_ledger()
         if ledger is not None:
+            if is_deploy_run_id(run_id) or not record_skip:
+                raise ConfigError(
+                    f"{run_id}: a deploy takes no lease on an HF lake (a lease ledger); an HF deploy updates the "
+                    "Space and the Job only (local-install spec §12.5)"
+                )
             return cls._acquire_on_ledger(storage, ledger, holder_id=holder_id, run_id=run_id, clock=clock)
+
+        def refused(reason: str, blocking_run_id: str | None) -> None:
+            if record_skip:
+                write_skip_record(storage, run_id=run_id, reason=reason, blocking_run_id=blocking_run_id, clock=clock)
+
         generations = _generations(storage)
         top = generations[-1] if generations else 0
         if top:
@@ -425,8 +499,7 @@ class Lease:
             free_at = _held_until(storage, top, state)
             if not (state is not None and state.released) and clock() <= free_at:
                 holder = state.run_id if state is not None else None
-                reason = f"{_RUN_IN_PROGRESS} (lease generation {top} is held until {free_at.isoformat()})"
-                write_skip_record(storage, run_id=run_id, reason=reason, blocking_run_id=holder, clock=clock)
+                refused(_refusal(holder, f"lease generation {top} is held until {free_at.isoformat()}"), holder)
                 return None
         now = clock()
         new = LeaseState(
@@ -440,16 +513,14 @@ class Lease:
         )
         if not storage.put_if_absent("lake", lease_key(new.generation), new.model_dump_json().encode("utf-8")):
             winner = _read_state(storage, new.generation)
-            reason = f"{_RUN_IN_PROGRESS} (another run took lease generation {new.generation} first)"
             blocking = winner.run_id if winner is not None else None
-            write_skip_record(storage, run_id=run_id, reason=reason, blocking_run_id=blocking, clock=clock)
+            refused(_refusal(blocking, f"another run took lease generation {new.generation} first"), blocking)
             return None
         fresh = _generations(storage)
         if any(generation > new.generation for generation in fresh):
             abandoned = new.model_copy(update={"released": True})
             storage.put("lake", lease_key(new.generation), abandoned.model_dump_json().encode("utf-8"))
-            reason = f"{_RUN_IN_PROGRESS} (the lease listing was stale: a generation above {new.generation} exists)"
-            write_skip_record(storage, run_id=run_id, reason=reason, blocking_run_id=None, clock=clock)
+            refused(_refusal(None, f"the lease listing was stale: a generation above {new.generation} exists"), None)
             return None
         _store_anchor_and_marker(storage, new)
         lease = cls(storage, new, storage.stat("lake", lease_key(new.generation)).modified, clock)

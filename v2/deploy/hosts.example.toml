@@ -1,0 +1,23 @@
+# The deploy's hosts file (local-install spec §12.1).
+#
+# Copy this file to `lakehouse/hosts.toml` in your user config folder (Windows: %APPDATA%; macOS:
+# ~/Library/Application Support; Linux: $XDG_CONFIG_HOME, else ~/.config) and fill in your values. Git ignores the
+# real file. It holds addresses, paths and ids; it never holds a secret. `lakehouse deploy <name>` reads it.
+
+# One table for each local install. `ssh` is the SSH target (user@host, key-only), or `local` for an install on this
+# machine. `install_root` holds `releases/` and the `current` link. `config_dir` is the install's config folder: the
+# folder of its `bootstrap.json` and `install.json` (its LAKEHOUSE_CONFIG_DIR). `app_origin` is the LAN origin of the
+# web app.
+[local.mac-mini]
+ssh = "operator@192.0.2.10"
+install_root = "/Volumes/Development/lakehouse"
+config_dir = "/Volumes/Development/lakehouse/config-home"
+app_origin = "http://192.0.2.10:7860"
+
+# The HF targets of `lakehouse deploy hf-space` and `lakehouse deploy hf-job`, and of `lakehouse doctor --hf`.
+[hf]
+ops_space = "owner/lakehouse-ops"
+job_space = "owner/lakehouse-job"
+lake_bucket = "owner/lakehouse-lake"
+restricted_bucket = "owner/lakehouse-restricted"
+scheduled_job_id = "000000000000000000000000"

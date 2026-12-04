@@ -43,6 +43,9 @@ class _FakeRuns:
     def history(self, limit: int = 500) -> list[RunSummary]:
         return self._history[:limit]
 
+    def unfolded_failures(self) -> int:
+        return 0
+
     def task_rows(self, run_id: str) -> list[TaskRow]:
         return self._rows
 

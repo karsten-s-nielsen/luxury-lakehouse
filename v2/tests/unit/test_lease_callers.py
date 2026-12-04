@@ -3,7 +3,9 @@
 
 The five callers are the run and the re-parse (`runs/run.py`), `sweep_now`, restore and relocate. A failed marker
 store releases the won generation and raises `LeaseMarkerError`; the caller then writes no catalog, data, raw or run
-object beyond the generation object and the anchor that `acquire` itself stored."""
+object beyond the generation object and the anchor that `acquire` itself stored. The run and the re-parse also keep
+their failure record (`runs/failed/`, local-install spec §6.2): like a skip record it lies outside the catalog and
+outside the sweep's `data/`, so the rule that it guards (no data write without the generation's marker) still holds."""
 
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from lakehouse.catalog.relocate import relocate
 from lakehouse.catalog.restore import restore
 from lakehouse.config.model import load_defaults
 from lakehouse.errors import LeaseMarkerError
+from lakehouse.runs.failures import FAILED_PREFIX, list_failure_records
 from lakehouse.runs.run import reparse_matches, run_ingestion
 from lakehouse.storage.keys import Root, RootMap
 from lakehouse.storage.lease import anchor_key, lease_key, marker_key
@@ -85,4 +88,11 @@ def test_failed_marker_store_stops_the_caller_before_any_write(tmp_path: Path, c
     storage = _FailingMarker(roots)
     with pytest.raises(LeaseMarkerError, match="generation 1"):
         CALLERS[caller](storage, tmp_path / "work")
-    assert _keys(storage) == {lease_key(1), anchor_key(1)}
+    keys = _keys(storage)
+    records = {key for key in keys if key.startswith(FAILED_PREFIX)}
+    assert keys - records == {lease_key(1), anchor_key(1)}
+    if caller in ("run_ingestion", "reparse_matches"):  # a run keeps the reason it failed (local-install spec §6.2)
+        [record] = list_failure_records(storage)
+        assert (record.error_type, record.stage) == ("LeaseMarkerError", None)
+    else:
+        assert records == set()

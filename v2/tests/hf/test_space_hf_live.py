@@ -31,6 +31,7 @@ from hfkit import (
 from hfrunkit import BARRIER_BUILD_TABLE, PUBLIC_MATCH, TRACKING_TABLE
 from huggingface_hub import CommitOperationAdd, HfApi
 from huggingface_hub.errors import HfHubHTTPError
+from secretseal import HF_SPACE_SECRETS
 
 from lakehouse.catalog.publish import read_current
 from lakehouse.catalog.reader import CatalogReader
@@ -49,7 +50,7 @@ from lakehouse.web.auth_local import SESSION_USER
 from lakehouse.web.sessions import ValidLogins
 from lakehouse.wiring import build_services
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_space]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_space, HF_SPACE_SECRETS]
 
 _TEST_SCHED_ENV = "LAKEHOUSE_HF_TEST_SCHEDULED_JOB_ID"
 # §19.5: ≤ 500 ms cached. `workflows` reads the card telemetry of every run (telemetry spec C1), so it is a lake

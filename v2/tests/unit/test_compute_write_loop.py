@@ -103,7 +103,6 @@ def _control(*, soft_at: int | None = None, stop_after: int | None = None, writt
         now=now,
         stop=lambda: stop_after is not None and ticks["checks"] >= stop_after,
         on_written=lambda: written.append(1) if written is not None else None,
-        check_every=1,
     )
 
     class _Ticking:

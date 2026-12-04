@@ -20,12 +20,14 @@ import argparse
 import getpass
 import json
 import os
+import shlex
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import cached_property
@@ -34,32 +36,74 @@ from typing import Any, Final, TextIO, cast, get_args
 
 from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.cleanup import CleanupPreview, CleanupReport, sweep_now, sweep_preview
-from lakehouse.catalog.publish import roots_record
+from lakehouse.catalog.publish import read_current, roots_record
 from lakehouse.catalog.relocate import relocate as relocate_lake
 from lakehouse.catalog.restore import RestoreRecord
 from lakehouse.catalog.restore import restore as restore_version
 from lakehouse.catalog.verify import VerifyReport, verify_lake
 from lakehouse.catalog.working import VersionInfo
+from lakehouse.clock import utc_now
 from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
 from lakehouse.config.model import InstallKind, Settings, load_defaults
-from lakehouse.errors import ConfigError, ConflictError, LakehouseError, MissingRootError, RootMismatchError
+from lakehouse.credentials import CREDENTIALS_FILE_ENV, default_credentials_path
+from lakehouse.deploy.archive import repo_root, v2_tree
+from lakehouse.deploy.build import stamp_release
+from lakehouse.deploy.hf import SpaceKind, deploy_space, deploy_token, space_api
+from lakehouse.deploy.hosts import LOCAL_SSH, load_hosts
+from lakehouse.deploy.local import DeployMode
+from lakehouse.deploy.local import deploy as deploy_to_host
+from lakehouse.deploy.remote import LocalRemote, Remote, SshRemote
+from lakehouse.deploy.switch import WrapperHold, activate
+from lakehouse.errors import (
+    ConfigError,
+    ConflictError,
+    DeployError,
+    LakehouseError,
+    MissingRootError,
+    RootMismatchError,
+)
 from lakehouse.ids.native import Provider
+from lakehouse.install.manifest import (
+    TOOLS,
+    InstallManifest,
+    TaskRecord,
+    manifest_path,
+    read_manifest,
+    write_manifest,
+)
+from lakehouse.install.taskenv import STAGED_FOLDER, ScheduleSetup, install_environment, schedule_setup
+from lakehouse.install.tools import find_tool_on_path
 from lakehouse.limits import raise_open_file_limit, require_open_file_minimum
+from lakehouse.ops.doctor import CheckResult, doctor_table, run_local_checks
+from lakehouse.ops.doctor_hf import HfDoctorContext, run_hf_checks
+from lakehouse.ops.preflight import adapter_listing, preflight
+from lakehouse.ops.status import DEFAULT_RUNS, ScheduleLine, status_json, status_report, status_text
 from lakehouse.parsers.base import ProviderParser
 from lakehouse.runs.run import ReparseTarget, RunResult, Trigger, exit_code, new_run_id, reparse_matches, run_ingestion
-from lakehouse.schedule.base import ScheduleBackend, backend_for_host
+from lakehouse.schedule.base import TASK_NAME, ScheduleBackend, backend_for_host, rendered_digest
+from lakehouse.service.base import (
+    SERVICE_NAME,
+    ServiceBackend,
+    hold_path,
+    service_command,
+    service_environment,
+    service_for_host,
+    service_native_log,
+)
 from lakehouse.services.account import AccountService
 from lakehouse.services.catalog import CatalogReads
 from lakehouse.services.review import ReviewService
-from lakehouse.services.schedule import ScheduleService
-from lakehouse.services.settings import SettingsService
+from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
+from lakehouse.services.schedule import ScheduleService, last_result_text
+from lakehouse.services.settings import TIMELINE_LIMIT, SettingsService
+from lakehouse.services.workflows import WorkflowService
 from lakehouse.sources.base import ChannelAdapter
+from lakehouse.startup import start_process
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
 from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.roots import (
     LAKE_ROOT_ENV,
-    RESTRICTED_ROOT_ENV,
     S3_ACCESS_KEY_ID_ENV,
     S3_SECRET_ACCESS_KEY_ENV,
     ResolvedRoots,
@@ -70,18 +114,26 @@ from lakehouse.storage.roots import (
     resolve_roots,
     write_bootstrap,
 )
-from lakehouse.wiring import build_adapters, default_parsers
+from lakehouse.wiring import build_adapters, default_parsers, doctor_context
+from lakehouse.wrapper.hold import hold_service, release_hold
 
-__all__ = ["Deps", "main"]
+__all__ = ["Deps", "build_parser", "main"]
 
 _PROVIDERS: Final[frozenset[str]] = frozenset(get_args(Provider))
 # `init` creates local roots (laptop, staging); for HF roots (`--profile hf`) the owner creates the buckets and init
 # only saves their first config (ADR-018 clean slate).
 _INIT_PROFILES: Final = ("laptop", "staging", "hf")
 # The non-secret variables a scheduled task gets from the environment that installs it (§18), besides `LAKEHOUSE_*`.
-_TASK_ENV: Final = frozenset({"UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "HF_HOME", "TMPDIR"})
+# The web app's port and LAN origins (`web/main.py`, `web/socket.py`): the manifest records them for the service.
+_PORT_ENV: Final = "APP_PORT"
+_ORIGINS_ENV: Final = "LAKEHOUSE_APP_ORIGINS"
+# how long `service restart` waits for the wrapper's acknowledgement of the hold (spec §8)
+_HOLD_TIMEOUT_S: Final = 60.0
+_DEFAULT_PORT: Final = 7860
 # the commands that open a catalog: they stop below the open-file minimum (T12 spec D1)
-_CATALOG_COMMANDS: Final = frozenset({"init", "run", "reparse", "verify", "restore", "relocate", "sweep", "decisions"})
+_CATALOG_COMMANDS: Final = frozenset(
+    {"init", "run", "reparse", "verify", "restore", "relocate", "sweep", "decisions", "status"}
+)
 
 
 class UsageError(ValueError):
@@ -93,6 +145,50 @@ def _prompt_password() -> str:
     if getpass.getpass("Repeat the password: ") != first:
         raise UsageError("the two passwords differ")
     return first
+
+
+def _which(name: str) -> str | None:
+    """A tool in the absolute folders of this process's PATH, never in the current folder (owner decision O13). init
+    records it by its absolute path."""
+    return find_tool_on_path(name, os.environ, windows=sys.platform == "win32")
+
+
+def _local_doctor_checks(env: Mapping[str, str]) -> list[CheckResult]:
+    """`lakehouse doctor`: every local check of this machine's install, in the order of spec §10.2. The CLI is the
+    entry point, so it builds the doctor run's catalog reader and closes it (v2 AGENTS.md: one catalog reader)."""
+    with ExitStack() as readers:
+
+        def run_history(storage: Storage, checks_env: Mapping[str, str]) -> list[RunSummary]:
+            catalog = readers.enter_context(CatalogReads(storage, env=checks_env))
+            return RunService(storage, trigger=LocalRunTrigger(), catalog=catalog).history()
+
+        return run_local_checks(doctor_context(env, run_history=run_history))
+
+
+def _hf_doctor_checks(env: Mapping[str, str], hosts_file: Path | None) -> list[CheckResult]:
+    """`doctor --hf` on this workstation: the HF target of the hosts file, read with the workstation's tokens."""
+    from lakehouse.schedule.hf_jobs import HfJobsSchedule  # the jobs seam: the Hub client only when it is asked for
+
+    target = load_hosts(hosts_file, env=env).hf_target()
+
+    def lake() -> Storage:
+        lake_root, restricted = f"hf://buckets/{target.lake_bucket}", f"hf://buckets/{target.restricted_bucket}"
+        bootstrap = default_bootstrap_file(env)
+        return open_storage(
+            resolve_roots(cli_lake=lake_root, cli_restricted=restricted, env=env, bootstrap_file=bootstrap), env
+        )
+
+    def jobs() -> HfJobsSchedule:
+        return HfJobsSchedule.for_job(env, target.scheduled_job_id)
+
+    def main_tree() -> str | None:
+        try:
+            return v2_tree("main", repo=repo_root(Path.cwd()))
+        except DeployError:  # no clone here, or no main: the build comparison with main is left out
+            return None
+
+    context = HfDoctorContext(env=env, target=target, api=space_api(), jobs=jobs, open_lake=lake, main_tree=main_tree)
+    return run_hf_checks(context)
 
 
 @dataclass(frozen=True)
@@ -113,8 +209,12 @@ class Deps:
     verify: Callable[[Storage], VerifyReport] = verify_lake
     adapters: Callable[..., Mapping[str, ChannelAdapter]] = build_adapters
     parsers: Callable[[], Mapping[Provider, ProviderParser]] = default_parsers
-    schedule_backend: Callable[[], ScheduleBackend] = backend_for_host
+    schedule_backend: Callable[..., ScheduleBackend] = backend_for_host
     read_password: Callable[[], str] = _prompt_password
+    which: Callable[[str], str | None] = _which
+    service_backend: Callable[..., ServiceBackend] = service_for_host
+    doctor_checks: Callable[[Mapping[str, str]], list[CheckResult]] = _local_doctor_checks
+    hf_doctor_checks: Callable[[Mapping[str, str], Path | None], list[CheckResult]] = _hf_doctor_checks
 
 
 class _Context:
@@ -208,6 +308,8 @@ def _init(ctx: _Context) -> int:
             else "--profile hf takes HF roots (hf://buckets/<namespace>/<name>); a local lake takes laptop or staging"
         )
     key = resolve_encryption_key(resolved.roots, ctx.deps.env)  # also validates a set-but-bad key before creating
+    # the install manifest of a local lake is complete before anything is written: a tool it cannot find stops init
+    manifest = None if hf else _install_manifest(ctx, resolved)
     if hf:
         # The owner's EXISTING buckets: `open_storage` checks the token and the lease ledger and creates nothing. HF
         # installs resolve their roots from the environment, so no bootstrap file is written on this machine.
@@ -232,6 +334,11 @@ def _init(ctx: _Context) -> int:
         "config_version": version,
         "encrypted": key is not None,
     }
+    if manifest is not None:
+        path = manifest_path(ctx.env)
+        write_manifest(path, manifest)
+        result["manifest"] = str(path)
+        result["tools"] = dict(manifest.tools)  # the uv and the git that the tasks will run (owner decision O13)
     if resolved.roots.lake.local_path is not None and key is None:
         result["warning"] = {
             "kind": "local_lake_unencrypted",
@@ -242,6 +349,79 @@ def _init(ctx: _Context) -> int:
         }
     ctx.emit(result)
     return 0
+
+
+def _pairs(values: Sequence[str], option: str) -> dict[str, str]:
+    """`NAME=VALUE` options, split at the first `=`."""
+    pairs: dict[str, str] = {}
+    for item in values:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            raise UsageError(f"{option} takes NAME=VALUE, not {item!r}")
+        pairs[name] = value
+    return pairs
+
+
+def _install_manifest(ctx: _Context, resolved: ResolvedRoots) -> InstallManifest:
+    """The manifest that `init` writes (local-install spec §9). A value given on the command line wins; else the
+    value of the install's existing manifest; else the default (the install folder is the lake folder's parent, the
+    environment is the shell's non-secret install variables, the tools are found on this process's PATH)."""
+    args, env = ctx.args, ctx.env
+    record = roots_record(resolved.roots)
+    existing = read_manifest(manifest_path(env))
+    install_root = Path(args.install_root) if args.install_root else None
+    if install_root is None:
+        install_root = Path(existing.install_root) if existing else Path(record["lake"]).parent
+    environment = dict(existing.environment) if existing else install_environment(env)
+    environment.update(_pairs(args.env, "--env"))
+    tools = {**(existing.tools if existing else {}), **_pairs(args.tool, "--tool")}
+    unknown = sorted(set(tools) - set(TOOLS))
+    if unknown:
+        raise UsageError(f"init records the tools {', '.join(TOOLS)}, not {', '.join(unknown)}")
+    for name in TOOLS:
+        if name not in tools:
+            found = ctx.deps.which(name)
+            if found is None:
+                raise UsageError(
+                    f"init cannot find {name} on this PATH: pass --tool {name}=<absolute path> (a scheduled task and "
+                    "an SSH command have the minimal PATH, so the manifest keeps the full path)"
+                )
+            tools[name] = found
+    for name, path in tools.items():
+        # the manifest's reader accepts an absolute path of either OS (a workstation can read it); init writes for
+        # the OS that it runs on, so it checks there (reviews R3-C01, A11)
+        if not Path(path).is_absolute():
+            raise UsageError(f"the {name} path {path!r} is not absolute: give the full path (--tool {name}=<path>)")
+    named = env.get(CREDENTIALS_FILE_ENV)
+    default = default_credentials_path(env)
+    if named:  # the shell's variable is this field's command line
+        credentials: str | None = str(Path(named).absolute())
+    elif existing is not None and existing.credentials_file is not None:
+        credentials = existing.credentials_file
+    else:
+        credentials = str(default) if default.is_file() else None
+    origins = list(args.origin) or (
+        existing.app_origins if existing else [o.strip() for o in env.get(_ORIGINS_ENV, "").split(",") if o.strip()]
+    )
+    port = args.port or (existing.app_port if existing else int(env.get(_PORT_ENV, str(_DEFAULT_PORT))))
+    return InstallManifest(
+        kind="local",
+        install_root=str(install_root),
+        lake_root=record["lake"],
+        restricted_root=record["restricted"],
+        mode=args.mode or (existing.mode if existing else "user"),
+        run_as=args.run_as or (existing.run_as if existing else None),
+        environment=environment,
+        credentials_file=credentials,
+        log_dir=existing.log_dir if existing and not args.install_root else str(install_root / "logs"),
+        app_port=port,
+        app_origins=origins,
+        tools=tools,
+        schedule=existing.schedule if existing else None,
+        service=existing.service if existing else None,
+        build=existing.build if existing else None,
+        updated_at=datetime.now(UTC),
+    )
 
 
 @dataclass(frozen=True)
@@ -310,7 +490,225 @@ def observe_run(storage: Any, run_id: str, env: Mapping[str, str]) -> Generator[
         remove_secret_masking()
 
 
+def _preflight(ctx: _Context) -> int:
+    """`run --preflight`: every step of a run before the lease, one line each; no lease, no write (spec §10.4)."""
+    report = preflight(
+        ctx.env, list_pining=adapter_listing(ctx.deps.adapters, ctx.env), open_storage=ctx.deps.open_storage
+    )
+    for step in report.steps:
+        ctx.emit({"command": "run", "preflight": step.name, "ok": step.ok, "detail": step.detail})
+    failed = next((step for step in report.steps if not step.ok), None)
+    if failed is None:
+        ctx.emit({"command": "run", "status": "ok", "preflight": True})
+        return 0
+    ctx.emit({"command": "run", "status": "failed", "preflight": True, "message": f"{failed.name}: {failed.detail}"})
+    return 1
+
+
+def _doctor(ctx: _Context) -> int:
+    """Every local check (spec §10.2), or with `--hf` the HF checks (§10.3): a readable table, or one JSON object per
+    check; exit 1 when one fails."""
+    if ctx.args.hf:
+        results = ctx.deps.hf_doctor_checks(ctx.env, Path(ctx.args.hosts) if ctx.args.hosts else None)
+    else:
+        results = ctx.deps.doctor_checks(ctx.env)
+    if ctx.args.json:
+        for result in results:
+            ctx.emit(asdict(result))
+    else:
+        ctx.deps.stdout.write(doctor_table(results))
+        ctx.deps.stdout.flush()
+    return 1 if any(result.result == "fail" for result in results) else 0
+
+
+def _deploy(ctx: _Context) -> int:
+    """`deploy <host>` on the workstation (spec §12): build a release on a local install, switch to it, run its
+    doctor; or `--rollback`, or `--reactivate`."""
+    args = ctx.args
+    if args.commit and (args.rollback or args.reactivate):
+        raise UsageError("--commit names a build to deploy: --rollback and --reactivate take none")
+    if args.host in _HF_HOSTS:
+        return _deploy_hf(ctx, _HF_HOSTS[args.host])
+    if args.confirm:
+        raise UsageError("--confirm is for hf-space and hf-job: a local deploy names its host only")
+    host = load_hosts(Path(args.hosts) if args.hosts else None, env=ctx.env).host(args.host)
+    remote: Remote = LocalRemote() if host.ssh == LOCAL_SSH else SshRemote(host.ssh)
+    mode: DeployMode = "rollback" if args.rollback else "reactivate" if args.reactivate else "deploy"
+    report = deploy_to_host(host, remote=remote, repo=repo_root(Path.cwd()), rev=args.commit or "HEAD", mode=mode)
+    for step in report.steps:
+        ctx.emit({"command": "deploy", "host": host.name, "step": step})
+    ctx.emit(
+        {
+            "command": "deploy",
+            "status": "ok" if report.ok else "failed",
+            "host": host.name,
+            "release": report.release,
+            "built": report.built,
+            "doctor_failed": list(report.doctor_failed),
+            "message": report.message,
+        }
+    )
+    return 0 if report.ok else 1
+
+
+_HF_HOSTS: Final[Mapping[str, SpaceKind]] = {"hf-space": "ops", "hf-job": "job"}
+
+
+def _deploy_hf(ctx: _Context, kind: SpaceKind) -> int:
+    """`deploy hf-space|hf-job --confirm <Space id>` (spec §12.5): an outward action, each use with the owner's yes;
+    then `doctor --hf`."""
+    from lakehouse.schedule.hf_jobs import HfJobsSchedule  # the jobs seam: the Hub client only when it is asked for
+
+    args = ctx.args
+    if args.reactivate:
+        raise UsageError("--reactivate is for a local install: an HF Space builds again on each upload")
+    if not args.confirm:
+        raise UsageError(f"{args.host} needs --confirm <the Space id of the hosts file>: a deploy to HF is outward")
+    hosts_file = Path(args.hosts) if args.hosts else None
+    target = load_hosts(hosts_file, env=ctx.env).hf_target()
+
+    def restore_point() -> int:
+        lake_root, restricted = f"hf://buckets/{target.lake_bucket}", f"hf://buckets/{target.restricted_bucket}"
+        return read_current(ctx.deps.open_storage(ctx.resolve(lake_root, restricted), ctx.env)).seq
+
+    result = deploy_space(
+        target,
+        kind,
+        rev=args.commit or "HEAD",
+        confirm=args.confirm,
+        token=deploy_token(ctx.env),
+        rollback=args.rollback,
+        api=space_api(),
+        repo=repo_root(Path.cwd()),
+        jobs=HfJobsSchedule.for_job(ctx.env, target.scheduled_job_id) if kind == "job" else None,
+        restore_point=restore_point if kind == "job" else None,
+    )
+    for step in result.steps:
+        ctx.emit({"command": "deploy", "host": args.host, "step": step})
+    failed = [check.id for check in ctx.deps.hf_doctor_checks(ctx.env, hosts_file) if check.result == "fail"]
+    message = result.message + (
+        f"; doctor --hf failed: {', '.join(failed)}" if failed else "; doctor --hf: no check fails"
+    )
+    ok = result.ok and not failed
+    ctx.emit(
+        {
+            "command": "deploy",
+            "status": "ok" if ok else "failed",
+            "host": args.host,
+            "space": result.space,
+            "release": result.release,
+            "restore_point": result.restore_point,
+            "stage": result.stage,
+            "doctor_failed": failed,
+            "message": message,
+        }
+    )
+    return 0 if ok else 1
+
+
+def _installed(ctx: _Context) -> InstallManifest:
+    manifest = read_manifest(manifest_path(ctx.env))
+    if manifest is None:
+        raise UsageError(f"no install manifest at {manifest_path(ctx.env)}: lakehouse init --install-root <path>")
+    return manifest
+
+
+def _deploy_stamp(ctx: _Context) -> int:
+    """`deploy-stamp`, the install side of a deploy (hidden): the new release's build stamp, after `uv sync`."""
+    manifest = _installed(ctx)
+    stamp = stamp_release(
+        Path(manifest.install_root),
+        ctx.args.release,
+        commit=ctx.args.commit,
+        root_tree=ctx.args.root_tree,
+        clock=utc_now,
+    )
+    ctx.emit(
+        {
+            "command": "deploy-stamp",
+            "status": "ok",
+            "release": stamp.tree,
+            "version": stamp.version,
+            "floor": stamp.floor,
+        }
+    )
+    return 0
+
+
+def _deploy_activate(ctx: _Context) -> int:
+    """`deploy-activate`, the install side of a deploy (hidden): the switch of spec §12.3 step 4, run by the new
+    release's CLI: the hold, the deploy lease, `current`, then the re-execution."""
+    manifest = _installed(ctx)
+    release: str = ctx.args.release
+    storage = ctx.deps.open_storage(ctx.resolve(manifest.lake_root, manifest.restricted_root), ctx.env)
+    service = manifest.service
+
+    def running() -> bool:
+        if service is None:
+            return False
+        backend = ctx.deps.service_backend(command=service_command(manifest), native_log=service_native_log(manifest))
+        return backend.status().running
+
+    result = activate(
+        Path(manifest.install_root),
+        release,
+        rollback=ctx.args.rollback,
+        storage=storage,
+        holder=f"deploy@{socket.gethostname()}:{os.getpid()}",
+        hold=WrapperHold(hold_path(manifest), running=running, holder=f"deploy {release[:12]}"),
+        manifest_file=manifest_path(ctx.env),
+    )
+    ctx.emit({"command": "deploy-activate", **asdict(result)})
+    return 0 if result.status == "switched" else 1
+
+
+def _schedule_line(ctx: _Context) -> ScheduleLine:
+    """The schedule part of `status`: the saved schedule, and the next run that the OS task gives."""
+    try:
+        saved = ctx.saved_settings().schedule
+    except FileNotFoundError:
+        return ScheduleLine(False, None, None, "the lake has no saved config yet, so no schedule")
+    if not saved.enabled or saved.cron is None:
+        return ScheduleLine(False, None, None, "the saved schedule is off")
+    if ctx.resolved.roots.lake.hf_bucket is not None:
+        return ScheduleLine(True, None, "hf_jobs", f"cron {saved.cron} runs as an HF Job: lakehouse doctor --hf")
+    setup = _schedule_setup(ctx, need_lake=False)
+    status = ctx.deps.schedule_backend(command=setup.command, native_log=setup.native_log).status()
+    if not status.installed:
+        note = f"cron {saved.cron}; the OS task is not installed: lakehouse schedule install"
+        return ScheduleLine(True, None, status.backend, note)
+    return ScheduleLine(
+        True, status.next_run, status.backend, f"cron {saved.cron}; last result {last_result_text(status)}"
+    )
+
+
+def _status(ctx: _Context) -> int:
+    """`status`: the runs, the compute completeness, the lease, the schedule and the build (spec §11). The CLI is the
+    entry point, so it builds the command's one catalog reader and closes it (v2 AGENTS.md)."""
+    limit: int = ctx.args.runs
+    if not 1 <= limit <= TIMELINE_LIMIT:
+        raise UsageError(f"--runs must be 1 to {TIMELINE_LIMIT}")
+    with CatalogReads(ctx.storage, env=ctx.env) as catalog:
+        report = status_report(
+            ctx.storage,
+            runs=RunService(ctx.storage, trigger=LocalRunTrigger(), catalog=catalog),
+            workflows=WorkflowService(ctx.storage, catalog=catalog),
+            limit=limit,
+            clock=utc_now,
+            schedule=lambda: _schedule_line(ctx),
+            manifest=read_manifest(manifest_path(ctx.env)),
+        )
+    if ctx.args.json:
+        ctx.emit({"command": "status", "status": "ok", **status_json(report)})
+    else:
+        ctx.deps.stdout.write(status_text(report))
+        ctx.deps.stdout.flush()
+    return 0
+
+
 def _run(ctx: _Context) -> int:
+    if ctx.args.preflight:
+        return _preflight(ctx)
     trigger: Trigger = ctx.args.trigger
     settings = ctx.saved_settings()
     adapters = ctx.deps.adapters(settings, env=ctx.env)
@@ -411,6 +809,15 @@ def _relocate(ctx: _Context) -> int:
         write_bootstrap(ctx.bootstrap_file, lake=record["lake"], restricted=record["restricted"])
         bootstrap = "updated"
     record = roots_record(new.roots)
+    manifest, message = _relocate_manifest(ctx.env, old=roots_record(old.roots), new=record)
+    if bootstrap != "updated" and manifest != "updated" and new.roots.lake.local_path is not None:
+        # the catalog moved, nothing recorded the new roots, and a second relocate is refused (reviews A15, R6-C01)
+        init = _command_line("lakehouse", "init", "--lake", record["lake"], "--restricted", record["restricted"])
+        message = (
+            f"neither a bootstrap file nor an install manifest in {manifest_path(ctx.env).parent} names the old roots, "
+            "so no install records the new ones; if this lake belongs to an install, set LAKEHOUSE_CONFIG_DIR to its "
+            f"config folder and run {init} (deploy.md: Move a lake)"
+        )
     ctx.emit(
         {
             "command": "relocate",
@@ -419,9 +826,46 @@ def _relocate(ctx: _Context) -> int:
             "lake": record["lake"],
             "restricted": record["restricted"],
             "bootstrap": bootstrap,
+            "manifest": manifest,
+            **({"message": message} if message else {}),
         }
     )
     return 0
+
+
+def _command_line(*words: str) -> str:
+    """Words as one command line that this machine's shell reads back as the same words (review R6-C02: a root with a
+    space printed as two words): POSIX quoting on macOS and Linux; on Windows the command-line form, which puts a word
+    with a space in double quotes."""
+    return subprocess.list2cmdline(words) if sys.platform == "win32" else shlex.join(words)
+
+
+def _relocate_manifest(
+    env: Mapping[str, str], *, old: Mapping[str, str], new: Mapping[str, str]
+) -> tuple[str, str | None]:
+    """Keep the install manifest in step with a relocate (owner decision O9). Every task of a local install takes its
+    roots from the manifest (local-install spec §7, §9), so a manifest that names the old roots gets the new ones, and
+    the message names the commands that render the installed task files again. A manifest of other roots is not the
+    record of this lake and stays as it is."""
+    path = manifest_path(env)
+    manifest = read_manifest(path)
+    if manifest is None:
+        return "absent", None
+    if not _same({"lake": manifest.lake_root, "restricted": manifest.restricted_root}, old):
+        return "unchanged", None
+    roots = {"lake_root": new["lake"], "restricted_root": new["restricted"], "updated_at": datetime.now(UTC)}
+    write_manifest(path, manifest.model_copy(update=roots))
+    installed = [
+        command
+        for command, record in (
+            ("lakehouse schedule install", manifest.schedule),
+            ("lakehouse service install", manifest.service),
+        )
+        if record is not None
+    ]
+    held = "; the installed task files still hold the old roots (in system mode each install prints its sudo commands)"
+    steps = ", then ".join([*installed, "lakehouse doctor"])
+    return "updated", f"the install manifest names the new roots{held if installed else ''}: run {steps}"
 
 
 def _same(left: Mapping[str, str], right: Mapping[str, str]) -> bool:
@@ -495,37 +939,140 @@ def _sweep(ctx: _Context) -> int:
     return 0
 
 
-def _task_env(ctx: _Context) -> dict[str, str]:
-    """The task's variables: the allowlisted ones of this environment, and the roots of this lake (so the task runs on
-    the lake whose config holds the schedule, whichever source named it here)."""
-    # The encryption key is a secret (§20): it never goes into a task definition. The operator supplies it to the
-    # scheduled process through platform ops-config (owner decision 2), not here.
-    chosen = {
-        key: value
-        for key, value in ctx.env.items()
-        if (key.startswith("LAKEHOUSE_") or key in _TASK_ENV) and key != ENCRYPTION_KEY_ENV
-    }
-    record = roots_record(ctx.resolved.roots)
-    chosen[LAKE_ROOT_ENV] = record["lake"]
-    chosen[RESTRICTED_ROOT_ENV] = record["restricted"]
-    return chosen
+def _schedule_setup(ctx: _Context, *, need_lake: bool) -> ScheduleSetup:
+    """The schedule's inputs: from the install manifest, or without one from this shell's non-secret variables and
+    the lake's roots. The web composition builds them with the same function (local-install spec §3.5, §7). `status`
+    and `uninstall` work without a lake."""
+    try:
+        record = roots_record(ctx.resolved.roots)
+    except MissingRootError:
+        if need_lake:
+            raise
+        record = {"lake": "", "restricted": ""}
+    return schedule_setup(ctx.env, lake_root=record["lake"], restricted_root=record["restricted"])
+
+
+def _schedule_mode(ctx: _Context, setup: ScheduleSetup) -> tuple[bool, str | None]:
+    """System or user mode and the run-as account: the manifest's when the install has one (spec §7), else the flags."""
+    args = ctx.args
+    if setup.manifest is None:
+        if args.system and not args.run_as:
+            raise UsageError("--system needs --run-as <user>: a system-level task runs as the operator, never as root")
+        return bool(args.system), args.run_as
+    if (args.system and not setup.system) or (args.run_as and args.run_as != setup.run_as):
+        raise UsageError(
+            f"the install manifest sets the mode ({'system' if setup.system else 'user'}, run as {setup.run_as}): "
+            "change it with lakehouse init --mode <system|user> --run-as <user>"
+        )
+    return setup.system, setup.run_as
 
 
 def _schedule(ctx: _Context) -> int:
-    args = ctx.args
-    if args.system and not args.run_as:
-        raise UsageError("--system needs --run-as <user>: a system-level task runs as the operator, never as root")
-    action: str = args.action
-    install = action == "install"
+    action: str = ctx.args.action
+    setup = _schedule_setup(ctx, need_lake=action == "install")
+    system, run_as = _schedule_mode(ctx, setup)
+    if action == "install":
+        settings: SettingsService | None = ctx.settings_service()
+    elif action == "status":
+        try:
+            settings = ctx.settings_service()
+        except MissingRootError:  # no lake named here: the status, without the drift against the saved schedule
+            settings = None
+    else:
+        settings = None
     service = ScheduleService(
-        ctx.settings_service() if install else None,
-        ctx.deps.schedule_backend(),
-        env=_task_env(ctx) if install else {},
-        system=args.system,
-        run_as=args.run_as,
+        settings,
+        ctx.deps.schedule_backend(command=setup.command, native_log=setup.native_log),
+        env=setup.env,
+        system=system,
+        run_as=run_as,
+        stage_folder=setup.stage_folder,
     )
-    status = service.install() if install else service.uninstall() if action == "uninstall" else service.get()
-    ctx.emit({"command": "schedule", "status": "ok", "action": action, **asdict(status)})
+    result: dict[str, Any] = {"command": "schedule", "status": "ok", "action": action}
+    result["mode"] = "system" if system else "user"
+    if action == "install":
+        if system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7)
+            steps = service.stage()
+            result |= {"staged": [str(path) for path in steps.files], "commands": list(steps.commands)}
+            status = service.get()
+        else:
+            status = service.install()
+        _record_task(
+            ctx,
+            setup.manifest,
+            "schedule",
+            TaskRecord(backend=status.backend, label=TASK_NAME, digest=service.digest()),
+        )
+    elif action == "uninstall":
+        if system:
+            result["commands"] = list(service.removal())
+            status = service.get()
+        else:
+            status = service.uninstall()
+    else:
+        state = service.state()
+        status = state.status
+        if state.drift is not None:
+            result |= {"drift": state.drift.state, "differing": list(state.drift.differing)}
+            result["commands"] = list(state.commands)
+    ctx.emit({**result, **asdict(status)})
+    return 0
+
+
+def _record_task(ctx: _Context, manifest: InstallManifest | None, field: str, record: TaskRecord) -> None:
+    """Record an installed task or service in the install manifest (spec §9), when the install has one."""
+    if manifest is not None:
+        updated = manifest.model_copy(update={field: record, "updated_at": datetime.now(UTC)})
+        write_manifest(manifest_path(ctx.env), updated)
+
+
+def _restart(backend: ServiceBackend, manifest: InstallManifest) -> dict[str, Any]:
+    """`service restart` without root (spec §8): hold, so the wrapper stops the web process, then release, so the
+    wrapper starts again from `current`. A service that does not run has no web process to hold: say so."""
+    if not backend.status().running:
+        return {
+            "held": False,
+            "message": "no web process runs: there is nothing to hold (start it with lakehouse service install)",
+        }
+    hold = hold_path(manifest)
+    hold_service(hold, holder="service restart", timeout_s=_HOLD_TIMEOUT_S)
+    release_hold(hold)
+    return {"held": True, "message": "the web process stopped; the wrapper starts it again from current"}
+
+
+def _service(ctx: _Context) -> int:
+    action: str = ctx.args.action
+    manifest = read_manifest(manifest_path(ctx.env))
+    if manifest is None:
+        raise UsageError(
+            "the web service runs from an install: write its manifest first (lakehouse init --lake <path>)"
+        )
+    system = manifest.mode == "system"
+    env = service_environment(manifest)
+    backend = ctx.deps.service_backend(command=service_command(manifest), native_log=service_native_log(manifest))
+    result: dict[str, Any] = {"command": "service", "status": "ok", "action": action}
+    result["mode"] = "system" if system else "user"
+    if action == "install":
+        if system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7, §8)
+            folder = Path(manifest.install_root) / STAGED_FOLDER
+            steps = backend.stage_system(env=env, run_as=manifest.run_as, folder=folder)
+            result |= {"staged": [str(path) for path in steps.files], "commands": list(steps.commands)}
+        else:
+            backend.install_user(env=env)
+        digest = rendered_digest(backend.render(system=system, env=env, run_as=manifest.run_as))
+        record = TaskRecord(backend=backend.status().backend, label=SERVICE_NAME, digest=digest)
+        _record_task(ctx, manifest, "service", record)
+    elif action == "uninstall":
+        if system:
+            result["commands"] = list(backend.system_removal())
+        else:
+            backend.uninstall()
+    elif action == "restart":
+        result |= _restart(backend, manifest)
+    else:
+        drift = backend.drift(system=system, env=env, run_as=manifest.run_as)
+        result |= {"drift": drift.state, "differing": list(drift.differing)}
+    ctx.emit({**result, **asdict(backend.status())})
     return 0
 
 
@@ -559,6 +1106,11 @@ def _set_value(settings: Settings, key: str, text: str) -> Settings:
 def _config(ctx: _Context) -> int:
     args = ctx.args
     service = ctx.settings_service()
+    if args.action == "prune":  # a change of the lake's config: the owner's go on each lake (spec §13.3)
+        removed = service.retired_keys()
+        version = service.prune(operator=ctx.operator)
+        ctx.emit({"command": "config", "status": "ok", "action": "prune", "version": version, "removed": removed})
+        return 0
     settings, version = service.load()
     if args.action == "show":
         ctx.emit(
@@ -607,7 +1159,8 @@ def _account(ctx: _Context) -> int:
 # --- the parser and the entry ----------------------------------------------------------------------------------------
 
 
-def _parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI's argument parser. Public, so a printed fix can be checked against what the CLI accepts (doctor)."""
     parser = argparse.ArgumentParser(prog="lakehouse", description="The v2 lakehouse: ingestion, catalog and schedule.")
     parser.add_argument("--lake", help="the lake root: a folder, or hf://buckets/<ns>/<name>")
     parser.add_argument("--restricted", help="the restricted root (default: the folder beside the lake root)")
@@ -620,11 +1173,57 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--lake", dest="init_lake", help="the lake folder to create")
     init.add_argument("--restricted", dest="init_restricted", help="the restricted folder to create")
     init.add_argument("--profile", choices=_INIT_PROFILES, default="laptop", help="the install defaults to save")
+    init.add_argument(
+        "--install-root", help="the install folder of current, releases, logs and run (default: the lake's parent)"
+    )
+    init.add_argument("--mode", choices=("system", "user"), help="how the schedule and the service run (default: user)")
+    init.add_argument("--run-as", help="the operator account of a system-mode install (user or user:group)")
+    init.add_argument("--env", action="append", default=[], metavar="NAME=VALUE", help="a non-secret task variable")
+    init.add_argument("--tool", action="append", default=[], metavar="NAME=PATH", help="the absolute path of uv or git")
+    init.add_argument("--port", type=int, help=f"the web app's port (default: {_PORT_ENV}, else {_DEFAULT_PORT})")
+    init.add_argument(
+        "--origin", action="append", default=[], help=f"a LAN origin of the web app (default: {_ORIGINS_ENV})"
+    )
     init.set_defaults(handler=_init)
 
     run = commands.add_parser("run", help="run the ingestion once")
     run.add_argument("--trigger", choices=get_args(Trigger), default="cli")
+    run.add_argument(
+        "--preflight", action="store_true", help="check every step before the lease; take no lease, write nothing"
+    )
     run.set_defaults(handler=_run)
+
+    status = commands.add_parser("status", help="the last runs, the compute completeness, the lease, the schedule")
+    status.add_argument("--json", action="store_true", help="one JSON object")
+    status.add_argument("--runs", type=int, default=DEFAULT_RUNS, help=f"how many runs (default {DEFAULT_RUNS})")
+    status.set_defaults(handler=_status)
+
+    deploy = commands.add_parser("deploy", help="deploy a release to a local install, then run its doctor there")
+    deploy.add_argument("host", help="a [local.<name>] of the hosts file, or hf-space or hf-job")
+    deploy.add_argument("--confirm", help="hf-space and hf-job: the Space id of the hosts file, again")
+    deploy.add_argument("--commit", help="the commit or tree to deploy (default HEAD)")
+    deploy.add_argument("--hosts", help="the hosts file (default: lakehouse/hosts.toml in the user config folder)")
+    switching = deploy.add_mutually_exclusive_group()
+    switching.add_argument("--rollback", action="store_true", help="switch back to the build that the current replaced")
+    switching.add_argument("--reactivate", action="store_true", help="run the switch again for the current release")
+    deploy.set_defaults(handler=_deploy)
+
+    # the install side of a deploy: run by the new release's interpreter, never by hand, so not in the help
+    stamp = commands.add_parser("deploy-stamp")
+    stamp.add_argument("--release", required=True)
+    stamp.add_argument("--commit")
+    stamp.add_argument("--root-tree")
+    stamp.set_defaults(handler=_deploy_stamp)
+    switch = commands.add_parser("deploy-activate")
+    switch.add_argument("--release", required=True)
+    switch.add_argument("--rollback", action="store_true")
+    switch.set_defaults(handler=_deploy_activate)
+
+    doctor = commands.add_parser("doctor", help="check this install: what each check proves, and the fix")
+    doctor.add_argument("--json", action="store_true", help="one JSON object per check")
+    doctor.add_argument("--hf", action="store_true", help="the HF install, read-only from this workstation")
+    doctor.add_argument("--hosts", help="the hosts file of --hf (default: lakehouse/hosts.toml)")
+    doctor.set_defaults(handler=_doctor)
 
     restore = commands.add_parser("restore", help="point CURRENT at a copy of a kept catalog version")
     restore.add_argument("--to", type=int, required=True, help="the catalog version to restore")
@@ -658,9 +1257,14 @@ def _parser() -> argparse.ArgumentParser:
     schedule.add_argument("--run-as", help="the operator account a system-level task runs as (user or user:group)")
     schedule.set_defaults(handler=_schedule)
 
+    service = commands.add_parser("service", help="install, uninstall, show or restart the web app's service")
+    service.add_argument("action", choices=("install", "uninstall", "status", "restart"))
+    service.set_defaults(handler=_service)
+
     config = commands.add_parser("config", help="show or change the saved config")
     config_actions = config.add_subparsers(dest="action", required=True, metavar="<action>")
     config_actions.add_parser("show", help="the saved config and its version")
+    config_actions.add_parser("prune", help="save the config without its retired keys (the owner's go)")
     config_set = config_actions.add_parser("set", help="change one value, or save the defaults of an install kind")
     config_set.add_argument("key", nargs="?", help="a dotted key, for example schedule.cron")
     config_set.add_argument("value", nargs="?", help="a JSON value, or plain text")
@@ -687,12 +1291,14 @@ def main(argv: Sequence[str] | None = None, *, deps: Deps | None = None) -> int:
     limit = raise_open_file_limit()  # first, at every entry point (T12 spec D1)
     chosen = deps if deps is not None else Deps(env=os.environ, stdout=sys.stdout, stdin=sys.stdin)
     try:
-        args = _parser().parse_args(list(sys.argv[1:] if argv is None else argv))
+        args = build_parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     except SystemExit as exc:  # argparse wrote the usage and the error to stderr
         return 0 if exc.code in (0, None) else 2
     ctx = _Context(chosen, args)
     handler: Callable[[_Context], int] = args.handler
     try:
+        if deps is None:  # a real process: the credentials file and masking first (local-install spec §4.4)
+            limit = start_process(os.environ).limit
         if args.command in _CATALOG_COMMANDS:
             require_open_file_minimum(limit)
         return handler(ctx)

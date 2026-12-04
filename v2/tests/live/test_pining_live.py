@@ -31,7 +31,9 @@ from lakehouse.parsers.statsbomb import StatsBombParser
 from lakehouse.runs.list_fields import list_fields_mismatch
 from lakehouse.sources.pining import ArtifactUnavailableError, PiningAdapter, PiningToken, token_from_env
 
-pytestmark = pytest.mark.live
+# The owner-tier and list-tier checks need their pining tokens; a check whose token is missing fails, never skips
+# (local-install spec 13.1).
+pytestmark = [pytest.mark.live, pytest.mark.secrets(optional=("PINING_FOR_THE_DATA_TOKEN", "PINING_LIST_TOKEN"))]
 
 BASE = "https://ozqgk9a3ji.execute-api.us-east-1.amazonaws.com/v1"  # the config default (spec §7.2)
 PROVIDERS: tuple[Provider, ...] = ("gradientsports", "idsse", "skillcorner", "statsbomb")
@@ -53,7 +55,7 @@ def _adapter(provider: Provider, token: PiningToken) -> PiningAdapter:
 
 def _owner() -> PiningToken:
     if not os.environ.get("PINING_FOR_THE_DATA_TOKEN"):
-        pytest.skip("PINING_FOR_THE_DATA_TOKEN is not set: the owner-tier checks need the owner token")
+        pytest.fail("PINING_FOR_THE_DATA_TOKEN is missing: the owner-tier checks need the owner token", pytrace=False)
     return token_from_env({"PINING_FOR_THE_DATA_TOKEN": os.environ["PINING_FOR_THE_DATA_TOKEN"]})
 
 
@@ -170,7 +172,7 @@ def test_owner_list_fields_equal_metadata_live(provider: Provider) -> None:
 def test_list_tier_sees_private_entries_but_no_artifact() -> None:
     """§29.6: the list-only tier lists private entries and gets the uniform 404 on every artifact."""
     if not os.environ.get("PINING_LIST_TOKEN"):
-        pytest.skip("PINING_LIST_TOKEN is not set: the list-only tier is not available yet (pining work in progress)")
+        pytest.fail("PINING_LIST_TOKEN is missing: the list-tier check needs the list-only token", pytrace=False)
     token = token_from_env({"PINING_LIST_TOKEN": os.environ["PINING_LIST_TOKEN"]})
     for provider in PROVIDERS:
         private = next((e for e in _adapter(provider, token).list_entries() if e.visibility == "private"), None)

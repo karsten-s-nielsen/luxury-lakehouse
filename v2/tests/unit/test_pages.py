@@ -19,6 +19,7 @@ from lakehouse.services.filters import FilterDiff
 from lakehouse.services.modules import ModuleStatus
 from lakehouse.services.review import RANKING_LIMIT, QueueItem, RecordView, score_meaning
 from lakehouse.services.runs import RunSummary, TriggerResult
+from lakehouse.services.schedule import ScheduleState
 from lakehouse.sources.base import PreviewResult, PreviewTournament
 from lakehouse.storage.keys import RootMap, StorageRootInfo
 from lakehouse.storage.roots import ResolvedRoots
@@ -90,6 +91,9 @@ class _FakeSchedule:
 
     def get(self) -> ScheduleStatus:
         return self._status
+
+    def state(self) -> ScheduleState:
+        return ScheduleState(self._status, None)
 
 
 class _FakeSettings:

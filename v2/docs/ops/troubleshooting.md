@@ -33,4 +33,48 @@ scopes, see `deploy.md`.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | A command stops with a missing-root error and writes nothing | The lake folder is unreachable (a disconnected drive), or no source named a root | Reconnect the drive, or pass `--lake` / set `LAKEHOUSE_LAKE_ROOT` (see `README.md`, "Where the lake lives") |
-| After moving a lake, paths are wrong | The catalog still holds the old file paths | `uv run lakehouse relocate --from <old root> --to <new root>` |
+| After moving a lake, paths are wrong | The catalog still holds the old file paths | `uv run lakehouse relocate --from <old root> --to <new root>`; on an install, all the steps of deploy.md, "Move a lake" |
+
+## `lakehouse doctor` checks
+
+`lakehouse doctor` runs the local checks and `lakehouse doctor --hf` the HF checks; each failed or warned check prints
+its fix. This table gives each check id, what it proves, and the fix when it fails. `--json` gives one object per
+check; the exit code is 1 when a check fails.
+
+| Check | What it proves | Fix when it fails |
+| --- | --- | --- |
+| `install.code` | The release behind `current` is the build that its `BUILD.json` and the install manifest name | From a workstation: `lakehouse deploy <host> --commit <commit>`. A damaged release in use is switched away first (`--rollback`, or a deploy of another commit) |
+| `install.venv` | The release's virtual environment matches `uv.lock` (`uv sync --locked --check` with the manifest's `uv`) | `cd <release> && <uv> sync --locked`; a `uv` without `--check` needs 0.9.28 or later (`<uv> self update`) |
+| `lake.roots` | The lake and the restricted roots are folders | Mount the volume that holds them; after a move, `lakehouse relocate --from <old root> --to <new root>` and the other steps of deploy.md, "Move a lake" |
+| `lake.catalog` | `CURRENT` reads, its roots match, and the encryption matches the key | A missing key: add `LAKEHOUSE_ENCRYPTION_KEY` to the credentials file; a key for an unencrypted lake: remove it; moved roots: `lakehouse relocate --from <old root> --to <new root>` (deploy.md, "Move a lake") |
+| `secrets.file` | The credentials file passes its checks and holds the secrets that the lake and the active modules need | Edit the file in the form of `deploy/credentials.example`; add the missing names; move it off the lake's volume where another volume exists |
+| `pining.listing` | The pining token lists each active pining module | Check `PINING_FOR_THE_DATA_TOKEN` in the credentials file |
+| `schedule.task` | The OS task is current, its last start ended ok, and its next run is known | `lakehouse schedule install` (system mode prints the `sudo` commands); read `<log folder>/schedule.log` |
+| `service.web` | The web service is current, runs, answers `GET /signin`, and does not loop | `lakehouse service install`; `lakehouse service status`; read `<log folder>/web.log` and the native log |
+| `schedule.preflight` | A run with the task's environment gets as far as the lease | `lakehouse run --preflight` with the task's environment names the step that fails |
+| `lake.lease` | No lease is live, or a known run or deploy holds it | An unreadable newest generation frees itself after the lease time and its grace (12 minutes); if it stays, look at `runs/lease/` in the lake |
+| `runs.last` | The last scheduled and the last button run ended ok | Read `<log folder>/schedule.log` or `button-runs.log`; `lakehouse run --preflight` names a step that fails |
+| `runs.failures` | No failure record older than the last good run waits | `lakehouse run` folds the records into the history; if they stay, look at `runs/failed/` in the lake |
+| `host.limits` | The open-file limit, the DuckDB extension folder and the free space on the lake's volume | Raise the open-file limit to 4,096 or more (deploy.md); create the extension folder; free space |
+| `account.operator` | The operator account exists | **(owner)** `lakehouse account create <name>` |
+| `service.secrets_age` | The web process started after the last change of the credentials file | `lakehouse service restart` |
+| `config.retired_keys` | The saved config holds no retired key | **(owner's go, per lake)** `lakehouse config prune` |
+| `service.hold` | No hold file is left without a deploy or restart in progress | When no deploy or restart runs (`lakehouse service status`), remove the hold file that the check names |
+| `hf.space` | The ops Space runs, and both Spaces run the build of `main` | `lakehouse deploy hf-space --confirm <id>` and `lakehouse deploy hf-job --confirm <id>`, each with the owner's go |
+| `hf.schedule` | The scheduled job exists, the ops Space variable names it, and it is not suspended | Set `LAKEHOUSE_HF_SCHEDULED_JOB_ID` in the Space; resume a suspended job once its image builds |
+| `hf.last_job` | The last scheduled job did not fail | Read the job's log: `hf jobs logs <namespace>/<job id>` |
+| `hf.variables` | The Space holds the variables of its contract | Set the missing variables (deploy.md, "Space configuration"); check the secret names by hand: the HF API lists none |
+| `hf.bucket` | The lake bucket answers a read with `HF_TOKEN` | Check `HF_TOKEN` in the workstation's credentials file (`scripts/check_hf_token.py`) |
+| `hf.retired_keys` | The saved config of the HF lake holds no retired key | **(owner's go)** `lakehouse --lake hf://buckets/<lake bucket> --restricted hf://buckets/<restricted bucket> config prune` |
+
+A check whose token is missing is `skip` and names the token; add it to the workstation's credentials file.
+
+**After a change of a secret.** The scheduled run reads the credentials file at each start. The web process reads it
+when it starts: run `lakehouse service restart` after an edit of the file (`service.secrets_age` warns until then). On
+HF, a newly set Space secret needs a Space restart (the table "Hugging Face Space and tokens" above).
+
+**After a deploy on Windows.** The web process runs the new release at once, but the wrapper keeps the code of its
+start (spec §8, owner decision O6). When a release changes the wrapper (`lakehouse.mask` and the modules it imports),
+run `lakehouse service install`: it ends the running wrapper, waits until the task no longer runs, and runs the task
+again. A log-off or a reboot is never needed. When it stops with "the web service still runs", run the
+`schtasks /End` command that it names, then `lakehouse service install` again.

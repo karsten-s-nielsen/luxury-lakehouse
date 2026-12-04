@@ -13,6 +13,7 @@ import itertools
 import os
 import plistlib
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -24,14 +25,22 @@ from lakehouse.schedule.base import (
     STOP_GRACE_SECONDS,
     TASK_NAME,
     CronSpec,
+    Drift,
+    PrivilegedSteps,
     ScheduleStatus,
     check_env,
     check_run_as,
+    compare_files,
     default_command,
+    file_digest,
     next_run,
     parse_cron,
+    read_installed,
     resolve_tool,
+    stage_files,
+    verified_root_copy,
 )
+from lakehouse.wrapper.logsink import NATIVE_LOG_ENV
 
 __all__ = ["LaunchdBackend", "render_plist"]
 
@@ -67,6 +76,14 @@ def _intervals(spec: CronSpec) -> list[dict[str, int]]:
     return intervals
 
 
+def _keyed(name: str, data: bytes) -> dict[str, Any]:
+    """The plist's top-level keys, or the side file's cron text."""
+    if name.endswith(".plist"):
+        loaded: dict[str, Any] = plistlib.loads(data)
+        return loaded
+    return {"cron": data.decode("utf-8").strip()}
+
+
 def _user_group(run_as: str) -> tuple[str, str]:
     user, _, group = run_as.partition(":")
     return user, group or "staff"
@@ -80,7 +97,10 @@ def render_plist(
     env: Mapping[str, str],
     system: bool,
     run_as: str | None,
+    native_log: Path | None = None,
 ) -> bytes:
+    """The plist. With `native_log`, launchd writes the job's own stdout and stderr there (the wrapper's failure
+    before its log opens, local-install spec §5), and the wrapper rotates it (`LAKEHOUSE_NATIVE_LOG`)."""
     spec = parse_cron(cron)
     checked = check_env(env)
     document: dict[str, Any] = {
@@ -92,6 +112,9 @@ def render_plist(
         # launchd's soft open-file limit is 256; the hard limit stays launchd's unlimited (T12 spec D2)
         "SoftResourceLimits": {"NumberOfFiles": OPEN_FILES_TARGET},
     }
+    if native_log is not None:
+        document["StandardOutPath"] = document["StandardErrorPath"] = str(native_log)
+        checked = {**checked, NATIVE_LOG_ENV: str(native_log)}
     if checked:
         document["EnvironmentVariables"] = checked
     if system:
@@ -113,6 +136,7 @@ class LaunchdBackend:
         home: Path | None = None,
         system_dir: Path = Path("/Library/LaunchDaemons"),
         uid: int | None = None,
+        native_log: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command) if command is not None else default_command()
@@ -122,19 +146,64 @@ class LaunchdBackend:
         self._system_dir = system_dir
         getuid: Callable[[], int] | None = getattr(os, "getuid", None)
         self._uid = uid if uid is not None else (getuid() if getuid is not None else 0)
+        self._native_log = native_log
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
             return self._system_dir / f"{self._name}.plist", "system"
         return self._home / "Library" / "LaunchAgents" / f"{self._name}.plist", f"gui/{self._uid}"
 
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        """The plist and its `.cron` side file, which launchd does not read (`status` does)."""
+        plist = render_plist(
+            cron,
+            label=self._name,
+            command=self._command,
+            env=env,
+            system=system,
+            run_as=run_as,
+            native_log=self._native_log,
+        )
+        return {f"{self._name}.plist": plist, f"{self._name}.cron": (parse_cron(cron).text + "\n").encode("utf-8")}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        rendered = self.render(cron, system=system, env=env, run_as=run_as)
+        folder = self._place(system)[0].parent
+        return compare_files({name: read_installed(folder / name) for name in rendered}, rendered, _keyed)
+
+    def stage_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
+        """The LaunchDaemon's files in `folder`, and the commands that put them in place (local-install spec §7)."""
+        rendered = self.render(cron, system=True, env=env, run_as=run_as)
+        files = stage_files(folder, rendered)
+        plist = shlex.quote(str(self._system_dir / f"{self._name}.plist"))
+        # root installs each file from a checked copy, never the staged file that the operator can still change (O12)
+        installs = tuple(
+            verified_root_copy(
+                folder / name, self._system_dir / name, digest=file_digest(data), group="wheel", sha256="shasum -a 256"
+            )
+            for name, data in rendered.items()
+        )
+        commands = (
+            *installs,
+            f"sudo launchctl bootout system/{self._name} || true",  # a task that is not loaded yet: nothing to stop
+            f"sudo launchctl bootstrap system {plist}",
+        )
+        return PrivilegedSteps(files, commands)
+
+    def system_removal(self) -> tuple[str, ...]:
+        """The commands that remove the LaunchDaemon (a system-mode schedule that was turned off)."""
+        targets = " ".join(
+            shlex.quote(str(self._system_dir / f"{self._name}{suffix}")) for suffix in (".plist", ".cron")
+        )
+        return (f"sudo launchctl bootout system/{self._name} || true", f"sudo rm -f {targets}")
+
     def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
-        document = render_plist(cron, label=self._name, command=self._command, env=env, system=system, run_as=run_as)
+        files = self.render(cron, system=system, env=env, run_as=run_as)  # a refused secret writes nothing
         path, domain = self._place(system)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(document)
-        path.chmod(0o644)  # launchd refuses a daemon plist that others can write
-        path.with_suffix(".cron").write_text(parse_cron(cron).text + "\n", encoding="utf-8")
+        for name, data in files.items():
+            (path.parent / name).write_bytes(data)
+            (path.parent / name).chmod(0o644)  # launchd refuses a daemon plist that others can write
         self._run(
             [self._tool("launchctl"), "bootout", domain, str(path)],
             shell=False,

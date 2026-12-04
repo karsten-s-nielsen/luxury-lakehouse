@@ -7,11 +7,16 @@ the reader is guaranteed to sample at least two consistent CURRENT sequences (ov
 publish `writer-done` carrying `<final_seq>:<N>` so the reader asserts against the writer's real numbers. The
 published version attaches read-only from hf:// with the same snapshot count as the working copy. The `test_lake`
 fixture refuses to run unless the roots are a throwaway `*-test` pair, so the production lake is never written.
+
+After it, a run that fails before its catalog opens leaves its failure record in the lake bucket (local-install spec
+§6.2, §16; plan Task 19).
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from hfkit import (
@@ -24,11 +29,17 @@ from hfkit import (
     wait_for_marker,
 )
 from hfrunkit import assert_run_built, paced_commits, run_scenario
+from secretseal import HF_JOB_SECRETS
 
 from lakehouse.catalog.reader import CatalogReader
+from lakehouse.catalog.working import WorkingCatalog
+from lakehouse.config.model import load_defaults
+from lakehouse.errors import ConfigError
+from lakehouse.runs.failures import FAILED_PREFIX, FailureRecord, list_failure_records
+from lakehouse.runs.run import run_ingestion
 from lakehouse.storage.hf import HfStorage
 
-pytestmark = [pytest.mark.hf, pytest.mark.hf_job]
+pytestmark = [pytest.mark.hf, pytest.mark.hf_job, HF_JOB_SECRETS]
 
 PACED_COMMITS = 5
 
@@ -61,3 +72,43 @@ def test_run_populates_the_test_lake_for_the_reader(test_lake: HfStorage, tmp_pa
         )
     finally:
         storage.put("lake", BARRIER_WRITER_DONE, payload)
+
+
+FAILURE = "the catalog cannot open (a failure that the test makes)"
+
+
+def test_a_run_that_fails_before_its_catalog_leaves_a_failure_record(
+    test_lake: HfStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local-install spec §6.2: the rule holds on HF too. A job that fails before its catalog opens leaves
+    `runs/failed/<run id>.json` in the lake bucket, with its reason. The failure is made in this process (the catalog
+    open raises; the run gets its settings, so it reads no saved config): the hf_space reader reads the same test lake
+    at the same time, and a broken saved config failed its page test (2026-12-02). Plan Task 19 named a wrong
+    encryption setting, but the key applies to a local lake only. The test removes its record."""
+    storage = test_lake
+    reset_lease(storage)
+    before = {record.run_id for record in list_failure_records(storage)}
+
+    def broken(*args: object, **kwargs: object) -> NoReturn:
+        raise ConfigError(FAILURE)
+
+    monkeypatch.setattr(WorkingCatalog, "open", broken)
+    made: list[FailureRecord] = []
+    try:
+        with pytest.raises(ConfigError, match=re.escape(FAILURE)):
+            run_ingestion(
+                storage=storage,
+                trigger="schedule",
+                adapters={},
+                parsers={},
+                work_dir=tmp_path / "work",
+                dbt=None,
+                settings=load_defaults("hf"),
+            )
+        made = [record for record in list_failure_records(storage) if record.run_id not in before]
+        assert len(made) == 1, made
+        [record] = made
+        assert (record.trigger, record.error_type, record.error) == ("schedule", "ConfigError", FAILURE)
+    finally:
+        for record in made:
+            storage.delete("lake", f"{FAILED_PREFIX}{record.run_id}.json", missing_ok=True)

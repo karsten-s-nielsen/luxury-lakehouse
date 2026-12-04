@@ -1,0 +1,124 @@
+# ADR-021: Local install operations
+
+## Status
+
+Accepted (2026-12-01). The local-install spec `docs/specs/2026-12-01-v2-local-install-first-class-design.md` and its
+plan `docs/plans/2026-12-01-v2-local-install-plan.md`, both A/B-reviewed and owner-approved (owner decisions O1-O5).
+Amended 2026-12-02 by owner decisions O6 and O8: on Windows the wrapper restarts the web process in place after a
+hold, a watchdog trigger starts a dead wrapper again, and no task opens a console window (decision 3). Amended
+2026-12-02 by owner decision O9: `relocate` keeps the install manifest in step (decision 5). Amended 2026-12-03 by owner
+decisions O10 to O12: the Windows check of the credentials file reads SIDs (owner and access list), and root steps
+install a staged file only from a checked copy (decision 1). Amended 2026-12-03 by owner decision O13: the credentials
+file is checked and read through one open of it (decision 1), and `init` finds its tools only in the absolute folders
+of its PATH (decision 5). Amended 2026-12-03 by owner decision O14: the HF deploy's stage refuses a member name that a
+Windows write reads as another path (decision 9).
+
+## Context
+
+- The Mac Mini install computed all its matches, but it never ran unattended: the scheduled run failed at once on a
+  missing key, with no reason recorded, and the web app ran as a background shell job (`nohup`) that nothing started
+  again after a crash or a reboot.
+- What an install needed lived in session memory and in the operator's head: the layout, the address, the order of the
+  commands, the traps (CRLF in an archive, a venv that `uv run` re-syncs, the open-file limit). A new session or a new
+  person had to rediscover them.
+- The owner's goal: the local install is a first-class citizen like the HF install, and anybody who clones the repo
+  can install, deploy and check it without guessing. The owner's threat model: one user, local access only.
+
+## Decision
+
+1. **The credentials file.** Each machine has one owner-written file, `lakehouse/credentials.env` in the user config
+   folder (mode `0600`; on Windows only the owner may read it), with one `NAME=value` line per secret. A secret name
+   must be in `credentials.SECRET_REGISTRY`, the one list that the loader, the masker and the task-definition guard
+   read. A task definition, the install manifest, a log, a page and `doctor` output never hold a secret value. On
+   Windows the check reads the file's owner and access list from its security descriptor as SIDs, with the user's SID
+   from the process token, so it holds on any display language and runs no tool (owner decisions O10 to O12). The
+   checks and the read go through one open of the file, which never follows a link at its path, so a file put in its
+   place after a look at it is never read (owner decision O13).
+   - **Root steps from a checked copy (O12):** a system-mode install prints the root steps; each copies a staged file
+     into a file that only root can read or write, checks its SHA-256 against the rendered bytes, only then installs
+     it, and always removes the copy. So the operator's account, which wrote the staged file, cannot change what root
+     installs, nor read a file through a failed step.
+   - **Why a file, and not the macOS keychain, systemd `LoadCredential=` or Windows Credential Manager:** one mechanism
+     on three OSes; no dependence on a login session, which a system-mode task does not have; and the owner's threat
+     model (one user, local access only) does not need more. The residual S1-IMPL-18 stays accepted and documented:
+     the encryption key is in plaintext in that file, on the same host as the ciphertext. The file stays off the
+     lake's volume where another volume exists, and `doctor` warns when it is on it.
+2. **The start function.** Every entry point (the CLI, the web app, the wrapper) starts with the same function: it
+   raises the open-file limit, loads the credentials file into the process environment (a name that the environment
+   already holds with another value is an error, not a silent choice), and installs secret masking. The in-process
+   CLI of the tests never loads a credentials file.
+3. **The process wrapper `python -m lakehouse.mask`.** Every scheduled run, every Run-button run and the web service
+   start under the wrapper. It loads the credentials file before the child starts and drops the loaded names from the
+   child's environment (the child's own start function loads them again, so an edit of the file never meets a stale
+   value). It writes the child's output, masked, into a rotating log; with `--keep-alive` it restarts the web process
+   with a backoff; with `--hold-file` it stops the web process while a deploy or a restart holds it. When the hold
+   ends, the wrapper re-executes from `current` on macOS and Linux; on Windows the same wrapper starts the web process
+   again from `current`. It starts each child from the resolved release folder, so a deploy never changes the code of
+   a running process.
+   - **Why a wrapper, and not an in-process pump:** the wrapper outlives a child that crashes, and its log and its
+     masking catch everything that the child writes, a native crash and an import error included. An in-process pump
+     dies with the process that it guards, at the moment that the log matters most.
+   - **Why the Windows wrapper does not end after a hold (O6):** Task Scheduler does not start a task again that ended
+     itself (the OS test showed status `Ready`, last result 75, no next run), and `os.execv` on Windows starts a new
+     process, which Task Scheduler does not track. So the Windows wrapper keeps the code of its start until its next
+     start: the log-on or the boot, or `lakehouse service install`, which ends a running wrapper, waits until the task
+     no longer runs, and runs it again. The retention keeps the release that the wrapper runs from (its executable).
+   - **Why a watchdog trigger on Windows (O8):** Task Scheduler's restart settings do not start the task again when the
+     wrapper dies (the OS test: status `Ready`, last result 1, no next run). A trigger that starts the task every
+     minute, with `IgnoreNew`, starts a dead wrapper within about a minute and does nothing while it runs. So the
+     lasting stop on Windows is `lakehouse service uninstall`, not `schtasks /End`. The tasks run the wrapper with
+     `pythonw.exe`, and the wrapper gives its child a console without a window, so no console window opens and takes
+     the focus (the owner's condition).
+4. **The failure record.** A run that fails before its history row writes `runs/failed/<run id>.json` with the error
+   type and the masked message; the next run folds it into the history (ADR-012 amendment 2026-12-01). A failed run is
+   never silent again.
+5. **The install manifest.** `install.json`, beside `bootstrap.json`, says what the install should be: its kind, roots,
+   mode and run-as account, its non-secret environment, its credentials file, its log folder, port and LAN origins,
+   its tools by absolute path (`uv`, `git`), its installed task and service (backend, label, digest), and its deployed
+   build. `init` writes it; `schedule install`, `service install` and `deploy` update it; a guard refuses a secret name
+   in it. `doctor` checks the install against it. `init` finds `uv` and `git` only in the absolute folders of its PATH,
+   never in the current folder, and names them in its JSON line (owner decision O13).
+   - **Why `relocate` writes the manifest (O9):** every task of the install takes its roots from the manifest, so a
+     moved lake whose manifest kept the old roots ran its tasks, `doctor` and `deploy` against the old folder. When
+     the manifest names the old roots, `relocate` writes the new ones into it, as it does into the bootstrap file, and
+     names the commands that render the installed task files again.
+6. **Release folders, the hold file and the switch under the lease.** A deploy unpacks the `v2` tree of a commit into
+   `releases/<v2 tree hash>/`, checks each file against its blob hash, builds its virtual environment, and writes the
+   build stamp `BUILD.json` last. The switch holds the web service (the hold file), takes the lake's lease in its
+   deploy form (a live run stops the deploy; a run that starts during the switch is skipped), switches the `current`
+   link, then releases both. The lake, the config, the logs and the credentials file are outside `releases/`.
+7. **The rollback contract and floor.** A rollback changes code only. A release may add a config key, a table, a
+   column or a record kind that an older release ignores; it may not require one that an older release refuses, unless
+   its tree says so in `deploy/rollback-note.txt`, and then `--rollback` stops with that reason. The first stamped
+   release is the rollback floor: `--rollback` never goes below it. On HF, each Space's `BUILD.json` names the build
+   that it replaced, and the first deploy with the command is the HF rollback floor.
+8. **The command line, and not an MCP server.** `lakehouse doctor` (17 local checks, 6 HF checks), `lakehouse status`,
+   `lakehouse run --preflight` and `lakehouse deploy` are the interface for a person and for a session alike. Each
+   check names what it proves and the exact fix. A command line works over SSH, in CI and in a terminal with nothing
+   more to install or to secure; an MCP server would be a second, long-running process with its own credentials and
+   its own way to fail, and a person could not use it without an agent.
+9. **The HF code deploy and its token (owner decision O1).** From a workstation, `lakehouse deploy hf-space --confirm
+   <id>` and `lakehouse deploy hf-job --confirm <id>` upload a Space's stage of the `v2` tree, wait for its build, and
+   run `doctor --hf`. `hf-job` records the lake's catalog version as a restore point and suspends the scheduled job
+   while its image builds. The stage takes only member names of a fixed character set (no backslash, colon, space or
+   trailing dot, and no Windows device name such as `NUL`) and checks that each write stays inside it, so a crafted
+   tree cannot write outside the stage on a Windows workstation (owner decision O14; review R19-C01). The credential is `LAKEHOUSE_HF_DEPLOY_TOKEN`, a registry secret in the workstation's
+   credentials file with Write on the two Space repos. Only `deploy/hf.py` reads it, and it passes it as `token=` to
+   each Space call; a guard test fails when another module reads it.
+   - **Why a token of its own, confined to one reader:** a deploy needs Write on the Space repos, and no other code
+     path does. One reader keeps that write power away from the lake path and the pages, as ADR-014 does for the
+     job-control token. Neither an `HF_TOKEN` in the environment nor the cached login takes part in a Space upload.
+     The other steps of a deploy keep their own tokens: the restore point and `doctor --hf` read the lake with
+     `HF_TOKEN`, and the suspend and the resume of the scheduled job use the jobs seam of ADR-014, which takes
+     `LAKEHOUSE_HF_JOBS_TOKEN`, else `HF_TOKEN`, else huggingface_hub's own login.
+
+## Consequences
+
+- An install is reproducible from the repo: `deploy.md` gives the command path, `troubleshooting.md` gives the fix of
+  each check, and the hosts file (which git ignores) holds the addresses and ids. No fact that an install needs lives
+  only in session memory.
+- A deploy is a step that can be checked and reversed: a damaged copy, a run in progress, a failed `doctor` and a
+  rollback below the floor each stop it with the reason.
+- The suite is sealed from the operator's secrets: a test sees only the secrets that it declares, and a missing
+  required secret fails the test instead of skipping it.
+- The plaintext key in the credentials file remains the accepted residual S1-IMPL-18.

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -37,7 +37,10 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.roots import ResolvedRoots, default_bootstrap_file, open_storage, resolve_roots
 
 if TYPE_CHECKING:
+    from lakehouse.install.manifest import InstallManifest
+    from lakehouse.ops.doctor import DoctorContext
     from lakehouse.services.catalog import CatalogReads
+    from lakehouse.services.runs import RunSummary
     from lakehouse.ui.shell import Services
 
 __all__ = [
@@ -47,6 +50,7 @@ __all__ = [
     "build_services",
     "cache_dir",
     "default_parsers",
+    "doctor_context",
     "open_lake",
 ]
 
@@ -136,6 +140,72 @@ def open_lake(env: Mapping[str, str]) -> tuple[Storage, ResolvedRoots]:
     return open_storage(resolved, env), resolved
 
 
+def _with_install_credentials(env: Mapping[str, str], manifest: InstallManifest | None) -> dict[str, str]:
+    """`env` with the credentials file of the install's tasks loaded onto it (the manifest's file, spec §7), so that
+    doctor opens the lake as a task does. Unchanged when that file cannot be loaded: check 5 (`secrets.file`) then
+    reports the error with its fix."""
+    from lakehouse.credentials import CREDENTIALS_FILE_ENV, CredentialsError, load_credentials
+
+    chosen = dict(env)
+    if manifest is None or manifest.credentials_file is None:
+        return chosen
+    trial = {**chosen, CREDENTIALS_FILE_ENV: manifest.credentials_file}
+    try:
+        load_credentials(trial)
+    except CredentialsError:
+        return chosen
+    return trial
+
+
+def doctor_context(
+    env: Mapping[str, str], *, run_history: Callable[[Storage, Mapping[str, str]], list[RunSummary]]
+) -> DoctorContext:
+    """The real outside calls of `lakehouse doctor` on this machine (local-install spec §10.2): the install as its
+    manifest records it (roots, task environment, credentials file, OS task and service), and this machine's lake,
+    processes, network and clock. `run_history` reads the run history through the catalog reader that the entry
+    point builds (v2 AGENTS.md: one catalog reader); it gets the lake and doctor's environment."""
+    from lakehouse.catalog.publish import roots_record
+    from lakehouse.clock import utc_now
+    from lakehouse.install.manifest import manifest_path, read_manifest
+    from lakehouse.install.taskenv import schedule_setup
+    from lakehouse.ops.doctor import DoctorContext, run_child_process
+    from lakehouse.ops.preflight import adapter_listing
+    from lakehouse.schedule.base import ScheduleBackend, backend_for_host
+    from lakehouse.service.base import ServiceBackend, service_command, service_for_host, service_native_log
+
+    manifest = read_manifest(manifest_path(env))
+    checks_env = _with_install_credentials(env, manifest)
+
+    def roots() -> ResolvedRoots:
+        lake = manifest.lake_root if manifest is not None else None
+        restricted = manifest.restricted_root if manifest is not None else None
+        bootstrap = default_bootstrap_file(checks_env)
+        return resolve_roots(cli_lake=lake, cli_restricted=restricted, env=checks_env, bootstrap_file=bootstrap)
+
+    def schedule_backend() -> ScheduleBackend:
+        record = roots_record(roots().roots)
+        setup = schedule_setup(checks_env, lake_root=record["lake"], restricted_root=record["restricted"])
+        return backend_for_host(command=setup.command, native_log=setup.native_log)
+
+    def service_backend() -> ServiceBackend:
+        if manifest is None:  # the service checks skip an install without a manifest before they get here
+            raise ValueError("the web service runs from an install: lakehouse init --lake <path> writes its manifest")
+        return service_for_host(command=service_command(manifest), native_log=service_native_log(manifest))
+
+    return DoctorContext(
+        env=checks_env,
+        manifest=manifest,
+        open_storage=lambda: open_storage(roots(), checks_env),
+        schedule_backend=schedule_backend,
+        service_backend=service_backend,
+        clock=utc_now,
+        run_child=run_child_process,
+        history=lambda storage: run_history(storage, checks_env),
+        account_exists=lambda storage: AccountService(storage).exists(),
+        list_pining=adapter_listing(build_adapters, checks_env),
+    )
+
+
 def build_services(
     storage: Storage, resolved: ResolvedRoots, *, env: Mapping[str, str], catalog: CatalogReads
 ) -> Services:
@@ -166,10 +236,22 @@ def build_services(
         runs = RunService(storage, trigger=HfRunTrigger(hf_schedule), catalog=catalog)
         schedule = ScheduleService(settings, hf_schedule, env=env)
     else:
+        from lakehouse.catalog.publish import roots_record
+        from lakehouse.install.taskenv import schedule_setup
         from lakehouse.schedule.base import backend_for_host
 
-        runs = RunService(storage, trigger=LocalRunTrigger(), catalog=catalog)
-        schedule = ScheduleService(settings, backend_for_host(), env=env)
+        # one builder of the task environment and the mode for the CLI and the web (local-install spec §3.5, §7)
+        record = roots_record(resolved.roots)
+        setup = schedule_setup(env, lake_root=record["lake"], restricted_root=record["restricted"])
+        runs = RunService(storage, trigger=LocalRunTrigger.for_install(env), catalog=catalog)
+        schedule = ScheduleService(
+            settings,
+            backend_for_host(command=setup.command, native_log=setup.native_log),
+            env=setup.env,
+            system=setup.system,
+            run_as=setup.run_as,
+            stage_folder=setup.stage_folder,
+        )
     return Services(
         settings=settings,
         modules=ModuleService(storage, env=env, catalog=catalog),
