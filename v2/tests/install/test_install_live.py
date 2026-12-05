@@ -13,6 +13,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,15 @@ def _without_modules(python: Path, env: dict[str, str]) -> None:
             assert done.returncode == 0, done.stdout + done.stderr
 
 
+def _init(install: Install, env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    """`lakehouse init <args>` by the release's interpreter, with the install manifest's `uv` and `git`, so the tier
+    does not depend on its caller's PATH: a scheduled task and an SSH command have the minimal PATH, which has no `uv`
+    (owner decision O13)."""
+    tools = install.manifest.tools
+    named = ("--tool", f"uv={tools['uv']}", "--tool", f"git={tools['git']}")
+    return run_cli(install.python, "init", *args, *named, env=env)
+
+
 def test_doctor_is_clean_on_this_install(install: Install) -> None:
     done = run_cli(install.python, "doctor", "--json", env=credentials_env(install))
     assert json_lines(done.stdout), done.stdout + done.stderr
@@ -57,7 +67,7 @@ def test_a_button_style_run_and_a_forced_failure_on_a_throwaway_lake(install: In
     empty = write_credentials(tmp_path / "empty.env", "")
     env = child_env(LAKEHOUSE_CONFIG_DIR=str(tmp_path / "config"), **{CREDENTIALS_FILE_ENV: str(keyed)})
     python = install.python
-    created = run_cli(python, "init", "--lake", str(tmp_path / "lake"), env=env)
+    created = _init(install, env, "--lake", str(tmp_path / "lake"))
     assert created.returncode == 0, created.stdout + created.stderr
     _without_modules(python, env)
     log = tmp_path / "logs" / "button-runs.log"
@@ -102,7 +112,7 @@ def _repo_of_the_release(install: Install, root: Path) -> Path:
 
 
 def test_deploy_rollback_round_trip_on_a_throwaway_root(install: Install, tmp_path: Path) -> None:
-    git, uv = install.manifest.tools["git"], install.manifest.tools["uv"]
+    git = install.manifest.tools["git"]
     repo = _repo_of_the_release(install, tmp_path / "repo")
     first = _git(git, repo, "rev-parse", "HEAD")
     (repo / "v2" / "deploy" / "tier-marker.txt").write_text("the second release\n", encoding="utf-8")
@@ -113,8 +123,7 @@ def test_deploy_rollback_round_trip_on_a_throwaway_root(install: Install, tmp_pa
     credentials = write_credentials(tmp_path / "credentials.env", "")
     env = child_env(LAKEHOUSE_CONFIG_DIR=str(config), **{CREDENTIALS_FILE_ENV: str(credentials)})
     python = install.python
-    tools = ("--tool", f"uv={uv}", "--tool", f"git={git}")
-    created = run_cli(python, "init", "--lake", str(root / "lake"), "--install-root", str(root), *tools, env=env)
+    created = _init(install, env, "--lake", str(root / "lake"), "--install-root", str(root))
     assert created.returncode == 0, created.stdout + created.stderr
     _without_modules(python, env)
     account = run_cli(

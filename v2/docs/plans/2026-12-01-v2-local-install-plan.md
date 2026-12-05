@@ -8,7 +8,10 @@ PA-3. Reviewers A and B approved round 3 (sha256 `cd2db6c41898c0e3ea2106a43c7c57
 reports `D:\Development\_reviews\2026-12-01-v2-local-install-plan-r3-{A,B}.md`). After that approval the text changed
 to record the owner's approval in this status line and, after the merge of PR #676, to add Task 23, which carries out
 owner decision O15 (the owner chose option "A" on 2026-12-04; spec §15). The owner approved the text of Task 23 on
-2026-12-04 ("Approve Task 23 (Recommended)"). Rounds 2 and 3 answered rounds 1 and 2 (§ "Dispositions").
+2026-12-04 ("Approve Task 23 (Recommended)"). After the merge of PR #688 the text changed to add Task 24, which fixes
+the install tier's `init` (Task 20 Step 8; the owner chose "Fix the test now (Recommended)" on 2026-12-04). The owner
+approved the text of Task 24 on 2026-12-04 ("Approve Task 24 (Recommended)"). Rounds 2 and 3 answered rounds 1 and 2
+(§ "Dispositions").
 
 **Goal:** Make a local v2 install, first the Mac Mini, a first-class install like HF: scheduled and button runs that get
 their secrets and keep their output, a failure reason for every run, the web app as a supervised OS service, the
@@ -950,6 +953,33 @@ one commit, each gate on the owner's yes.
 - [ ] **Step 7 (owner):** the printed `sudo` commands: log in with `ssh karsten@192.168.68.59` and paste them at the
   Mac's prompt (an `ssh host '<command>'` line loses its inner quotes in Windows PowerShell 5.1).
 - [ ] **Step 8:** Task 20 Steps 7 to 9 (`doctor`, the acceptance, one reboot), and the native files belong to `karsten`.
+
+### Task 24: The install tier passes the manifest's tools to `init` (after the merge of PR #688)
+
+Task 20 Step 8 ran the install tier on the Mac: `test_a_button_style_run_and_a_forced_failure_on_a_throwaway_lake`
+failed at its `init`, which has no `--tool`, because the tier's minimal PATH has no `uv` (owner decision O13). With the
+`uv` folder on PATH the same test passed in full, so the install is sound and the test is wrong. One branch
+`fix/v2-install-tier-tools` from `main`, one commit, each gate on the owner's yes.
+
+**Files:**
+- Modify: `tests/install/test_install_live.py` (one helper runs `init` for both throwaway tests, with `--tool uv=` and
+  `--tool git=` from the install manifest).
+- Docs: `TODO.md` (the cycle summary). The `v2` version stays 0.3.1: no product code changes.
+
+**Interfaces:**
+- `_init(install: Install, env: Mapping[str, str], *args: str) -> subprocess.CompletedProcess[str]` in
+  `tests/install/test_install_live.py`: `lakehouse init <args>` by the release's interpreter, with the manifest's `uv`
+  and `git`.
+
+- [ ] **Step 1: RED on the Mac (done in Task 20 Step 8).** The install tier of `main` (`95ecc4de`) from the tier tree,
+  in the minimal environment (`env -i`, no `uv` on PATH): 3 passed, 1 failed with "init cannot find uv on this PATH".
+- [ ] **Step 2: The fix.** Both throwaway tests run `init` through `_init`. Expected: ruff, format and pyright are
+  clean; `uv run pytest tests/install --collect-only -q` collects 4, and the default tier selects none of them.
+- [ ] **Step 3: GREEN on the Mac.** The full install tier of the staged tree from the tier folder, in the environment of
+  Step 1. Expected: 4 passed.
+- [ ] **Step 4:** `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 5 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI (and
+  `deploy mac-mini`, if the owner says so).
 
 ---
 
