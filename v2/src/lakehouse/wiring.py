@@ -185,12 +185,14 @@ def doctor_context(
     def schedule_backend() -> ScheduleBackend:
         record = roots_record(roots().roots)
         setup = schedule_setup(checks_env, lake_root=record["lake"], restricted_root=record["restricted"])
-        return backend_for_host(command=setup.command, native_log=setup.native_log)
+        return backend_for_host(command=setup.command, native_log=setup.native_log, working_dir=setup.working_dir)
 
     def service_backend() -> ServiceBackend:
         if manifest is None:  # the service checks skip an install without a manifest before they get here
             raise ValueError("the web service runs from an install: lakehouse init --lake <path> writes its manifest")
-        return service_for_host(command=service_command(manifest), native_log=True)
+        return service_for_host(
+            command=service_command(manifest), native_log=True, working_dir=Path(manifest.install_root)
+        )
 
     return DoctorContext(
         env=checks_env,
@@ -246,7 +248,7 @@ def build_services(
         runs = RunService(storage, trigger=LocalRunTrigger.for_install(env), catalog=catalog)
         schedule = ScheduleService(
             settings,
-            backend_for_host(command=setup.command, native_log=setup.native_log),
+            backend_for_host(command=setup.command, native_log=setup.native_log, working_dir=setup.working_dir),
             env=setup.env,
             system=setup.system,
             run_as=setup.run_as,

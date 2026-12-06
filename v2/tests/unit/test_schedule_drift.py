@@ -18,10 +18,11 @@ from lakehouse.schedule.cron import CronBackend
 from lakehouse.schedule.launchd import LaunchdBackend
 from lakehouse.schedule.systemd import SystemdBackend
 from lakehouse.schedule.windows import WindowsBackend
+from lakehouse.wrapper.release import SAFE_PATH
 
 WRAPPED = [
-    *("/inst/current/.venv/bin/python", "-m", "lakehouse.mask", "--log", "/inst/logs/schedule.log", "--"),
-    *("python", "-m", "lakehouse.cli", "run", "--trigger", "schedule"),
+    *("/inst/current/.venv/bin/python", SAFE_PATH, "-m", "lakehouse.mask", "--log", "/inst/logs/schedule.log", "--"),
+    *("python", SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "schedule"),
 ]
 CRON = "0 3 * * *"
 ENV = {"LAKEHOUSE_LAKE_ROOT": "/inst/lake", "TMPDIR": "/inst/tmp"}
@@ -54,14 +55,14 @@ def tool(name: str) -> str:
     return f"/usr/bin/{name}"
 
 
-def _backend(kind: str, tmp_path: Path, system: _FakeSystem) -> ScheduleBackend:
+def _backend(kind: str, tmp_path: Path, system: _FakeSystem, working_dir: Path | None = None) -> ScheduleBackend:
     if kind == "launchd":
-        return LaunchdBackend(command=WRAPPED, run=system, tool=tool, home=tmp_path, uid=501)
+        return LaunchdBackend(command=WRAPPED, run=system, tool=tool, home=tmp_path, uid=501, working_dir=working_dir)
     if kind == "systemd":
-        return SystemdBackend(command=WRAPPED, run=system, tool=tool, home=tmp_path)
+        return SystemdBackend(command=WRAPPED, run=system, tool=tool, home=tmp_path, working_dir=working_dir)
     if kind == "cron":
         return CronBackend(command=WRAPPED, run=system, tool=tool, system_dir=tmp_path / "cron.d")
-    return WindowsBackend(command=WRAPPED, run=system, tool=tool, user="host\\ops")
+    return WindowsBackend(command=WRAPPED, run=system, tool=tool, user="host\\ops", working_dir=working_dir)
 
 
 # The ids name the backends' managers: the id `windows` would read as the conftest's OS-test marker.
@@ -81,3 +82,20 @@ def test_drift_reports_current_stale_with_keys_and_missing(tmp_path: Path, kind:
     assert backend.drift(CRON, system=False, env=ENV) == Drift("current")
     stale = backend.drift(CRON, system=False, env=CHANGED)
     assert stale.state == "stale" and CHANGED_KEY[kind] in stale.differing
+
+
+WORKING_DIR_KEY = {
+    "launchd": f"{TASK_NAME}.plist:WorkingDirectory",
+    "systemd": f"{TASK_NAME}.service:[Service]WorkingDirectory",
+    "task_scheduler": f"{TASK_NAME}.xml:working_directory",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(WORKING_DIR_KEY))
+def test_a_task_without_its_working_folder_is_stale(tmp_path: Path, kind: str) -> None:
+    """Owner decision O16: a task that an older release installed starts in `/` or `C:\\Windows\\System32`, and
+    `doctor` must say so: the definition with the install root as its working folder differs in that key."""
+    system = _FakeSystem()
+    _backend(kind, tmp_path, system).install(CRON, system=False, env=ENV)
+    stale = _backend(kind, tmp_path, system, working_dir=tmp_path / "install").drift(CRON, system=False, env=ENV)
+    assert stale.state == "stale" and WORKING_DIR_KEY[kind] in stale.differing

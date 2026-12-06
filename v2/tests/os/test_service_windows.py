@@ -27,6 +27,7 @@ from servicekit import HEART, alive, beat_pid, console_window, kill, service_par
 from lakehouse.schedule.base import resolve_tool
 from lakehouse.service.windows import WindowsService
 from lakehouse.wrapper.hold import hold_service, release_hold
+from lakehouse.wrapper.release import SAFE_PATH
 
 pytestmark = pytest.mark.windows
 
@@ -148,7 +149,7 @@ def test_a_button_run_survives_a_hold_and_a_new_wrapper(tmp_path: Path) -> None:
     web.write_text(WEB_WITH_A_BUTTON_RUN, encoding="utf-8")
     heart.write_text(HEART, encoding="utf-8")
     beat, button, hold = tmp_path / "beat", tmp_path / "button", tmp_path / "web.hold"
-    command = [sys.executable, "-m", "lakehouse.mask", "--log", str(tmp_path / "web.log"), "--keep-alive"]
+    command = [sys.executable, SAFE_PATH, "-m", "lakehouse.mask", "--log", str(tmp_path / "web.log"), "--keep-alive"]
     command += ["--hold-file", str(hold), "--", sys.executable, str(web), str(beat), str(button)]
     command += [str(tmp_path / "button-runs.log"), str(heart)]
     env = {"LAKEHOUSE_CREDENTIALS_FILE": str(write_credentials(tmp_path / "credentials.env", ""))}

@@ -26,7 +26,7 @@ from lakehouse.credentials import SECRET_REGISTRY, LoadedCredentials, load_crede
 from lakehouse.limits import raise_open_file_limit
 from lakehouse.wrapper.child import Child
 from lakehouse.wrapper.logsink import NATIVE_LOG_ENV, WRAPPER_LOG_PREFIX, RotatingLog, rotate_native_log
-from lakehouse.wrapper.release import child_command, child_environment
+from lakehouse.wrapper.release import SAFE_PATH, child_command, child_environment
 from lakehouse.wrapper.supervise import supervise
 from lakehouse.wrapper.winjob import KillOnCloseJob
 
@@ -189,7 +189,8 @@ def _starter(
 
 def _reexecutor(args: Sequence[str], log: RotatingLog | None) -> Callable[[], NoReturn] | None:
     """POSIX, after a hold: replace this process with a new wrapper through the same interpreter path (`current`
-    included), so the new wrapper imports the release that `current` names now and keeps the process id. Windows:
+    included), so the new wrapper imports the release that `current` names now and keeps the process id. The new
+    wrapper keeps `-P`, so its `sys.path` has no working folder either (owner decision O16). Windows:
     None, so the wrapper starts the child again in place. There `os.execv` starts a new process that Task Scheduler
     does not track, and Task Scheduler does not start a task again that ended itself (spec §8, owner decision O6)."""
     if sys.platform == "win32":
@@ -200,7 +201,7 @@ def _reexecutor(args: Sequence[str], log: RotatingLog | None) -> Callable[[], No
             log.close()
         sys.stdout.flush()
         sys.stderr.flush()
-        os.execv(sys.executable, [sys.executable, "-m", "lakehouse.mask", *args])  # noqa: S606 - its own command
+        os.execv(sys.executable, [sys.executable, SAFE_PATH, "-m", "lakehouse.mask", *args])  # noqa: S606 - its own command
 
     return reexec
 

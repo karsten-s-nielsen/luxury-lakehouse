@@ -1,6 +1,6 @@
 [project]
 name = "lakehouse"
-version = "0.3.1"
+version = "0.3.2"
 description = "Lakehouse v2: ingestion of open soccer data into a DuckLake catalog with typed bronze and conformed dimensions."
 requires-python = ">=3.12,<3.13"
 dependencies = [

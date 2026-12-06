@@ -24,14 +24,15 @@ from defusedxml import ElementTree
 from lakehouse.errors import ServiceError
 from lakehouse.schedule.base import WINDOWS_SCHTASKS, command_line, verified_root_copy, verified_task_step
 from lakehouse.schedule.windows import entry_arguments
-from lakehouse.service.base import SERVICE_NAME
+from lakehouse.service.base import SERVICE_NAME, service_for_host
 from lakehouse.service.launchd import SERVICE_STOP_SECONDS, LaunchdService
 from lakehouse.service.systemd import SystemdService
 from lakehouse.service.windows import WindowsService
+from lakehouse.wrapper.release import SAFE_PATH
 
 WRAPPED = [
-    *("/inst/current/.venv/bin/python", "-m", "lakehouse.mask", "--log", "/inst/logs/web.log", "--keep-alive"),
-    *("--hold-file", "/inst/run/web.hold", "--", "python", "-m", "lakehouse.web"),
+    *("/inst/current/.venv/bin/python", SAFE_PATH, "-m", "lakehouse.mask", "--log", "/inst/logs/web.log"),
+    *("--keep-alive", "--hold-file", "/inst/run/web.hold", "--", "python", SAFE_PATH, "-m", "lakehouse.web"),
 ]
 ENV = {"LAKEHOUSE_LAKE_ROOT": "/inst/lake", "APP_PORT": "7860"}
 NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
@@ -148,7 +149,34 @@ def test_windows_tasks_run_the_wrapper_without_a_console_window() -> None:
     task: Any = ElementTree.fromstring(files[f"{SERVICE_NAME}.xml"])
     assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=NS) == r"C:\inst\current\.venv\Scripts\pythonw.exe"
     assert entry_arguments(wrapped, {})[0].endswith("pythonw.exe")  # the scheduled run's task too
-    assert entry_arguments([python, "-m", "lakehouse.cli", "run"], {})[0] == python
+    assert entry_arguments([python, SAFE_PATH, "-m", "lakehouse.cli", "run"], {})[0] == python
+
+
+# The ids name the OS managers: an id `linux` or `windows` would read as the conftest's OS-test marker and skip.
+@pytest.mark.parametrize(
+    "platform",
+    [pytest.param("darwin", id="launchd"), pytest.param("linux", id="systemd"), pytest.param("win32", id="tasks")],
+)
+def test_each_service_starts_in_the_working_folder(tmp_path: Path, platform: str) -> None:
+    """Owner decision O16: the OS manager starts the web service in the install root, not in `/` or
+    `C:\\Windows\\System32`, so a Run-button run that the web process starts does not either. `service_for_host` hands
+    the folder to the backend; without one the definition names none, as before."""
+    root = tmp_path / "install"
+
+    def rendered(working_dir: Path | None) -> str | None:
+        backend = service_for_host(command=WRAPPED, platform=platform, has_systemd=True, working_dir=working_dir)
+        [(name, data)] = backend.render(system=False, env=ENV).items()
+        if name.endswith(".plist"):
+            return plistlib.loads(data).get("WorkingDirectory")
+        if name.endswith(".xml"):
+            exec_: Any = ElementTree.fromstring(data).find("t:Actions/t:Exec", NS)
+            assert [child.tag.split("}")[1] for child in exec_][:2] == ["Command", "Arguments"]
+            return exec_.findtext("t:WorkingDirectory", namespaces=NS)
+        found = re.search(r"^WorkingDirectory=(.*)$", data.decode("utf-8"), re.MULTILINE)
+        return found.group(1) if found else None
+
+    assert rendered(root) == str(root)
+    assert rendered(None) is None
 
 
 class _Tasks:

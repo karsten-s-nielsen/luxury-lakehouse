@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -31,11 +31,12 @@ from lakehouse.schedule.base import (
 from lakehouse.schedule.cron import CronBackend, render_cron_file, render_cron_line
 from lakehouse.schedule.hf_jobs import HfJobsSchedule
 from lakehouse.schedule.launchd import LaunchdBackend, render_plist
-from lakehouse.schedule.systemd import SystemdBackend, render_units
-from lakehouse.schedule.windows import WindowsBackend, render_task_xml
+from lakehouse.schedule.systemd import SystemdBackend, render_units, working_directory_lines
+from lakehouse.schedule.windows import WindowsBackend, entry_arguments, render_task_xml
 from lakehouse.services.schedule import last_result_text
+from lakehouse.wrapper.release import SAFE_PATH
 
-COMMAND = ["C:/Program Files/Python/python.exe", "-m", "lakehouse.cli", "run", "--trigger", "schedule"]
+COMMAND = ["C:/Program Files/Python/python.exe", SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "schedule"]
 ENV = {"LAKEHOUSE_LAKE_ROOT": "D:/My Lake", "HF_HOME": "/Volumes/Development/hf"}
 NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
@@ -110,7 +111,8 @@ def test_render_windows_task() -> None:
     assert action is not None
     assert action.findtext("t:Command", namespaces=NS) == COMMAND[0]
     arguments = action.findtext("t:Arguments", namespaces=NS) or ""
-    assert "lakehouse.schedule.windows" in arguments and '"--env" "LAKEHOUSE_LAKE_ROOT=D:/My Lake"' in arguments
+    assert arguments.startswith('"-P" "-m" "lakehouse.schedule.windows"')  # the entry itself starts with -P (O16)
+    assert '"--env" "LAKEHOUSE_LAKE_ROOT=D:/My Lake"' in arguments
     assert arguments.endswith('"--" "run" "--trigger" "schedule"')
     assert "cron: 30 6 * * *" in (task.findtext("t:RegistrationInfo/t:Description", namespaces=NS) or "")
     [trigger] = task.findall("t:Triggers/t:CalendarTrigger", NS)
@@ -141,7 +143,7 @@ def test_render_plist() -> None:
 
 def test_render_systemd() -> None:
     service, timer = render_units("30 6 * * 1,5", name=TASK_NAME, command=COMMAND, env=ENV, system=False, run_as=None)
-    assert "ExecStart='C:/Program Files/Python/python.exe' -m lakehouse.cli run --trigger schedule" in service
+    assert "ExecStart='C:/Program Files/Python/python.exe' -P -m lakehouse.cli run --trigger schedule" in service
     assert 'Environment="LAKEHOUSE_LAKE_ROOT=D:/My Lake"' in service and "Type=oneshot" in service
     assert "OnCalendar=Mon,Fri *-*-* 06:30:00" in timer and "cron: 30 6 * * 1,5" in timer
     assert "User=" not in service
@@ -466,12 +468,14 @@ def test_hf_status_refusal_is_an_http_status_error() -> None:
 
 WRAPPED = [
     "/inst/current/.venv/bin/python",
+    SAFE_PATH,
     "-m",
     "lakehouse.mask",
     "--log",
     "/inst/logs/schedule.log",
     "--",
     "python",
+    SAFE_PATH,
     "-m",
     "lakehouse.cli",
     "run",
@@ -490,11 +494,91 @@ def test_each_backend_renders_the_wrapper_command(tmp_path: Path) -> None:
     task: Any = ElementTree.fromstring(xml[f"{TASK_NAME}.xml"])
     assert task.findtext("t:Actions/t:Exec/t:Command", namespaces=NS) == WRAPPED[0]
     arguments = shlex.split(str(task.findtext("t:Actions/t:Exec/t:Arguments", namespaces=NS)))
-    # the entry applies the variables, then runs the wrapper with its arguments: the wrapper sees the variables too
-    assert arguments[:3] == ["-m", "lakehouse.schedule.windows", "--env"]
-    assert arguments[arguments.index("--") :] == ["--", *WRAPPED[1:]]
+    # the entry applies the variables, then runs the wrapper with its arguments: the wrapper sees the variables too.
+    # The entry starts with -P, so the wrapper that it runs in its own process has no working folder on sys.path (O16).
+    assert arguments[:4] == [SAFE_PATH, "-m", "lakehouse.schedule.windows", "--env"]
+    assert arguments[arguments.index("--") :] == ["--", *WRAPPED[2:]]
     line = CronBackend(command=WRAPPED).render(WRAP_CRON, system=False, env=ENV)["crontab"].decode("utf-8")
     assert command_line(WRAPPED).replace("%", r"\%") in line
+
+
+def test_the_windows_entry_takes_only_commands_that_keep_the_working_folder_off_sys_path() -> None:
+    """Owner decision O16: a Task Scheduler task without a working folder starts in `C:\\Windows\\System32`, and
+    `python -m` puts that folder first on `sys.path`. The entry refuses a command without `-P`."""
+    python = r"C:\inst\current\.venv\Scripts\python.exe"
+    for command in ([python, "-m", "lakehouse.cli", "run"], [python, "-m", "lakehouse.mask", "--", "python"]):
+        with pytest.raises(ValueError, match="-P"):
+            entry_arguments(command, {})
+    program, arguments = entry_arguments([python, SAFE_PATH, "-m", "lakehouse.cli", "run"], {})
+    assert program == python and shlex.split(arguments) == [SAFE_PATH, "-m", "lakehouse.schedule.windows", "--", "run"]
+
+
+# The ids name the OS managers: an id `linux` or `windows` would read as the conftest's OS-test marker and skip.
+MANAGERS = [
+    pytest.param("darwin", id="launchd"),
+    pytest.param("linux", id="systemd"),
+    pytest.param("win32", id="tasks"),
+]
+
+
+@pytest.mark.parametrize("platform", MANAGERS)
+def test_each_backend_starts_the_task_in_the_working_folder(tmp_path: Path, platform: str) -> None:
+    """Owner decision O16: the OS manager starts the task in the install root, not in `/` or `C:\\Windows\\System32`.
+    `backend_for_host` hands the folder to the backend; without one the definition names none, as before. cron has no
+    such key: its line runs in the home folder, and `-P` keeps that folder off `sys.path`."""
+    root = tmp_path / "install"
+
+    def rendered(working_dir: Path | None) -> str | None:
+        backend = backend_for_host(platform=platform, has_systemd=True, command=WRAPPED, working_dir=working_dir)
+        files = backend.render(WRAP_CRON, system=False, env=ENV)
+        name = next(n for n in files if n.endswith((".plist", ".xml", ".service")))  # the file with the action
+        data = files[name]
+        if name.endswith(".plist"):
+            return plistlib.loads(data).get("WorkingDirectory")
+        if name.endswith(".xml"):
+            exec_: Any = ElementTree.fromstring(data).find("t:Actions/t:Exec", NS)
+            assert [child.tag.split("}")[1] for child in exec_][:2] == ["Command", "Arguments"]
+            return exec_.findtext("t:WorkingDirectory", namespaces=NS)
+        found = re.search(r"^WorkingDirectory=(.*)$", data.decode("utf-8"), re.MULTILINE)
+        return found.group(1) if found else None
+
+    assert rendered(root) == str(root)
+    assert rendered(None) is None
+
+
+def _systemd_unit(folder: Path) -> str:
+    service, _timer = render_units(
+        WRAP_CRON, name=TASK_NAME, command=WRAPPED, env={}, system=False, run_as=None, working_dir=folder
+    )
+    return service
+
+
+def test_the_systemd_working_folder_keeps_a_percent_sign(tmp_path: Path) -> None:
+    """systemd reads `%` in `WorkingDirectory=` as a specifier, so a folder's `%` is doubled (owner decision O16)."""
+    assert f"WorkingDirectory={tmp_path / '50'}%%\n" in _systemd_unit(tmp_path / "50%")
+
+
+@pytest.mark.parametrize("name", ["x\nExecStartPre=/bin/false", "x\rExecStartPre=/bin/false", "x\x00y"])
+def test_the_systemd_working_folder_refuses_a_line_break_or_a_nul(tmp_path: Path, name: str) -> None:
+    """A line break would end `WorkingDirectory=` and start another setting, and a NUL ends the text early: a folder
+    with one is refused, so no unit gets a setting that its folder smuggled in (owner decision O16)."""
+    with pytest.raises(ValueError, match="line break or a NUL"):
+        _systemd_unit(tmp_path / name)
+
+
+def test_the_systemd_working_folder_refuses_a_trailing_backslash() -> None:
+    """systemd joins a line that ends in a backslash with the next one, so `WorkingDirectory=/srv/lake\\` would swallow
+    the next setting (review A-T25-02). A folder whose name ends in a backslash is refused (owner decision O16). A
+    POSIX path on every OS: on Windows a backslash is a separator, so no Windows name ends with one."""
+    with pytest.raises(ValueError, match="backslash"):
+        working_directory_lines(PurePosixPath("/srv/lake\\"))
+
+
+def test_the_systemd_working_folder_must_be_absolute() -> None:
+    """systemd takes only an absolute `WorkingDirectory=` (or `~`); a relative folder is refused at render time, not
+    found later as a unit that systemd will not load (owner decision O16)."""
+    with pytest.raises(ValueError, match="absolute"):
+        _systemd_unit(Path("relative") / "install")
 
 
 def _native(home: Path) -> Path:

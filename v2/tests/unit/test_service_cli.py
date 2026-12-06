@@ -111,3 +111,17 @@ def test_service_install_follows_the_manifest_mode(tmp_path: Path) -> None:
     service = _FakeService(running=False)
     code, [line] = Cli(env, service_backend=backend_factory(service))("service", "install")
     assert (code, line["commands"], service.calls) == (0, ["sudo install the service"], [("stage", "ops")])
+
+
+def test_service_install_hands_the_install_root_to_the_os_manager(tmp_path: Path) -> None:
+    """Owner decision O16: the service's OS manager starts the wrapper in the install root, so the CLI builds the
+    backend with it as the working folder, as `doctor` does when it renders the definition for its drift check."""
+    env, _hold = _install(tmp_path)
+    made: list[dict[str, object]] = []
+
+    def make(**kwargs: object) -> _FakeService:
+        made.append(kwargs)
+        return _FakeService(running=False)
+
+    assert Cli(env, service_backend=make)("service", "install")[0] == 0
+    assert [kwargs.get("working_dir") for kwargs in made] == [tmp_path / "install"]

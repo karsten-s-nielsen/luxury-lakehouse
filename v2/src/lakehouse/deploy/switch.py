@@ -31,7 +31,7 @@ from lakehouse.runs.run import new_run_id
 from lakehouse.storage.base import Storage
 from lakehouse.storage.lease import DEPLOY_RUN_ID_PREFIX, Lease, lease_holder
 from lakehouse.wrapper.hold import HoldBusyError, HoldTimeoutError, hold_service, release_hold
-from lakehouse.wrapper.release import CURRENT_LINK
+from lakehouse.wrapper.release import CURRENT_LINK, SAFE_PATH
 
 __all__ = [
     "HOLD_TIMEOUT_S",
@@ -129,7 +129,8 @@ def _failed_junction(
             lost = f"; it could not point at the old release {previous} again either ({again})"
         else:
             return DeployError(f"{link} could not point at {target} ({error}): it points at the old release again")
-    repair = f"{target / '.venv' / 'Scripts' / 'python.exe'} -m lakehouse.cli deploy-activate --release {target.name}"
+    python = target / ".venv" / "Scripts" / "python.exe"
+    repair = f"{python} {SAFE_PATH} -m lakehouse.cli deploy-activate --release {target.name}"  # as the deploy runs it
     return DeployError(
         f"{link} could not point at {target} ({error}){lost}: no {link.name} exists, so no task and no web process "
         f"can start; run {repair} on the install, with LAKEHOUSE_CONFIG_DIR set to the install's config folder "

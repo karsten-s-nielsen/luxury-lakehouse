@@ -25,12 +25,14 @@ from lakehouse.errors import DeployError
 from lakehouse.install.manifest import MANIFEST_FILE_NAME, BuildRef, InstallManifest
 from lakehouse.install.stamp import BUILD_FILE, BuildStamp
 from lakehouse.install.taskenv import task_child_environment
-from lakehouse.wrapper.release import CURRENT_LINK
+from lakehouse.wrapper.release import CURRENT_LINK, SAFE_PATH
 
 __all__ = ["DeployMode", "DeployReport", "deploy", "install_env"]
 
 DeployMode = Literal["deploy", "rollback", "reactivate"]
-_CLI: Final = ("-m", "lakehouse.cli")
+# The install's CLI with `-P`, so the SSH session's working folder (the home folder) is not on `sys.path` and a module
+# there cannot shadow an import (owner, 2026-12-05, after the A/B review of plan Task 25; O16).
+_CLI: Final = (SAFE_PATH, "-m", "lakehouse.cli")
 _CONFIG_DIR_ENV: Final = "LAKEHOUSE_CONFIG_DIR"
 _SHOWN_FILES: Final = 5
 

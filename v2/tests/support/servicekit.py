@@ -13,6 +13,8 @@ from pathlib import Path
 import psutil
 from credkit import write_credentials
 
+from lakehouse.wrapper.release import SAFE_PATH
+
 # The child: it writes what it sees of its console window once (`none`, `hidden` or `visible`; a Windows task opens
 # no window, spec §8), then its process id every half second, so a test sees which child runs now. A script file, not
 # `-c`: Task Scheduler's arguments hold no line breaks.
@@ -36,12 +38,12 @@ while True:
 
 def service_parts(folder: Path) -> tuple[list[str], Path, dict[str, str]]:
     """The wrapper command with the heartbeat child, the heartbeat file, and an environment with an empty credentials
-    file of the test's own (never the operator's)."""
+    file of the test's own (never the operator's). Each interpreter starts with `-P`, as the product's do (O16)."""
     heart = folder / "heart.py"
     heart.write_text(HEART, encoding="utf-8")
     beat = folder / "beat"
-    command = [sys.executable, "-m", "lakehouse.mask", "--log", str(folder / "web.log"), "--keep-alive"]
-    command += ["--hold-file", str(folder / "web.hold"), "--", sys.executable, str(heart), str(beat)]
+    command = [sys.executable, SAFE_PATH, "-m", "lakehouse.mask", "--log", str(folder / "web.log"), "--keep-alive"]
+    command += ["--hold-file", str(folder / "web.hold"), "--", sys.executable, SAFE_PATH, str(heart), str(beat)]
     credentials = write_credentials(folder / "credentials.env", "")
     return command, beat, {"LAKEHOUSE_CREDENTIALS_FILE": str(credentials)}
 

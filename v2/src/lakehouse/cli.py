@@ -612,6 +612,20 @@ def _installed(ctx: _Context) -> InstallManifest:
     return manifest
 
 
+def _service_backend(ctx: _Context, manifest: InstallManifest) -> ServiceBackend:
+    """The web service's OS manager, as every command builds it: the wrapper command, launchd's native capture (O15),
+    and the install root as the working folder (O16). One builder, so no command renders another definition."""
+    return ctx.deps.service_backend(
+        command=service_command(manifest), native_log=True, working_dir=Path(manifest.install_root)
+    )
+
+
+def _schedule_backend(ctx: _Context, setup: ScheduleSetup) -> ScheduleBackend:
+    """The scheduled task's OS manager, as every command builds it from the schedule's inputs: the command, launchd's
+    native capture (O15) and the working folder (O16). One builder, so no command renders another definition."""
+    return ctx.deps.schedule_backend(command=setup.command, native_log=setup.native_log, working_dir=setup.working_dir)
+
+
 def _deploy_stamp(ctx: _Context) -> int:
     """`deploy-stamp`, the install side of a deploy (hidden): the new release's build stamp, after `uv sync`."""
     manifest = _installed(ctx)
@@ -645,8 +659,7 @@ def _deploy_activate(ctx: _Context) -> int:
     def running() -> bool:
         if service is None:
             return False
-        backend = ctx.deps.service_backend(command=service_command(manifest), native_log=True)
-        return backend.status().running
+        return _service_backend(ctx, manifest).status().running
 
     result = activate(
         Path(manifest.install_root),
@@ -672,7 +685,7 @@ def _schedule_line(ctx: _Context) -> ScheduleLine:
     if ctx.resolved.roots.lake.hf_bucket is not None:
         return ScheduleLine(True, None, "hf_jobs", f"cron {saved.cron} runs as an HF Job: lakehouse doctor --hf")
     setup = _schedule_setup(ctx, need_lake=False)
-    status = ctx.deps.schedule_backend(command=setup.command, native_log=setup.native_log).status()
+    status = _schedule_backend(ctx, setup).status()
     if not status.installed:
         note = f"cron {saved.cron}; the OS task is not installed: lakehouse schedule install"
         return ScheduleLine(True, None, status.backend, note)
@@ -981,7 +994,7 @@ def _schedule(ctx: _Context) -> int:
         settings = None
     service = ScheduleService(
         settings,
-        ctx.deps.schedule_backend(command=setup.command, native_log=setup.native_log),
+        _schedule_backend(ctx, setup),
         env=setup.env,
         system=system,
         run_as=run_as,
@@ -1048,7 +1061,7 @@ def _service(ctx: _Context) -> int:
         )
     system = manifest.mode == "system"
     env = service_environment(manifest)
-    backend = ctx.deps.service_backend(command=service_command(manifest), native_log=True)
+    backend = _service_backend(ctx, manifest)
     result: dict[str, Any] = {"command": "service", "status": "ok", "action": action}
     result["mode"] = "system" if system else "user"
     if action == "install":

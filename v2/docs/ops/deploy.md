@@ -111,6 +111,12 @@ from, and every release that a live process runs from (a path in it on the proce
 executable in it). No install-side step relies on the SSH session's PATH: each
 tool runs by the absolute path of the manifest.
 
+A release that changes a task or service definition (0.3.2: `-P` on each Python command and the install root as the
+working folder, owner decision O16) leaves the installed definitions `stale` until they are installed again: `doctor`
+fails `schedule.task` and `service.web` with the commands. Run `lakehouse schedule install` and `lakehouse service
+install` on the install; in system mode **(owner)** run the printed `sudo` commands (step 4 and step 5 of "An install
+that runs unattended": log in with `ssh`, then paste them at the prompt).
+
 ### Move a lake
 
 DuckLake records each data file by its absolute path, so a lake that moved needs `lakehouse relocate` (ADR-001). On a

@@ -19,7 +19,7 @@ from lakehouse.credentials import CREDENTIALS_FILE_ENV, SECRET_REGISTRY
 from lakehouse.install.manifest import InstallManifest, manifest_path, read_manifest
 from lakehouse.schedule.base import check_env
 from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
-from lakehouse.wrapper.release import CHILD_PYTHON, CURRENT_LINK
+from lakehouse.wrapper.release import CHILD_PYTHON, CURRENT_LINK, SAFE_PATH
 
 __all__ = [
     "BUTTON_CHILD",
@@ -40,11 +40,12 @@ __all__ = [
     "without_secrets",
 ]
 
-# The scheduled run: `python` is the wrapper's own interpreter from the resolved release (wrapper/release.py).
-SCHEDULE_CHILD: Final = (CHILD_PYTHON, "-m", "lakehouse.cli", "run", "--trigger", "schedule")
+# The scheduled run: `python` is the wrapper's own interpreter from the resolved release (wrapper/release.py), with
+# `-P`, so the working folder is not on its `sys.path` (owner decision O16).
+SCHEDULE_CHILD: Final = (CHILD_PYTHON, SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "schedule")
 SCHEDULE_LOG: Final = "schedule.log"
 # A Run-button run (spec §6.3) and its log.
-BUTTON_CHILD: Final = (CHILD_PYTHON, "-m", "lakehouse.cli", "run", "--trigger", "button")
+BUTTON_CHILD: Final = (CHILD_PYTHON, SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "button")
 BUTTON_LOG: Final = "button-runs.log"
 # The folder of a system-mode task's rendered files, in the install folder (spec §7).
 STAGED_FOLDER: Final = "staged"
@@ -100,10 +101,12 @@ def task_command(
     hold_file: Path | None = None,
     platform: str | None = None,
 ) -> list[str]:
-    """`<install root>/current/.venv/bin/python -m lakehouse.mask --log <log> [--keep-alive [--hold-file F]] --
-    <child>`: the command of a scheduled task, of the web service and of a Run-button run."""
+    """`<install root>/current/.venv/bin/python -P -m lakehouse.mask --log <log> [--keep-alive [--hold-file F]] --
+    <child>`: the command of a scheduled task, of the web service and of a Run-button run. `-P` keeps the working
+    folder off the wrapper's `sys.path` (owner decision O16); the child command carries its own."""
     command = [
         str(install_python(Path(manifest.install_root), platform=platform)),
+        SAFE_PATH,
         "-m",
         "lakehouse.mask",
         "--log",
@@ -137,8 +140,9 @@ def task_child_environment(manifest: InstallManifest, env: Mapping[str, str], *,
 class ScheduleSetup:
     """What a schedule backend and its service need on this install: the task environment, the mode and the run-as
     account, the wrapper command (None: no manifest, the backend's own command), whether launchd keeps its native
-    capture (in the run-as account's home, spec §5, owner decision O15), and the folder of a system-mode task's
-    rendered files. The CLI and the web composition both build it here (spec §3.5)."""
+    capture (in the run-as account's home, spec §5, owner decision O15), the folder of a system-mode task's rendered
+    files, and the folder that the OS manager starts the task in (the install root; None: the manager's own, owner
+    decision O16). The CLI and the web composition both build it here (spec §3.5)."""
 
     env: dict[str, str]
     system: bool
@@ -147,6 +151,7 @@ class ScheduleSetup:
     native_log: bool
     stage_folder: Path | None
     manifest: InstallManifest | None
+    working_dir: Path | None
 
 
 def schedule_setup(env: Mapping[str, str], *, lake_root: str, restricted_root: str) -> ScheduleSetup:
@@ -158,7 +163,16 @@ def schedule_setup(env: Mapping[str, str], *, lake_root: str, restricted_root: s
         named = env.get(CREDENTIALS_FILE_ENV)
         if named:
             task_env[CREDENTIALS_FILE_ENV] = str(Path(named).absolute())
-        return ScheduleSetup(check_env(task_env), False, None, None, False, None, None)
+        return ScheduleSetup(
+            env=check_env(task_env),
+            system=False,
+            run_as=None,
+            command=None,
+            native_log=False,
+            stage_folder=None,
+            manifest=None,
+            working_dir=None,
+        )
     return ScheduleSetup(
         env=task_environment(manifest),
         system=manifest.mode == "system",
@@ -167,6 +181,7 @@ def schedule_setup(env: Mapping[str, str], *, lake_root: str, restricted_root: s
         native_log=True,
         stage_folder=Path(manifest.install_root) / STAGED_FOLDER,
         manifest=manifest,
+        working_dir=Path(manifest.install_root),
     )
 
 
@@ -174,7 +189,7 @@ def default_button_command(env: Mapping[str, str]) -> list[str]:
     """The Run button's command without an install manifest: this interpreter runs the wrapper, which logs beside the
     bootstrap file. It reads no file."""
     log = manifest_path(env).parent / "logs" / BUTTON_LOG
-    return [sys.executable, "-m", "lakehouse.mask", "--log", str(log), "--", *BUTTON_CHILD]
+    return [sys.executable, SAFE_PATH, "-m", "lakehouse.mask", "--log", str(log), "--", *BUTTON_CHILD]
 
 
 def button_command(env: Mapping[str, str]) -> list[str]:

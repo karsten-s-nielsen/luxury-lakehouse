@@ -45,8 +45,17 @@ from lakehouse.schedule.base import (
     stage_files,
     verified_task_step,
 )
+from lakehouse.wrapper.release import SAFE_PATH
 
-__all__ = ["TASK_NAMESPACE", "WindowsBackend", "entry_arguments", "main", "render_task_xml", "task_keys"]
+__all__ = [
+    "TASK_NAMESPACE",
+    "WindowsBackend",
+    "action_xml",
+    "entry_arguments",
+    "main",
+    "render_task_xml",
+    "task_keys",
+]
 
 _NS: Final = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TASK_NAMESPACE: Final = _NS  # the namespace of Task Scheduler XML (the web service writes it too)
@@ -70,6 +79,9 @@ _NAME: Final = re.compile(r"^[A-Za-z0-9._-]+$")
 _CLI: Final = ("-m", "lakehouse.cli")
 # The process wrapper (local-install spec §5): the entry applies the variables first, so the wrapper sees them too.
 _WRAPPER: Final = ("-m", "lakehouse.mask")
+# The two command forms that a task takes: each with `-P`, so the working folder is not on `sys.path` (O16).
+_SAFE_CLI: Final = (SAFE_PATH, *_CLI)
+_SAFE_WRAPPER: Final = (SAFE_PATH, *_WRAPPER)
 # The console interpreter and the one without a console, beside it in a venv's `Scripts` folder.
 _CONSOLE: Final = "python.exe"
 _WINDOWLESS: Final = "pythonw.exe"
@@ -102,31 +114,45 @@ def _windowless(program: str) -> str:
 
 def entry_arguments(command: Sequence[str], env: Mapping[str, str]) -> tuple[str, str]:
     """The action's program and arguments: this module as the entry, the variables, then `--` and the CLI arguments
-    (`<python> -m lakehouse.cli ...`) or the wrapper's module and arguments (`<python> -m lakehouse.mask ...`). The
-    wrapper runs under `pythonw.exe`, so no console window opens; its log takes its output. The CLI keeps
-    `python.exe`: it writes its result to stdout."""
-    if len(command) < 3 or tuple(command[1:3]) not in (_CLI, _WRAPPER):
+    (`<python> -P -m lakehouse.cli ...`) or the wrapper's module and arguments (`<python> -P -m lakehouse.mask ...`).
+    The entry starts with `-P`, so neither it nor the wrapper that it runs in its own process has the working folder
+    on `sys.path`; a task without a working folder starts in `C:\\Windows\\System32` (owner decision O16). The wrapper
+    runs under `pythonw.exe`, so no console window opens; its log takes its output. The CLI keeps `python.exe`: it
+    writes its result to stdout."""
+    if len(command) < 4 or tuple(command[1:4]) not in (_SAFE_CLI, _SAFE_WRAPPER):
         raise ValueError(
-            "the scheduled command must be '<python> -m lakehouse.cli ...' or '<python> -m lakehouse.mask ...'"
+            "the scheduled command must be '<python> -P -m lakehouse.cli ...' or '<python> -P -m lakehouse.mask ...' "
+            "(-P keeps the working folder off sys.path)"
         )
-    arguments = ["-m", "lakehouse.schedule.windows"]
+    arguments = [SAFE_PATH, "-m", "lakehouse.schedule.windows"]
     for key, value in env.items():
         arguments += ["--env", f"{key}={value}"]
-    wrapped = tuple(command[1:3]) == _WRAPPER
-    rest = command[1:] if wrapped else command[3:]
+    wrapped = tuple(command[1:4]) == _SAFE_WRAPPER
+    rest = command[2:] if wrapped else command[4:]  # the entry's own -P covers the wrapper in its process
     arguments += ["--", *rest]
     program = _windowless(command[0]) if wrapped else command[0]
     return program, " ".join(_quote(argument) for argument in arguments)
 
 
+def action_xml(program: str, arguments: str, working_dir: Path | None) -> str:
+    """The task's action. With `working_dir`, Task Scheduler starts the program in that folder (the install root)
+    instead of `C:\\Windows\\System32` (owner decision O16); the schema puts it after `Arguments`."""
+    folder = f"<WorkingDirectory>{escape(str(working_dir))}</WorkingDirectory>" if working_dir is not None else ""
+    return (
+        f'<Actions Context="Author"><Exec><Command>{escape(program)}</Command>'
+        f"<Arguments>{escape(arguments)}</Arguments>{folder}</Exec></Actions>"
+    )
+
+
 def task_keys(_name: str, data: bytes) -> dict[str, object]:
-    """What the task runs, when, and as whom: Task Scheduler rewrites the rest of the XML that it keeps."""
+    """What the task runs, where, when, and as whom: Task Scheduler rewrites the rest of the XML that it keeps."""
     task: Any = ElementTree.fromstring(data)
     ns = {"t": _NS}
     description = str(task.findtext("t:RegistrationInfo/t:Description", default="", namespaces=ns))
     return {
         "command": task.findtext("t:Actions/t:Exec/t:Command", default="", namespaces=ns),
         "arguments": task.findtext("t:Actions/t:Exec/t:Arguments", default="", namespaces=ns),
+        "working_directory": task.findtext("t:Actions/t:Exec/t:WorkingDirectory", default="", namespaces=ns),
         "cron": description.split("cron: ", 1)[1] if "cron: " in description else None,
         "user": task.findtext("t:Principals/t:Principal/t:UserId", default="", namespaces=ns),
         "logon": task.findtext("t:Principals/t:Principal/t:LogonType", default="", namespaces=ns),
@@ -175,6 +201,7 @@ def render_task_xml(
     system: bool,
     run_as: str | None,
     user: str,
+    working_dir: Path | None = None,
 ) -> str:
     spec = parse_cron(cron)
     checked = check_env(env)
@@ -207,8 +234,7 @@ def render_task_xml(
         "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable>"
         "<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable><Enabled>true</Enabled>"
         "<ExecutionTimeLimit>PT12H</ExecutionTimeLimit></Settings>"
-        f'<Actions Context="Author"><Exec><Command>{escape(program)}</Command>'
-        f"<Arguments>{escape(arguments)}</Arguments></Exec></Actions>"
+        f"{action_xml(program, arguments, working_dir)}"
         "</Task>\n"
     )
 
@@ -230,6 +256,7 @@ class WindowsBackend:
         run: Runner = subprocess.run,
         tool: Callable[[str], str] = resolve_tool,
         user: str | None = None,
+        working_dir: Path | None = None,
     ) -> None:
         if not _NAME.match(name):
             raise ValueError(f"invalid task name {name!r}")
@@ -238,6 +265,7 @@ class WindowsBackend:
         self._run = run
         self._tool = tool
         self._user = user
+        self._working_dir = working_dir
 
     def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
         """The task's XML, in the UTF-16 that it declares and that `schtasks /Create /XML` reads."""
@@ -248,6 +276,7 @@ class WindowsBackend:
             system=system,
             run_as=run_as,
             user=self._user or _current_user(),
+            working_dir=self._working_dir,
         )
         return {f"{self._name}.xml": xml.encode("utf-16")}
 

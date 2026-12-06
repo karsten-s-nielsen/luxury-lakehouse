@@ -3,7 +3,7 @@
 **Status:** APPROVED by the owner on 2026-12-01 ("Approve the spec (Recommended)"). Reviewers A and B approved round 5
 (sha256 `91a0a7c85d1b35698e9852efba4e09ddff16bbee47a9d4afdf60e74258b23f6a`; reports
 `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r5-{A,B}.md`). After that approval the text changed only to
-record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O15, §15) with
+record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O17, §15) with
 the text that each of them changes. Rounds 2 to 5 answered rounds 1 to 4 (§19). The owner's decisions are in §15. No
 code until a plan is written, reviewed and approved.
 
@@ -388,16 +388,25 @@ calls later if a need appears.
 
 ### 6.3 The Run button [call]
 
-- The Run button starts `python -m lakehouse.mask --log <install root>/logs/button-runs.log -- python -m lakehouse.cli
-  run --trigger button`, in its own session as today, with an explicit environment: the web process's environment
-  with every registry name removed. The wrapper and the run each load the credentials file, so the run always has the
-  file's current values (§4.5). Its output is masked and kept, not sent to `DEVNULL`.
+- The Run button starts `python -P -m lakehouse.mask --log <install root>/logs/button-runs.log -- python -P -m
+  lakehouse.cli run --trigger button` (O16), in its own session as today, with an explicit environment: the web
+  process's environment with every registry name removed. The wrapper and the run each load the credentials file, so
+  the run always has the file's current values (§4.5). Its output is masked and kept, not sent to `DEVNULL`.
 - Its run failures land in its run objects and its failure record (§6.1, §6.2).
 
 ## 7. Scheduled tasks (G1)
 
-- **The task's command** [call]: `<install root>/current/.venv/bin/python -m lakehouse.mask --log <task log> --
-  python -m lakehouse.cli run --trigger schedule`; the wrapper starts the run from the resolved release (§5).
+- **The task's command** [call]: `<install root>/current/.venv/bin/python -P -m lakehouse.mask --log <task log> --
+  python -P -m lakehouse.cli run --trigger schedule`; the wrapper starts the run from the resolved release (§5).
+- **No working folder on `sys.path`, and the install root as the working folder** (owner decision O16, 2026-12-05):
+  every Python command of a task, of the web service, of a Run-button run and of their children has `-P` right after
+  the interpreter, the wrapper's re-execution, `doctor` check 9 and the deploy's own commands on the install
+  (`deploy-stamp`, `deploy-activate`, `doctor`) included. Each OS manager starts the task and the
+  service in the install root: launchd `WorkingDirectory`, Task Scheduler `<WorkingDirectory>`, systemd
+  `WorkingDirectory=`. cron has no such setting; its line runs in the home folder, which `-P` keeps off `sys.path`.
+  The Task Scheduler entry takes only the two `-P` command forms. Without both, launchd started the nightly in `/`,
+  `python -m` put `/` first on `sys.path`, and dbt's plugin scan listed `/home`, an autofs mount, so macOS held the
+  run on a privacy dialog that nobody answered (§15 O16).
 - **The task's environment** [call]: the non-secret install environment (the variables of the install manifest, §9)
   and, when the install has a credentials file (the manifest records it at install time), `LAKEHOUSE_CREDENTIALS_FILE`
   as that file's absolute path. So a task never depends on how its platform sets `HOME`, and an install with no file
@@ -428,9 +437,10 @@ calls later if a need appears.
 - `lakehouse service install|uninstall|status|restart`, beside `schedule` [owner for the command; call for
   `restart`]. Backends: launchd, systemd, Windows Task Scheduler [call: all three, like `schedule`; each tested on its
   own OS in CI (§23.4 of the ingestion design)].
-- The service's command is `<install root>/current/.venv/bin/python -m lakehouse.mask --log <service log> --keep-alive
-  --hold-file <install root>/run/web.hold -- python -m lakehouse.web`. It runs as the operator, starts at boot (system
-  mode) or at login (user mode), and has no run-time limit.
+- The service's command is `<install root>/current/.venv/bin/python -P -m lakehouse.mask --log <service log>
+  --keep-alive --hold-file <install root>/run/web.hold -- python -P -m lakehouse.web`. It runs as the operator, starts
+  at boot (system mode) or at login (user mode), has no run-time limit, and starts in the install root, which the web
+  process and its Run-button runs inherit (§7, O16).
 - **Two layers of restart** [call]:
   - The wrapper restarts the web process after an abnormal exit (non-zero, or killed by a signal), with a backoff that
     the plan sets, and logs each restart. After a normal exit (0, for example after a SIGTERM that the wrapper
@@ -561,7 +571,8 @@ file. A check whose token is missing is `skip` with the token's name.
 `lakehouse run --preflight` does everything a run does before it takes the lease: it loads the credentials, resolves
 the roots, reads `CURRENT`, checks the roots and the encryption, and reaches the pining listing. It takes no lease and
 writes nothing. `doctor` check 9 runs it in a child process with the scheduled task's environment, without the
-wrapper, so the child's output comes back on the pipe to `doctor` and never enters the real task log.
+wrapper, so the child's output comes back on the pipe to `doctor` and never enters the real task log. The child starts
+as the task does: with `-P`, in the install root (O16).
 
 ## 11. `lakehouse status` (G6) [call]
 
@@ -873,6 +884,24 @@ question dialog:
     use the product's location of the capture (§16).
   - The acceptance checks that the native file belongs to the run-as account, not to root.
 
+**Made after the merge of PR #689 (2026-12-05):**
+- **O16.** The first nightly under the system LaunchDaemon (2026-12-05 03:00 Mac time) stopped where its dbt build
+  starts and waited on a macOS privacy dialog. The evidence: no log line after the resolve step; the main thread in
+  `os.listdir` → `open()` in every stack sample; tccd's `AUTHREQ_PROMPTING` for `kTCCServiceSystemPolicyNetworkVolumes`
+  with the run's `python3.12`, and no answer. The cause: launchd starts a job in `/`, `python -m` puts the working
+  folder first on `sys.path`, and dbt's plugin scan (`pkgutil.iter_modules()`) lists each folder there; `/home` is an
+  autofs mount, which macOS treats as a network volume. The tests run over SSH, so none started a run in `/` under
+  launchd with a desktop session. The owner chose "Plan Task 25 now (Recommended)": every Python command of a task,
+  the web service, a Run-button run and their children gets `-P`, and each OS manager starts them in the install root
+  (§7, §8, §10.4). A Task Scheduler task without a working folder starts in `C:\Windows\System32`, with the same
+  `sys.path` rule, so the fix covers Windows too. The owner chose "Leave it blocked" for that nightly until the fix.
+  After the A/B review the owner chose "Yes, add -P to them (Recommended)": the deploy's own commands on the install,
+  which run over SSH in the home folder, start with `-P` too, so a module there cannot shadow an import.
+- **O17.** dbt-core's anonymous usage tracking was on in every run: dbt wrote its cookie `.user.yml` into the run's
+  profiles folder. The owner chose "Yes, turn it off (Recommended)": every dbt invocation gets
+  `--no-send-anonymous-usage-stats`, so no run sends usage events to dbt Labs. This holds for every run, HF Jobs
+  included.
+
 **Open:** none.
 
 ## 16. Verification
@@ -906,13 +935,21 @@ question dialog:
     around the job-image upload, the acceptance of `RUNTIME_ERROR` with "no lake root configured" only, the rollback to
     `previous`, and the stop of `--rollback` when `previous` is empty;
   - the retired-key load, warning and prune;
-  - the three named tests of §13.1.
+  - the three named tests of §13.1;
+  - O16 and O17: each command builder puts `-P` after the interpreter, for the wrapper and its child; a module in the
+    working folder is not found with `-P`; each launchd, Task Scheduler and systemd definition names the install root
+    as its working folder, and a definition without it is `stale`; `status`, `doctor`, the web composition and the
+    CLI's `schedule` and `service` commands build their OS managers with the install root; the Task Scheduler entry
+    refuses a command without `-P`; systemd's folder doubles `%` and refuses a line break, a NUL, a trailing
+    backslash and a relative folder; the wrapper's re-execution keeps `-P`; `doctor` check 9 and the deploy's
+    commands on the install start with `-P`; dbt writes no tracking cookie.
 - **OS (CI, markers `macos`/`linux`/`windows`):** `service install/status/uninstall/restart` under a test label, as
   `tests/os/test_schedule_macos.py` does for the schedule; per backend, a kill of the web process (the wrapper
   restarts it), a kill of the wrapper (the OS manager restarts it, and no orphan remains), no restart after a normal
   stop, each within a stated time (the plan sets it); the service definition has no run-time limit. On the Mac they
   run from the tier tree on `Development`, and the service's launchd job writes its native capture where the product
-  puts it, so the tests meet the install's own disk (O15).
+  puts it, so the tests meet the install's own disk (O15). launchd starts the wrapper, and so its child, in the
+  definition's working folder (O16).
 - **HF (`hf_job` tier, test buckets):** `test_a_run_that_fails_before_its_catalog_leaves_a_failure_record`. The plan
   names which other HF tests re-run, because the run path changes.
 - **Install tier (new marker `install`, on a real local install, outside CI):** `doctor` is clean; the preflight with

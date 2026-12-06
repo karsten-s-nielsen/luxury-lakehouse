@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Final, Literal, Protocol
 
 from lakehouse.credentials import SECRET_REGISTRY
+from lakehouse.wrapper.release import SAFE_PATH
 
 __all__ = [
     "NATIVE_LOG_FOLDER",
@@ -333,8 +334,9 @@ def resolve_tool(name: str) -> str:
 
 
 def default_command() -> list[str]:
-    """The scheduled command: this interpreter runs the CLI's `run` with the trigger `schedule` (§17.4)."""
-    return [sys.executable, "-m", "lakehouse.cli", "run", "--trigger", "schedule"]
+    """The scheduled command: this interpreter runs the CLI's `run` with the trigger `schedule` (§17.4), with `-P`, so
+    the working folder is not on its `sys.path` (owner decision O16)."""
+    return [sys.executable, SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "schedule"]
 
 
 @dataclass(frozen=True)
@@ -429,27 +431,30 @@ def backend_for_host(
     has_systemd: bool | None = None,
     command: Sequence[str] | None = None,
     native_log: bool = False,
+    working_dir: Path | None = None,
 ) -> ScheduleBackend:
     """The native backend of this host: Task Scheduler, launchd, a systemd timer, or cron without systemd. `command`
-    is the task's command (the install's wrapper command, local-install spec §7; None: `default_command()`), and
-    `native_log` turns on launchd's capture of the job's own output, in the run-as account's home (§5, O15)."""
+    is the task's command (the install's wrapper command, local-install spec §7; None: `default_command()`),
+    `native_log` turns on launchd's capture of the job's own output, in the run-as account's home (§5, O15), and
+    `working_dir` is the folder that the manager starts the task in (the install root, O16). None leaves the
+    manager's own: `/` (launchd), `C:\\Windows\\System32` (Task Scheduler). cron has no such setting."""
     chosen = platform if platform is not None else sys.platform
     if chosen == "win32":
         from lakehouse.schedule.windows import WindowsBackend
 
-        return WindowsBackend(command=command)
+        return WindowsBackend(command=command, working_dir=working_dir)
     if chosen == "darwin":
         from lakehouse.schedule.launchd import LaunchdBackend
 
-        return LaunchdBackend(command=command, native_log=native_log)
+        return LaunchdBackend(command=command, native_log=native_log, working_dir=working_dir)
     systemd = has_systemd if has_systemd is not None else Path("/run/systemd/system").is_dir()
     if systemd:
         from lakehouse.schedule.systemd import SystemdBackend
 
-        return SystemdBackend(command=command)
+        return SystemdBackend(command=command, working_dir=working_dir)
     from lakehouse.schedule.cron import CronBackend
 
-    return CronBackend(command=command)
+    return CronBackend(command=command)  # its line runs in the home folder; -P keeps that off sys.path (O16)
 
 
 def command_line(command: Sequence[str]) -> str:

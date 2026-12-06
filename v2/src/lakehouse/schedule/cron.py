@@ -78,7 +78,9 @@ def _cron_of(line: str) -> str:
 
 
 class CronBackend:
-    """The user's crontab, or a file in /etc/cron.d (never a shell)."""
+    """The user's crontab, or a file in /etc/cron.d (never a shell). cron has no working-folder setting, unlike the
+    other backends (owner decision O16): its line runs in the account's home folder, and the command's `-P` keeps
+    that folder off `sys.path`."""
 
     def __init__(
         self,
