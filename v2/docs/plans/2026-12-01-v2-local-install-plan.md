@@ -10,8 +10,11 @@ to record the owner's approval in this status line and, after the merge of PR #6
 owner decision O15 (the owner chose option "A" on 2026-12-04; spec §15). The owner approved the text of Task 23 on
 2026-12-04 ("Approve Task 23 (Recommended)"). After the merge of PR #688 the text changed to add Task 24, which fixes
 the install tier's `init` (Task 20 Step 8; the owner chose "Fix the test now (Recommended)" on 2026-12-04). The owner
-approved the text of Task 24 on 2026-12-04 ("Approve Task 24 (Recommended)"). Rounds 2 and 3 answered rounds 1 and 2
-(§ "Dispositions").
+approved the text of Task 24 on 2026-12-04 ("Approve Task 24 (Recommended)"). After the merge of PR #689 the text
+changed to add Task 25, which carries out owner decisions O16 and O17: the nightly of 2026-12-05 waited on a macOS
+privacy dialog, and on 2026-12-05 the owner chose "Plan Task 25 now (Recommended)" and, for dbt's usage tracking, "Yes,
+turn it off (Recommended)". The owner approved the text of Task 25 on 2026-12-05 ("Approve Task 25 (Recommended)").
+Rounds 2 and 3 answered rounds 1 and 2 (§ "Dispositions").
 
 **Goal:** Make a local v2 install, first the Mac Mini, a first-class install like HF: scheduled and button runs that get
 their secrets and keep their output, a failure reason for every run, the web app as a supervised OS service, the
@@ -980,6 +983,80 @@ failed at its `init`, which has no `--tool`, because the tier's minimal PATH has
 - [ ] **Step 4:** `TODO.md`; the A/B implementation review of the branch.
 - [ ] **Step 5 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI (and
   `deploy mac-mini`, if the owner says so).
+
+### Task 25: `-P`, the install root as the working folder, and no dbt tracking (owner decisions O16 and O17)
+
+After the merge of PR #689, the nightly of 2026-12-05 stopped where its dbt build starts and waited on a macOS privacy
+dialog (Task 20 Step 8; the ledger has the evidence). launchd starts a job in `/`, and `python -m` puts the working
+folder first on `sys.path`. dbt's plugin scan (`pkgutil.iter_modules()`, `dbt/plugins/manager.py:138`) lists each
+folder there. On macOS `/home` is an autofs mount, so macOS asked for access to a network volume, and nobody answered
+at 03:00. The tests run over SSH; none starts a run in `/` under launchd with a desktop session. A Task Scheduler task
+without a working folder starts in `C:\Windows\System32`, with the same `sys.path` rule. dbt's anonymous usage
+tracking is on in every run (dbt wrote its `.user.yml`). On 2026-12-05 the owner chose "Leave it blocked" for that
+nightly, "Plan Task 25 now (Recommended)", and "Yes, turn it off (Recommended)" for the tracking. One branch
+`fix/v2-safe-path` from `main`, one commit, each gate on the owner's yes.
+
+**Files:**
+- Modify: `src/lakehouse/wrapper/release.py` (`SAFE_PATH`); `install/taskenv.py` (`SCHEDULE_CHILD`, `BUTTON_CHILD`,
+  `task_command` and `default_button_command` carry `-P`; `ScheduleSetup.working_dir`); `service/base.py` (`WEB_CHILD`,
+  `service_for_host`); `schedule/base.py` (`default_command`, `backend_for_host`); `mask.py` (the re-exec keeps `-P`);
+  `schedule/launchd.py` and `service/launchd.py` (`WorkingDirectory`); `schedule/windows.py` and `service/windows.py`
+  (`<WorkingDirectory>`, `entry_arguments`, `task_keys`); `schedule/systemd.py` and `service/systemd.py`
+  (`WorkingDirectory=`); `schedule/cron.py` (a comment: cron has no working folder, and `-P` keeps the home folder off
+  `sys.path`); `ops/doctor.py` (the preflight child gets `-P`); `runs/dbt.py` (`_invoke`); `cli.py` and `wiring.py`
+  (they pass the working folder; after the A/B review `cli.py` builds each OS manager in one helper); after the A/B
+  review, `deploy/local.py` and `deploy/switch.py` (the deploy's own commands on the install, and the repair that a
+  failed switch prints, start with `-P`; the owner chose "Yes, add -P to them (Recommended)" on 2026-12-05).
+- Test: `tests/unit/test_wrapper_release.py`, `test_taskenv.py`, `test_schedule_render.py`, `test_service_render.py`,
+  `test_schedule_drift.py`, `test_wrapper_hold.py`, `test_doctor.py`, a new `test_dbt_tracking.py`, and
+  `tests/os/test_service_macos.py` (launchd starts the wrapper in the install root).
+- Docs: spec §6.3, §7, §8, §10.4, §15 (O16, O17), §16; ADR-021; `troubleshooting.md` (a run whose log stops: find a
+  privacy dialog with `log show`); `deploy.md` (the re-stage after this release); `TODO.md`; the `v2` version 0.3.2
+  with `uv lock`.
+
+**Interfaces:**
+- `SAFE_PATH: Final = "-P"` in `wrapper/release.py`: Python's flag that keeps the working folder off `sys.path`. It
+  comes right after the interpreter in each Python command of a task, the web service, a Run-button run, their
+  children, the wrapper's re-exec and `doctor`'s preflight.
+- `ScheduleSetup.working_dir: Path | None`: the install root with a manifest, `None` without one.
+- `backend_for_host(..., working_dir: Path | None = None)` and `service_for_host(..., working_dir: Path | None = None)`
+  give it to each backend. launchd writes `WorkingDirectory`, Task Scheduler `<WorkingDirectory>` after `<Arguments>`,
+  and systemd `WorkingDirectory=`. `None` leaves the key out; cron has no such key.
+- `entry_arguments(command, env)` in `schedule/windows.py` takes only `<python> -P -m lakehouse.cli ...` and
+  `<python> -P -m lakehouse.mask ...`, and its action starts `-P -m lakehouse.schedule.windows`.
+- `_invoke(args)` in `runs/dbt.py` gives each dbt invocation `--no-send-anonymous-usage-stats` (dbt-core 1.12.6: a
+  global flag of each command, on by default).
+
+- [ ] **Step 1: RED on the Mac (done in Task 20 Step 8).** The nightly of 2026-12-05 under the system LaunchDaemon:
+  no log line after the resolve step at 08:00:52Z; the main thread in `os.listdir` → `open()` in 713 of 713 samples;
+  tccd `AUTHREQ_PROMPTING` for `kTCCServiceSystemPolicyNetworkVolumes` with the run's `python3.12`, and no answer.
+- [ ] **Step 2: Write the failing unit tests.** Each command builder puts `-P` after the interpreter, for the wrapper
+  and for its child (`task_command` for the schedule, the service and the Run button; `default_button_command`;
+  `default_command`). The plists have `WorkingDirectory` (the install root) and `-P` in `ProgramArguments`; the
+  Windows XML has `<WorkingDirectory>` and arguments that start with `-P`; the systemd units have `WorkingDirectory=`;
+  without a manifest, no key. `entry_arguments` refuses a command without `-P`. A changed working folder is drift on
+  each backend. The wrapper's re-exec has `-P`. `doctor`'s preflight child has `-P` (it already runs in the install
+  root). A module in the working folder runs by `python -m <name>` and does not run with `SAFE_PATH`.
+  `parse_manifest` writes no `.user.yml` in its profiles folder, with `DBT_SEND_ANONYMOUS_USAGE_STATS` and
+  `DO_NOT_TRACK` removed from the environment. Expected: each fails (the `SAFE_PATH` test at its import). After the
+  A/B review (A-T25-01, A-T25-02, B-T25-01): `status`, `doctor` (the task and the service) and the web composition
+  each build their OS manager with the install root, each test watched failing with that argument removed; systemd
+  refuses a folder that ends in a backslash; each Python command of the deploy on the install, and the repair that a
+  failed switch prints, start with `-P`.
+- [ ] **Step 3: Implement** to the interfaces above. Expected: the unit tests pass; ruff, format and pyright for
+  Windows, Linux and Darwin are clean.
+- [ ] **Step 4: GREEN on the Mac.** The OS tests from `Development`, with a check that launchd starts the wrapper in
+  the install root (`lsof -a -d cwd -p <pid>`), then the full Mac tier. Expected: all pass.
+- [ ] **Step 5:** the docs above, the version and `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 6 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI.
+- [ ] **Step 7 (owner):** the blocked nightly of 2026-12-05 holds the lake's lease, so it ends first; the owner
+  chooses how at that time. Then `deploy mac-mini` (the owner's yes; the HF targets only if the owner says so) and the
+  re-stage of both LaunchDaemons: the printed `sudo` commands, pasted at the Mac's prompt after
+  `ssh karsten@192.168.68.59`.
+- [ ] **Step 8:** `doctor` shows no drift, and the install tier gives 4 passed. A scheduled run under launchd ends ok,
+  and `log show` has no `AUTHREQ` of the run's `python3.12` for network volumes: the next 03:00 nightly, or
+  `sudo launchctl kickstart system/lakehouse-v2-ingestion` if the owner wants it sooner. Then Task 20 Steps 8 and 9:
+  Settings and `doctor` read "Last result: ok", one reboot, and the native files belong to `karsten`.
 
 ---
 

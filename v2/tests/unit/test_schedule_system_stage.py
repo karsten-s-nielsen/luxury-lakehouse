@@ -25,10 +25,11 @@ from lakehouse.schedule.cron import CronBackend
 from lakehouse.schedule.launchd import LaunchdBackend
 from lakehouse.schedule.systemd import SystemdBackend
 from lakehouse.schedule.windows import WindowsBackend
+from lakehouse.wrapper.release import SAFE_PATH
 
 WRAPPED = [
-    *("/inst/current/.venv/bin/python", "-m", "lakehouse.mask", "--log", "/inst/logs/schedule.log", "--"),
-    *("python", "-m", "lakehouse.cli", "run", "--trigger", "schedule"),
+    *("/inst/current/.venv/bin/python", SAFE_PATH, "-m", "lakehouse.mask", "--log", "/inst/logs/schedule.log", "--"),
+    *("python", SAFE_PATH, "-m", "lakehouse.cli", "run", "--trigger", "schedule"),
 ]
 CRON = "0 3 * * *"
 ENV = {"LAKEHOUSE_LAKE_ROOT": "/inst/lake"}

@@ -17,9 +17,26 @@ from pathlib import Path
 
 import pytest
 
-from lakehouse.wrapper.release import child_command, resolve_release
+from lakehouse.wrapper.release import SAFE_PATH, child_command, resolve_release
 
 POSIX = pytest.mark.skipif(sys.platform == "win32", reason="a symlinked venv; the Windows service test covers Windows")
+
+
+def test_safe_path_keeps_the_working_folder_off_sys_path(tmp_path: Path) -> None:
+    """Owner decision O16: `python -m` puts the working folder first on `sys.path`. launchd starts a job in `/`, so a
+    module scan (dbt's plugin scan) listed each folder there; on macOS `/home` is an autofs mount, and the nightly of
+    2026-12-05 waited on a privacy dialog. With `SAFE_PATH` a module in the working folder is not found."""
+    (tmp_path / "planted_probe.py").write_text("print('planted')\n", encoding="utf-8")
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONSAFEPATH"}
+
+    def run(*flags: str) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, *flags, "-m", "planted_probe"]
+        return subprocess.run(argv, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+
+    plain = run()
+    assert plain.returncode == 0 and plain.stdout.strip() == "planted", plain.stderr
+    safe = run(SAFE_PATH)
+    assert safe.returncode != 0 and "No module named planted_probe" in safe.stderr, safe.stdout
 
 
 def _link(link: Path, target: Path) -> None:

@@ -39,7 +39,7 @@ from lakehouse.schedule.base import (
     stage_files,
     verified_task_step,
 )
-from lakehouse.schedule.windows import TASK_NAMESPACE, entry_arguments, task_keys
+from lakehouse.schedule.windows import TASK_NAMESPACE, action_xml, entry_arguments, task_keys
 from lakehouse.service.base import SERVICE_NAME, ServiceStatus
 
 __all__ = ["WindowsService", "render_service_xml"]
@@ -60,8 +60,16 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
 def render_service_xml(
-    *, command: Sequence[str], env: Mapping[str, str], system: bool, run_as: str | None, user: str
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    system: bool,
+    run_as: str | None,
+    user: str,
+    working_dir: Path | None = None,
 ) -> str:
+    """The web service's task. With `working_dir`, Task Scheduler starts the wrapper in that folder instead of
+    `C:\\Windows\\System32`; the web process and its Run-button runs inherit it (owner decision O16)."""
     checked = check_env(env)
     account = check_run_as(run_as, system=True) if system else user
     program, arguments = entry_arguments(command, checked)
@@ -83,8 +91,7 @@ def render_service_xml(
         "<Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
         f"<RestartOnFailure><Interval>{_RESTART_INTERVAL}</Interval><Count>{_RESTART_COUNT}</Count></RestartOnFailure>"
         "</Settings>"
-        f'<Actions Context="Author"><Exec><Command>{escape(program)}</Command>'
-        f"<Arguments>{escape(arguments)}</Arguments></Exec></Actions>"
+        f"{action_xml(program, arguments, working_dir)}"
         "</Task>\n"
     )
 
@@ -108,6 +115,7 @@ class WindowsService:
         user: str | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        working_dir: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command)
@@ -116,6 +124,7 @@ class WindowsService:
         self._user = user
         self._sleep = sleep
         self._clock = clock
+        self._working_dir = working_dir
 
     @property
     def name(self) -> str:
@@ -137,7 +146,12 @@ class WindowsService:
 
     def render(self, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
         xml = render_service_xml(
-            command=self._command, env=env, system=system, run_as=run_as, user=self._user or _current_user()
+            command=self._command,
+            env=env,
+            system=system,
+            run_as=run_as,
+            user=self._user or _current_user(),
+            working_dir=self._working_dir,
         )
         return {f"{self._name}.xml": xml.encode("utf-16")}
 

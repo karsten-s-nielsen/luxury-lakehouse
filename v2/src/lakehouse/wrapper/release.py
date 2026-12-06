@@ -21,11 +21,17 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Final
 
-__all__ = ["CHILD_PYTHON", "CURRENT_LINK", "child_command", "child_environment", "resolve_release"]
+__all__ = ["CHILD_PYTHON", "CURRENT_LINK", "SAFE_PATH", "child_command", "child_environment", "resolve_release"]
 
 CURRENT_LINK: Final = "current"
 # The child command that means the wrapper's own interpreter (spec §6.3, §7).
 CHILD_PYTHON: Final = "python"
+# Python's flag (3.11+) that keeps the working folder off `sys.path`. launchd starts a job in `/` and Task Scheduler in
+# `C:\Windows\System32`, and `python -m` puts that folder first on `sys.path`. dbt's plugin scan
+# (`pkgutil.iter_modules()`) then listed each folder in `/`; on macOS `/home` is an autofs mount, so the nightly of
+# 2026-12-05 waited on a privacy dialog that nobody answered (owner decision O16). Every Python command of a task, the
+# web service, a Run-button run and their children starts with it, right after the interpreter.
+SAFE_PATH: Final = "-P"
 # Windows: the interpreter without a console (a task's wrapper) and the console interpreter beside it (its child).
 _WINDOWLESS: Final = "pythonw.exe"
 _CONSOLE: Final = "python.exe"

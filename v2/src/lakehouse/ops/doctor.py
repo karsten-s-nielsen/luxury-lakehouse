@@ -66,7 +66,7 @@ from lakehouse.storage.lease import LEASE_TTL, TAKEOVER_GRACE, lease_holder, unr
 from lakehouse.storage.roots import default_bootstrap_file, resolve_roots
 from lakehouse.wrapper.hold import read_hold
 from lakehouse.wrapper.logsink import WRAPPER_LOG_PREFIX
-from lakehouse.wrapper.release import CURRENT_LINK, resolve_release
+from lakehouse.wrapper.release import CURRENT_LINK, SAFE_PATH, resolve_release
 from lakehouse.wrapper.supervise import HEALTHY_S, RESTART_BACKOFF_S, restart_delay
 
 __all__ = [
@@ -564,7 +564,7 @@ def _schedule_preflight(probe: _Probe) -> Finding:
         fix = "from a workstation: lakehouse deploy <host> (deploy.md: deploy a release)"
         return "fail", f"the schedule starts {Path(manifest.install_root) / CURRENT_LINK}, and no release is there", fix
     python = resolve_release(install_python(Path(manifest.install_root), platform=probe.ctx.platform))
-    argv = [str(python), "-m", "lakehouse.cli", "run", "--preflight"]
+    argv = [str(python), SAFE_PATH, "-m", "lakehouse.cli", "run", "--preflight"]  # as the task starts it (O16)
     try:
         child = probe.ctx.run_child(argv, probe.task_env(), Path(manifest.install_root))
     except OSError as exc:

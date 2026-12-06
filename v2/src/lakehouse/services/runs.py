@@ -104,11 +104,11 @@ class _Triggerable(Protocol):
 
 
 class LocalRunTrigger:
-    """Starts a Run-button run as a detached process under the process wrapper (local-install spec §6.3): `python -m
-    lakehouse.mask --log <logs>/button-runs.log -- python -m lakehouse.cli run --trigger button`. Its output is masked
-    and kept by the wrapper, never in this process's pipes, so a service restart never waits for it. Its environment
-    is this process's without any registry name, so the wrapper and the run load the credentials file themselves. The
-    run takes the lease itself."""
+    """Starts a Run-button run as a detached process under the process wrapper (local-install spec §6.3): `python -P -m
+    lakehouse.mask --log <logs>/button-runs.log -- python -P -m lakehouse.cli run --trigger button` (owner decision
+    O16). Its output is masked and kept by the wrapper, never in this process's pipes, so a service restart never waits
+    for it. Its environment is this process's without any registry name, so the wrapper and the run load the
+    credentials file themselves. The run takes the lease itself."""
 
     def __init__(
         self,

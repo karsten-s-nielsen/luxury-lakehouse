@@ -64,6 +64,10 @@ def allowed_native_table(name: str, comment: str | None, *, encrypted_local: boo
 _PACKAGED: Final = "_dbt"  # the project inside the installed wheel (pyproject force-include)
 _PROFILE_TEMPLATE: Final = "profiles.yml.j2"
 _LOG_ARGS: Final = ("--log-format", "json", "--log-level", "warn")
+# dbt-core's anonymous usage tracking is on by default: each invocation sends events about the run to dbt Labs and
+# writes the cookie `.user.yml` into the profiles folder. A private lake sends none (owner decision O17). It is a
+# global flag of each dbt command, so `_invoke` gives it to every invocation.
+_NO_TRACKING: Final = "--no-send-anonymous-usage-stats"
 
 _log = get_logger(__name__)
 
@@ -134,13 +138,14 @@ def render_profile(*, catalog_path: Path, caps: ResourceCaps, storage: Storage, 
 
 
 def _invoke(args: Sequence[str]) -> Any:
-    """`dbtRunner().invoke`, then close dbt-duckdb's DuckDB environment, which keeps the catalog attached."""
+    """`dbtRunner().invoke` without usage tracking (O17), then close dbt-duckdb's DuckDB environment, which keeps the
+    catalog attached."""
     from dbt.adapters.duckdb.connections import DuckDBConnectionManager  # dbt imports are slow: only when needed
     from dbt.cli.main import dbtRunner
 
     try:
         runner: Any = dbtRunner()
-        return runner.invoke(list(args))
+        return runner.invoke([*args, _NO_TRACKING])
     finally:
         manager: Any = DuckDBConnectionManager
         environment: Any = manager._ENV  # dbt-duckdb has no public close; close_all drops it only

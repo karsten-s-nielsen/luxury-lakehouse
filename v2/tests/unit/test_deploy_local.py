@@ -35,6 +35,7 @@ from lakehouse.errors import DeployError
 from lakehouse.install.manifest import InstallManifest, read_manifest, write_manifest
 from lakehouse.install.stamp import BUILD_FILE, read_stamp
 from lakehouse.install.taskenv import MINIMAL_PATH
+from lakehouse.wrapper.release import SAFE_PATH
 
 NOW = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
 _OK = [{"id": "install.code", "proves": "p", "result": "ok", "detail": "d", "fix": None}]
@@ -50,12 +51,14 @@ class _Install(LocalRemote):
         self.uv = uv
         self.doctor = list(doctor)
         self.calls: list[tuple[str, dict[str, str]]] = []
+        self.argvs: list[list[str]] = []
 
     def unpack(self, data: bytes, folder: str) -> None:
         self.calls.append(("unpack", {}))
         super().unpack(data, folder)
 
     def run(self, argv: Sequence[str], *, env: Mapping[str, str], stdin: bytes | None = None) -> RemoteResult:
+        self.argvs.append(list(argv))
         if argv[0] == self.uv:
             folder = Path(argv[argv.index("--directory") + 1])
             assert not (folder / BUILD_FILE).exists(), "the stamp is written after uv sync"
@@ -64,15 +67,15 @@ class _Install(LocalRemote):
             python.write_text("", encoding="utf-8")
             self.calls.append(("uv sync", dict(env)))
             return RemoteResult(0, b"", b"")
-        if list(argv[1:3]) == ["-m", "lakehouse.cli"]:
-            self.calls.append((argv[3], dict(env)))
-            if argv[3] == "doctor":
+        if list(argv[1:4]) == [SAFE_PATH, "-m", "lakehouse.cli"]:  # the install's CLI, as the deploy starts it (O16)
+            self.calls.append((argv[4], dict(env)))
+            if argv[4] == "doctor":
                 failed = any(line["result"] == "fail" for line in self.doctor)
                 return RemoteResult(
                     1 if failed else 0, "\n".join(json.dumps(line) for line in self.doctor).encode(), b""
                 )
             out = io.StringIO()
-            code = cli.main(list(argv[3:]), deps=cli.Deps(env=dict(env), stdout=out, stdin=io.StringIO()))
+            code = cli.main(list(argv[4:]), deps=cli.Deps(env=dict(env), stdout=out, stdin=io.StringIO()))
             return RemoteResult(code, out.getvalue().encode(), b"")
         self.calls.append((Path(argv[0]).stem, dict(env)))
         return super().run(argv, env=env, stdin=stdin)
@@ -137,6 +140,17 @@ def test_the_release_folder_holds_the_v2_tree_at_its_top(host: LocalHost, repo: 
     assert report.ok and report.built and report.release == release.name
     assert (release / "pyproject.toml").is_file() and not (release / "v2").exists()
     assert current_release(Path(host.install_root)) == release.name
+
+
+def test_each_python_command_of_the_deploy_starts_with_safe_path(host: LocalHost, repo: Path) -> None:
+    """Owner, 2026-12-05 (after the A/B review of plan Task 25, O16): the deploy's own commands on the install
+    (deploy-stamp, deploy-activate, doctor) start the release's interpreter with `-P`, so the SSH session's working
+    folder, the home folder, is not on `sys.path` and a module there cannot shadow an import."""
+    remote = _remote(host)
+    assert deploy(host, remote=remote, repo=repo).ok
+    pythons = [argv for argv in remote.argvs if Path(argv[0]).stem == "python"]
+    assert [argv[4] for argv in pythons] == ["deploy-stamp", "deploy-activate", "doctor"]
+    assert all(argv[1:4] == [SAFE_PATH, "-m", "lakehouse.cli"] for argv in pythons)
 
 
 def test_the_stamp_is_written_last(host: LocalHost, repo: Path) -> None:
@@ -206,7 +220,7 @@ class _NoisyDoctor(_Install):
 
     def run(self, argv: Sequence[str], *, env: Mapping[str, str], stdin: bytes | None = None) -> RemoteResult:
         result = super().run(argv, env=env, stdin=stdin)
-        if list(argv[1:4]) == ["-m", "lakehouse.cli", "doctor"]:
+        if list(argv[1:5]) == [SAFE_PATH, "-m", "lakehouse.cli", "doctor"]:
             return RemoteResult(result.returncode, b"{not json: a log line}\n" + result.stdout, result.stderr)
         return result
 

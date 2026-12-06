@@ -51,6 +51,7 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
 from lakehouse.storage.lease import DEPLOY_RUN_ID_PREFIX, Lease, lease_key
 from lakehouse.wrapper.logsink import WRAPPER_LOG_PREFIX
+from lakehouse.wrapper.release import SAFE_PATH
 from lakehouse.wrapper.supervise import RESTART_BACKOFF_S, restart_note
 
 COMMIT, TREE, VERSION = "c0ffee" * 6 + "abcd", "7ee" * 13 + "e", "0.3.0"
@@ -518,8 +519,10 @@ def test_service_web_fails_on_an_os_manager_restart_loop(install: _Install) -> N
 
 def test_schedule_preflight_ok(install: _Install) -> None:
     assert install.check("schedule.preflight").result == "ok"
-    [(argv, env, _cwd)] = install.children
-    assert argv[1:] == ["-m", "lakehouse.cli", "run", "--preflight"] and "lakehouse.mask" not in argv
+    [(argv, env, cwd)] = install.children
+    # as the task starts it (owner decision O16): -P, so the working folder is not on sys.path, in the install root
+    assert argv[1:] == [SAFE_PATH, "-m", "lakehouse.cli", "run", "--preflight"] and "lakehouse.mask" not in argv
+    assert cwd == Path(install.manifest.install_root)
     assert Path(argv[0]).parts[-3:] == (".venv", "bin", "python") and "current" not in Path(argv[0]).parts
     assert env[CREDENTIALS_FILE_ENV] == install.manifest.credentials_file and env["PATH"] == MINIMAL_PATH
 

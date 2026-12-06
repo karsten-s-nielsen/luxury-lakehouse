@@ -7,11 +7,16 @@ it (Review Focus 5), and an acknowledgement of an older hold that the writer tak
 
 from __future__ import annotations
 
+import os
+import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from holdkit import Acker
 
+import lakehouse.mask as mask_module
 import lakehouse.wrapper.hold as hold_module
 from lakehouse.wrapper.hold import (
     HoldBusyError,
@@ -22,11 +27,37 @@ from lakehouse.wrapper.hold import (
     release_hold,
     write_ack,
 )
+from lakehouse.wrapper.release import SAFE_PATH
 
 
 @pytest.fixture(autouse=True)
 def _fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hold_module, "POLL_S", 0.01)
+
+
+class _Replaced(Exception):  # noqa: N818 - the stand-in for a process image that `os.execv` replaced
+    """Raised by the stand-in for `os.execv`, with the argv that the wrapper passed."""
+
+    def __init__(self, argv: Sequence[str]) -> None:
+        super().__init__(argv)
+        self.argv = list(argv)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX only: on Windows the wrapper starts its child in place (O6)")
+def test_the_wrapper_starts_itself_again_with_safe_path_after_a_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Owner decision O16: after a hold the wrapper replaces itself through the same interpreter path. The new wrapper
+    keeps `-P`, so its `sys.path` has no working folder either."""
+
+    def execv(path: str, argv: Sequence[str]) -> NoReturn:
+        raise _Replaced([path, *argv])
+
+    monkeypatch.setattr(os, "execv", execv)
+    reexec = mask_module._reexecutor(["--log", "web.log", "--", "python"], None)  # pyright: ignore[reportPrivateUsage]
+    assert reexec is not None
+    with pytest.raises(_Replaced) as replaced:
+        reexec()
+    expected = [sys.executable, SAFE_PATH, "-m", "lakehouse.mask", "--log", "web.log", "--", "python"]
+    assert replaced.value.argv == [sys.executable, *expected]  # the path, then the new process's argv
 
 
 def test_hold_writer_times_out_without_an_ack(tmp_path: Path) -> None:

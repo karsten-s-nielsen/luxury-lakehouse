@@ -37,6 +37,7 @@ from lakehouse.install.stamp import BuildStamp, release_digest, write_stamp
 from lakehouse.runs.run import new_run_id, run_ingestion
 from lakehouse.storage.base import Storage
 from lakehouse.storage.lease import SKIP_PREFIX, Lease, SkipRecord, lease_holder
+from lakehouse.wrapper.release import SAFE_PATH
 
 NOW = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
 OLD, NEW = "1" * 40, "2" * 40
@@ -383,7 +384,8 @@ def test_a_junction_that_cannot_be_made_or_restored_names_the_repair(
     with pytest.raises(DeployError) as raised:
         switch_link(install / "current", install / "releases" / NEW)
     message = str(raised.value)
-    assert f"deploy-activate --release {NEW}" in message
+    # the repair starts the release's interpreter as the deploy does, with -P (owner, 2026-12-05, O16)
+    assert f"python.exe {SAFE_PATH} -m lakehouse.cli deploy-activate --release {NEW}" in message
     assert "LAKEHOUSE_CONFIG_DIR" in message  # the command reads the install manifest of that folder (review A10)
 
 

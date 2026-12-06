@@ -2,9 +2,11 @@
 test-only label, the real wrapper, and a tiny heartbeat child in place of the web app.
 
 What it proves: the wrapper starts a killed child again; launchd starts a killed wrapper again and its process group
-dies with it (no orphan); a normal stop (`launchctl kill SIGTERM`) is not started again; and launchd makes its native
-capture where the product puts it. On the Mac the tier tree and `tmp_path` are on the external `Development` disk, as
-the install is: a capture there stopped launchd from starting the job (exit 78, owner decision O15).
+dies with it (no orphan); a normal stop (`launchctl kill SIGTERM`) is not started again; launchd makes its native
+capture where the product puts it; and launchd starts the wrapper, and so its child, in the working folder that the
+definition names, not in `/` (owner decision O16). On the Mac the tier tree and `tmp_path` are on the external
+`Development` disk, as the install is: a capture there stopped launchd from starting the job (exit 78, owner decision
+O15).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import uuid
 from collections.abc import Generator
 from pathlib import Path
 
+import psutil
 import pytest
 from servicekit import beat_pid, kill, service_parts, wait_gone, wrapper_pid
 
@@ -32,7 +35,7 @@ def service(tmp_path: Path) -> Generator[tuple[LaunchdService, Path], None, None
     product's place), the program and its own logs in `tmp_path`. The test removes its own capture file only."""
     command, beat, env = service_parts(tmp_path)
     name = f"com.lakehouse.v2-test-web-{uuid.uuid4().hex[:8]}"
-    backend = LaunchdService(name=name, command=command, native_log=True)
+    backend = LaunchdService(name=name, command=command, native_log=True, working_dir=tmp_path)
     native = backend.native_log_path(system=False, run_as=None)
     backend.install_user(env=env)
     try:
@@ -66,6 +69,18 @@ def test_install_status_uninstall(service: tuple[LaunchdService, Path]) -> None:
     native = backend.native_log_path(system=False, run_as=None)
     assert native is not None and native.is_file()  # launchd made its capture where the product puts it (O15)
     assert native.stat().st_uid == os.getuid()  # as this account, not as root
+
+
+def test_launchd_starts_the_wrapper_and_its_child_in_the_working_folder(
+    service: tuple[LaunchdService, Path], tmp_path: Path
+) -> None:
+    """Owner decision O16: without a working folder launchd starts a job in `/`, and the nightly of 2026-12-05 waited
+    on a privacy dialog there. The definition names the folder; the wrapper starts in it and its child inherits it."""
+    _backend, beat = service
+    child = beat_pid(beat)
+    expected = tmp_path.resolve()
+    assert Path(psutil.Process(wrapper_pid(child)).cwd()).resolve() == expected
+    assert Path(psutil.Process(child).cwd()).resolve() == expected
 
 
 def test_a_killed_child_is_restarted_by_the_wrapper(service: tuple[LaunchdService, Path]) -> None:

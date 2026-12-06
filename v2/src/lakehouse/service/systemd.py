@@ -28,7 +28,7 @@ from lakehouse.schedule.base import (
     unit_keys,
     verified_root_copy,
 )
-from lakehouse.schedule.systemd import HARD_OPEN_FILES, environment_line
+from lakehouse.schedule.systemd import HARD_OPEN_FILES, environment_line, working_directory_lines
 from lakehouse.service.base import SERVICE_NAME, SERVICE_STOP_SECONDS, ServiceStatus
 
 __all__ = ["SystemdService", "render_service_unit"]
@@ -38,7 +38,16 @@ RESTART_SECONDS: Final = 5
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-def render_service_unit(*, command: Sequence[str], env: Mapping[str, str], system: bool, run_as: str | None) -> str:
+def render_service_unit(
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    system: bool,
+    run_as: str | None,
+    working_dir: Path | None = None,
+) -> str:
+    """The web service's unit. With `working_dir`, systemd starts the wrapper in that folder; the web process and its
+    Run-button runs inherit it (owner decision O16)."""
     checked = check_env(env)
     lines = [
         "[Unit]",
@@ -49,6 +58,7 @@ def render_service_unit(*, command: Sequence[str], env: Mapping[str, str], syste
         "[Service]",
         "Type=simple",
         f"ExecStart={command_line(command)}",
+        *working_directory_lines(working_dir),
         "Restart=on-failure",
         f"RestartSec={RESTART_SECONDS}",
         "KillMode=control-group",
@@ -75,6 +85,7 @@ class SystemdService:
         tool: Callable[[str], str] = resolve_tool,
         home: Path | None = None,
         system_dir: Path = Path("/etc/systemd/system"),
+        working_dir: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command)
@@ -82,6 +93,7 @@ class SystemdService:
         self._tool = tool
         self._home = home if home is not None else Path.home()
         self._system_dir = system_dir
+        self._working_dir = working_dir
 
     @property
     def unit(self) -> str:
@@ -100,7 +112,9 @@ class SystemdService:
         return self._run([*base, *args], shell=False, check=check, capture_output=True, text=True)
 
     def render(self, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
-        unit = render_service_unit(command=self._command, env=env, system=system, run_as=run_as)
+        unit = render_service_unit(
+            command=self._command, env=env, system=system, run_as=run_as, working_dir=self._working_dir
+        )
         return {self._unit: unit.encode("utf-8")}
 
     def install_user(self, *, env: Mapping[str, str]) -> None:

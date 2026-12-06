@@ -13,7 +13,7 @@ import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Final
 
 from lakehouse.limits import OPEN_FILES_TARGET
@@ -70,6 +70,23 @@ def environment_line(key: str, value: str) -> str:
     return f'Environment="{key}={escaped}"'
 
 
+def working_directory_lines(folder: PurePath | None) -> list[str]:
+    """`WorkingDirectory=` with the install root, so systemd starts the unit there (owner decision O16); none without a
+    folder. systemd reads `%` as a specifier, so it is doubled. A line break would end the setting and start another
+    one, a NUL ends the text early, and a backslash at the end joins the next line to this one (review A-T25-02), so a
+    folder with any of them is refused; systemd takes only an absolute folder."""
+    if folder is None:
+        return []
+    text = str(folder)
+    if any(char in text for char in "\n\r\x00"):
+        raise ValueError(f"the working folder {text!r} holds a line break or a NUL")
+    if text.endswith("\\"):
+        raise ValueError(f"the working folder {text!r} ends in a backslash, which systemd reads as a line continuation")
+    if not folder.is_absolute():
+        raise ValueError(f"the working folder {text!r} is not absolute: systemd takes only an absolute folder")
+    return [f"WorkingDirectory={text.replace('%', '%%')}"]
+
+
 def render_units(
     cron: str,
     *,
@@ -78,6 +95,7 @@ def render_units(
     env: Mapping[str, str],
     system: bool,
     run_as: str | None,
+    working_dir: Path | None = None,
 ) -> tuple[str, str]:
     """The service and the timer unit."""
     spec = parse_cron(cron)
@@ -89,6 +107,7 @@ def render_units(
         "[Service]",
         "Type=oneshot",
         f"ExecStart={command_line(command)}",
+        *working_directory_lines(working_dir),
         f"TimeoutStopSec={STOP_GRACE_SECONDS}",  # SIGTERM to SIGKILL: a stopped run publishes its pending work (T3 D1)
         # soft open-file limit for DuckLake scans; hard = systemd's own default, so nothing is lowered (T12 spec D2)
         f"LimitNOFILE={OPEN_FILES_TARGET}:{HARD_OPEN_FILES}",
@@ -124,6 +143,7 @@ class SystemdBackend:
         tool: Callable[[str], str] = resolve_tool,
         home: Path | None = None,
         system_dir: Path = Path("/etc/systemd/system"),
+        working_dir: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command) if command is not None else default_command()
@@ -131,6 +151,7 @@ class SystemdBackend:
         self._tool = tool
         self._home = home if home is not None else Path.home()
         self._system_dir = system_dir
+        self._working_dir = working_dir
 
     def _folder(self, system: bool) -> Path:
         return self._system_dir if system else self._home / ".config" / "systemd" / "user"
@@ -146,7 +167,13 @@ class SystemdBackend:
     def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
         """The timer (the definition: without it nothing starts) and the service unit."""
         service, timer = render_units(
-            cron, name=self._name, command=self._command, env=env, system=system, run_as=run_as
+            cron,
+            name=self._name,
+            command=self._command,
+            env=env,
+            system=system,
+            run_as=run_as,
+            working_dir=self._working_dir,
         )
         return {f"{self._name}.timer": timer.encode("utf-8"), f"{self._name}.service": service.encode("utf-8")}
 

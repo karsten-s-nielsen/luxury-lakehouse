@@ -13,7 +13,9 @@ file is checked and read through one open of it (decision 1), and `init` finds i
 of its PATH (decision 5). Amended 2026-12-03 by owner decision O14: the HF deploy's stage refuses a member name that a
 Windows write reads as another path (decision 9). Amended 2026-12-04 by owner decision O15: on macOS, launchd's native
 capture lives in the run-as account's `~/Library/Logs/lakehouse/` on the internal disk, because macOS does not let
-launchd create it on the external `Development` disk (decision 3).
+launchd create it on the external `Development` disk (decision 3). Amended 2026-12-05 by owner decisions O16 and O17:
+every Python command of a task, the web service and their children runs with `-P`, each OS manager starts them in the
+install root, and dbt runs without its anonymous usage tracking (decision 3).
 
 ## Context
 
@@ -77,6 +79,17 @@ launchd create it on the external `Development` disk (decision 3).
      launchd never started the job and reported exit 78 (`EX_CONFIG`). The file is now
      `~/Library/Logs/lakehouse/<label>.native.log` of the run-as account, which the install makes as that account,
      never as root. A capture by the wrapper alone was rejected: it loses a failure before the wrapper starts.
+   - **Why `-P` and the install root as the working folder (O16):** launchd starts a job in `/` and Task Scheduler in
+     `C:\Windows\System32`, and `python -m` puts that folder first on `sys.path`. dbt's plugin scan
+     (`pkgutil.iter_modules()`) then listed each folder in `/`; `/home` is an autofs mount, so macOS held the first
+     system-mode nightly on a privacy dialog for network volumes that nobody answered. `-P` keeps the working folder
+     off `sys.path` (it also closes the import of a module planted there), and the OS managers' own working-folder
+     settings put each task and the service in the install root, which the operator owns. cron has no such setting;
+     `-P` covers it. Both are visible in the rendered definitions, so `doctor`'s drift check reports an older one. The
+     deploy's own commands on the install, which run over SSH in the home folder, use `-P` too.
+   - **Why dbt runs without usage tracking (O17):** dbt-core sends anonymous events about each invocation to dbt Labs
+     unless told not to. A private, encrypted lake sends none; every invocation passes
+     `--no-send-anonymous-usage-stats`, on every install, HF Jobs included.
 4. **The failure record.** A run that fails before its history row writes `runs/failed/<run id>.json` with the error
    type and the masked message; the next run folds it into the history (ADR-012 amendment 2026-12-01). A failed run is
    never silent again.

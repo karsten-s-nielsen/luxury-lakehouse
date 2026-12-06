@@ -34,6 +34,7 @@ scopes, see `deploy.md`.
 | --- | --- | --- |
 | A command stops with a missing-root error and writes nothing | The lake folder is unreachable (a disconnected drive), or no source named a root | Reconnect the drive, or pass `--lake` / set `LAKEHOUSE_LAKE_ROOT` (see `README.md`, "Where the lake lives") |
 | After moving a lake, paths are wrong | The catalog still holds the old file paths | `uv run lakehouse relocate --from <old root> --to <new root>`; on an install, all the steps of deploy.md, "Move a lake" |
+| macOS: a scheduled run stays `running` for hours, its log stops after one step, and its process uses no CPU | A macOS privacy dialog holds the run: something read a folder that macOS protects (a network volume, `/home`, `Desktop`, `Documents`). A release before 0.3.2 started its tasks in `/` without `-P`, so dbt's plugin scan listed `/home` (owner decision O16) | Confirm: `/usr/bin/log show --style compact --last 1d --predicate 'process == "tccd"' \| grep -E "AUTHREQ_PROMPTING\|AUTHREQ_RESULT"` shows `AUTHREQ_PROMPTING` for the run's `python3.12` and no result. Deploy 0.3.2 or later and re-stage the task (deploy.md); to end the held run now, answer the dialog on the Mac's screen ("Don't Allow": the lake needs no such folder) |
 
 ## `lakehouse doctor` checks
 

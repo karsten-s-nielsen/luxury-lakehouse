@@ -104,9 +104,11 @@ def render_plist(
     system: bool,
     run_as: str | None,
     native_log: Path | None = None,
+    working_dir: Path | None = None,
 ) -> bytes:
     """The plist. With `native_log`, launchd writes the job's own stdout and stderr there (the wrapper's failure
-    before its log opens, local-install spec §5), and the wrapper rotates it (`LAKEHOUSE_NATIVE_LOG`)."""
+    before its log opens, local-install spec §5), and the wrapper rotates it (`LAKEHOUSE_NATIVE_LOG`). With
+    `working_dir`, launchd starts the job in that folder instead of `/` (owner decision O16)."""
     spec = parse_cron(cron)
     checked = check_env(env)
     document: dict[str, Any] = {
@@ -123,6 +125,8 @@ def render_plist(
         checked = {**checked, NATIVE_LOG_ENV: str(native_log)}
     if checked:
         document["EnvironmentVariables"] = checked
+    if working_dir is not None:
+        document["WorkingDirectory"] = str(working_dir)
     if system:
         user, group = _user_group(check_run_as(run_as, system=True) or "")
         document["UserName"], document["GroupName"] = user, group
@@ -144,6 +148,7 @@ class LaunchdBackend:
         uid: int | None = None,
         native_log: bool = False,
         home_of: Callable[[str], Path] = account_home,
+        working_dir: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command) if command is not None else default_command()
@@ -155,6 +160,7 @@ class LaunchdBackend:
         self._uid = uid if uid is not None else (getuid() if getuid is not None else 0)
         self._native_log = native_log
         self._home_of = home_of
+        self._working_dir = working_dir
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
@@ -192,6 +198,7 @@ class LaunchdBackend:
             system=system,
             run_as=run_as,
             native_log=self.native_log_path(system=system, run_as=run_as),
+            working_dir=self._working_dir,
         )
         return {f"{self._name}.plist": plist, f"{self._name}.cron": (parse_cron(cron).text + "\n").encode("utf-8")}
 

@@ -56,7 +56,10 @@ def render_service_plist(
     system: bool,
     run_as: str | None,
     native_log: Path | None,
+    working_dir: Path | None = None,
 ) -> bytes:
+    """The plist. With `working_dir`, launchd starts the wrapper in that folder instead of `/`; the web process and its
+    Run-button runs inherit it (owner decision O16)."""
     checked = check_env(env)
     document: dict[str, Any] = {
         "Label": label,
@@ -72,6 +75,8 @@ def render_service_plist(
         checked = {**checked, NATIVE_LOG_ENV: str(native_log)}
     if checked:
         document["EnvironmentVariables"] = checked
+    if working_dir is not None:
+        document["WorkingDirectory"] = str(working_dir)
     if system:
         user, _, group = (check_run_as(run_as, system=True) or "").partition(":")
         document["UserName"], document["GroupName"] = user, group or "staff"
@@ -98,6 +103,7 @@ class LaunchdService:
         uid: int | None = None,
         native_log: bool = False,
         home_of: Callable[[str], Path] = account_home,
+        working_dir: Path | None = None,
     ) -> None:
         self._name = name
         self._command = list(command)
@@ -109,6 +115,7 @@ class LaunchdService:
         self._uid = uid if uid is not None else (getuid() if getuid is not None else 0)
         self._native_log = native_log
         self._home_of = home_of
+        self._working_dir = working_dir
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
@@ -151,6 +158,7 @@ class LaunchdService:
             system=system,
             run_as=run_as,
             native_log=self.native_log_path(system=system, run_as=run_as),
+            working_dir=self._working_dir,
         )
         return {f"{self._name}.plist": plist}
 
