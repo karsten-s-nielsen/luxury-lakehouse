@@ -16,6 +16,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +45,7 @@ from lakehouse.schedule.base import (
     stage_files,
     verified_root_copy,
 )
+from lakehouse.schedule.launchctl import reload_commands, wait_unloaded
 from lakehouse.wrapper.logsink import NATIVE_LOG_ENV
 
 __all__ = ["LaunchdBackend", "render_plist"]
@@ -149,6 +151,8 @@ class LaunchdBackend:
         native_log: bool = False,
         home_of: Callable[[str], Path] = account_home,
         working_dir: Path | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._name = name
         self._command = list(command) if command is not None else default_command()
@@ -161,6 +165,8 @@ class LaunchdBackend:
         self._native_log = native_log
         self._home_of = home_of
         self._working_dir = working_dir
+        self._sleep = sleep
+        self._clock = clock
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
@@ -213,7 +219,6 @@ class LaunchdBackend:
         rendered = self.render(cron, system=True, env=env, run_as=run_as)
         self._make_native_folder(system=True, run_as=run_as)
         files = stage_files(folder, rendered)
-        plist = shlex.quote(str(self._system_dir / f"{self._name}.plist"))
         # root installs each file from a checked copy, never the staged file that the operator can still change (O12)
         installs = tuple(
             verified_root_copy(
@@ -221,12 +226,9 @@ class LaunchdBackend:
             )
             for name, data in rendered.items()
         )
-        commands = (
-            *installs,
-            f"sudo launchctl bootout system/{self._name} || true",  # a task that is not loaded yet: nothing to stop
-            f"sudo launchctl bootstrap system {plist}",
-        )
-        return PrivilegedSteps(files, commands)
+        plist = self._system_dir / f"{self._name}.plist"
+        reload = reload_commands(self._name, plist, stop_seconds=STOP_GRACE_SECONDS)
+        return PrivilegedSteps(files, (*installs, *reload))
 
     def system_removal(self) -> tuple[str, ...]:
         """The commands that remove the LaunchDaemon (a system-mode schedule that was turned off)."""
@@ -234,6 +236,12 @@ class LaunchdBackend:
             shlex.quote(str(self._system_dir / f"{self._name}{suffix}")) for suffix in (".plist", ".cron")
         )
         return (f"sudo launchctl bootout system/{self._name} || true", f"sudo rm -f {targets}")
+
+    def _launchctl_print(self, target: str) -> subprocess.CompletedProcess[str]:
+        """`launchctl print <domain>/<label>`: exit code 0 while launchd holds the job."""
+        return self._run(
+            [self._tool("launchctl"), "print", target], shell=False, check=False, capture_output=True, text=True
+        )
 
     def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
         files = self.render(cron, system=system, env=env, run_as=run_as)  # a refused secret writes nothing
@@ -250,6 +258,12 @@ class LaunchdBackend:
             capture_output=True,
             text=True,
         )
+        wait_unloaded(
+            lambda: self._launchctl_print(f"{domain}/{self._name}").returncode == 0,
+            stop_seconds=STOP_GRACE_SECONDS,
+            sleep=self._sleep,
+            clock=self._clock,
+        )  # bootout returns before launchd removes the job; a bootstrap before that fails (Task 26)
         self._run(
             [self._tool("launchctl"), "bootstrap", domain, str(path)],
             shell=False,
@@ -279,13 +293,7 @@ class LaunchdBackend:
                 continue
             sidecar = path.with_suffix(".cron")
             cron = sidecar.read_text(encoding="utf-8").strip() if sidecar.exists() else None
-            shown = self._run(
-                [self._tool("launchctl"), "print", f"{domain}/{self._name}"],
-                shell=False,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
+            shown = self._launchctl_print(f"{domain}/{self._name}")
             loaded = shown.returncode == 0
             found = _LAST_EXIT.search(shown.stdout) if loaded else None
             upcoming = next_run(parse_cron(cron), datetime.now().astimezone()) if cron and loaded else None

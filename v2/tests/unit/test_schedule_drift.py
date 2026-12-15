@@ -30,11 +30,13 @@ CHANGED = {**ENV, "TMPDIR": "/inst/other-tmp"}
 
 
 class _FakeSystem:
-    """The OS tools in one place: the crontab and the Task Scheduler keep what was given; the others answer 0."""
+    """The OS tools in one place: the crontab and the Task Scheduler keep what was given; launchd holds a job from its
+    `bootstrap` to its `bootout`; the others answer 0."""
 
     def __init__(self) -> None:
         self.crontab = ""
         self.task: str | None = None
+        self.loaded = False
 
     def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         tool, args = Path(argv[0]).name, argv[1:]
@@ -47,6 +49,10 @@ class _FakeSystem:
             self.task = Path(args[args.index("/XML") + 1]).read_text(encoding="utf-16")
         elif tool == "schtasks" and args[0] == "/Query":
             out, code = (self.task, 0) if self.task is not None else ("", 1)
+        elif tool == "launchctl" and args[0] in ("bootstrap", "bootout"):
+            self.loaded = args[0] == "bootstrap"
+        elif tool == "launchctl" and args[0] == "print":
+            code = 0 if self.loaded else 113  # launchctl: "Could not find service"
         return subprocess.CompletedProcess(argv, code, out, "")
 
 

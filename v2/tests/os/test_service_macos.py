@@ -4,7 +4,8 @@ test-only label, the real wrapper, and a tiny heartbeat child in place of the we
 What it proves: the wrapper starts a killed child again; launchd starts a killed wrapper again and its process group
 dies with it (no orphan); a normal stop (`launchctl kill SIGTERM`) is not started again; launchd makes its native
 capture where the product puts it; and launchd starts the wrapper, and so its child, in the working folder that the
-definition names, not in `/` (owner decision O16). On the Mac the tier tree and `tmp_path` are on the external
+definition names, not in `/` (owner decision O16); and a reinstall of the running service loads the new one, after
+launchd has removed the old (owner decision O18). On the Mac the tier tree and `tmp_path` are on the external
 `Development` disk, as the install is: a capture there stopped launchd from starting the job (exit 78, owner decision
 O15).
 """
@@ -17,6 +18,7 @@ import sys
 import time
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import psutil
@@ -29,21 +31,27 @@ from lakehouse.service.launchd import LaunchdService
 pytestmark = pytest.mark.macos
 
 
-@pytest.fixture
-def service(tmp_path: Path) -> Generator[tuple[LaunchdService, Path], None, None]:
+@contextmanager
+def _installed(folder: Path) -> Generator[tuple[LaunchdService, Path, dict[str, str]], None, None]:
     """The service as an install puts it: launchd's native capture in this account's ~/Library/Logs/lakehouse (the
-    product's place), the program and its own logs in `tmp_path`. The test removes its own capture file only."""
-    command, beat, env = service_parts(tmp_path)
+    product's place), the program and its own logs in `folder`. It removes its own capture file only."""
+    command, beat, env = service_parts(folder)
     name = f"com.lakehouse.v2-test-web-{uuid.uuid4().hex[:8]}"
-    backend = LaunchdService(name=name, command=command, native_log=True, working_dir=tmp_path)
+    backend = LaunchdService(name=name, command=command, native_log=True, working_dir=folder)
     native = backend.native_log_path(system=False, run_as=None)
     backend.install_user(env=env)
     try:
-        yield backend, beat
+        yield backend, beat, env
     finally:
         backend.uninstall()
         if native is not None:
             native.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def service(tmp_path: Path) -> Generator[tuple[LaunchdService, Path], None, None]:
+    with _installed(tmp_path) as (backend, beat, _env):
+        yield backend, beat
 
 
 def _job_state(backend: LaunchdService) -> str:
@@ -109,3 +117,21 @@ def test_a_normal_stop_is_not_restarted(service: tuple[LaunchdService, Path]) ->
     time.sleep(15)  # longer than launchd's 10 s throttle of a restart
     assert beat.read_text(encoding="utf-8").strip() == str(child)  # no new child
     assert not backend.status().running
+
+
+def test_a_reinstall_of_the_running_service_loads_the_new_one(tmp_path: Path) -> None:
+    """Owner decision O18: a reinstall while the wrapper runs returns, and launchd runs a new wrapper with a new child.
+    The user-mode install stops the job with the path form of `bootout`, which on the Mac waited until the removal,
+    and it waits as well; so this passes on afb9da44 too. The race itself (the label form of the printed root steps)
+    is proven red and green in `test_launchd_reload_macos.py`."""
+    with _installed(tmp_path) as (backend, beat, env):
+        child = beat_pid(beat)
+        wrapper = wrapper_pid(child)
+        backend.install_user(env=env)  # at once, while the old wrapper and its child still run
+        try:
+            beat_pid(beat, other_than=child, within=60)
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; launchd: {_job_state(backend)}") from exc
+        status = backend.status()
+        assert status.running and status.pid not in (None, wrapper)
+        assert not psutil.pid_exists(wrapper)

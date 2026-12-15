@@ -54,8 +54,10 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    `<install root>/staged` and prints the `sudo` commands; **(owner)** run them. Each command copies a staged file
    into a new file that only root can read or write, checks its SHA-256 against the rendered file, and only then
    installs it, so a staged file that changed after the render never reaches its place, and the copy is always
-   removed (owner decision O12). Run them in a shell on the install machine: from a workstation, log in with
-   `ssh <user>@<host>` and paste them at its prompt. A one-line `ssh <host> '<commands>'` from Windows PowerShell 5.1
+   removed (owner decision O12). On macOS the steps then stop the loaded job, wait until launchd has removed it (at
+   most its stop time plus 15 seconds), and load the new one: `launchctl bootout` returns before the removal, and a
+   `bootstrap` before it fails with `Bootstrap failed: 5: Input/output error` (owner decision O18). Run them in a
+   shell on the install machine: from a workstation, log in with `ssh <user>@<host>` and paste them at its prompt. A one-line `ssh <host> '<commands>'` from Windows PowerShell 5.1
    loses the commands' inner double quotes, and cmd splits it at `&&`. On macOS the staging also makes the folder of
    launchd's native log, `~/Library/Logs/lakehouse/` of the run-as account, on the internal disk: launchd cannot create
    that log on an external disk such as the Mac's `Development`, and it then never starts the task (owner decision

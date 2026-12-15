@@ -15,7 +15,8 @@ Windows write reads as another path (decision 9). Amended 2026-12-04 by owner de
 capture lives in the run-as account's `~/Library/Logs/lakehouse/` on the internal disk, because macOS does not let
 launchd create it on the external `Development` disk (decision 3). Amended 2026-12-05 by owner decisions O16 and O17:
 every Python command of a task, the web service and their children runs with `-P`, each OS manager starts them in the
-install root, and dbt runs without its anonymous usage tracking (decision 3).
+install root, and dbt runs without its anonymous usage tracking (decision 3). Amended 2026-12-14 by owner decision
+O18: on macOS each reload of a job waits until launchd has removed the old one before `bootstrap` (decision 3).
 
 ## Context
 
@@ -42,6 +43,12 @@ install root, and dbt runs without its anonymous usage tracking (decision 3).
      into a file that only root can read or write, checks its SHA-256 against the rendered bytes, only then installs
      it, and always removes the copy. So the operator's account, which wrote the staged file, cannot change what root
      installs, nor read a file through a failed step.
+   - **Why a reload waits for launchd (O18):** `launchctl bootout <domain>/<label>` returns before launchd has removed
+     the job, and a
+     `bootstrap` before the removal fails with "Bootstrap failed: 5: Input/output error" (launchd: "37: Operation
+     already in progress"), as at the Mac's re-stage of 2026-12-14. The root steps and the user-mode installs wait until
+     `launchctl print` no longer finds the job, for at most its `ExitTimeOut` plus 15 seconds; after that `bootstrap`
+     runs and fails with launchd's own error, so no install waits without end.
    - **Why a file, and not the macOS keychain, systemd `LoadCredential=` or Windows Credential Manager:** one mechanism
      on three OSes; no dependence on a login session, which a system-mode task does not have; and the owner's threat
      model (one user, local access only) does not need more. The residual S1-IMPL-18 stays accepted and documented:
