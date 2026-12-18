@@ -1058,6 +1058,59 @@ nightly, "Plan Task 25 now (Recommended)", and "Yes, turn it off (Recommended)" 
   `sudo launchctl kickstart system/lakehouse-v2-ingestion` if the owner wants it sooner. Then Task 20 Steps 8 and 9:
   Settings and `doctor` read "Last result: ok", one reboot, and the native files belong to `karsten`.
 
+### Task 26: a launchd reload waits until launchd has removed the old job (owner decision O18)
+
+At the Mac's re-stage of 2026-12-14 (Task 25 Step 7) the printed root steps stopped after the web service's
+`bootout`: launchd's log has the bootout at 21:07:09.763, the bootstrap at 21:07:09.774 failing with "37: Operation
+already in progress" (launchctl: "Bootstrap failed: 5: Input/output error"), and the removal of the service at
+21:07:09.921. The web service stayed down until the owner ran the steps again. `launchctl bootout <domain>/<label>`
+returns before launchd has removed the job. The user-mode installs use the path form `bootout <domain> <plist>`, which
+on the Mac waited until the removal (2.3 s against 15 ms for a job that took 2 s to stop); they wait as well, so
+neither form relies on that difference. The owner
+chose "yes, fold it in" on 2026-12-14. One branch `fix/v2-launchd-reload` from `main`, one commit, each gate on the
+owner's yes. The `doctor` check for a run past its time budget, planned on 2026-12-05 as Task 26, becomes Task 27.
+
+**Files:**
+- Create: `src/lakehouse/schedule/launchctl.py`.
+- Modify: `schedule/launchd.py` and `service/launchd.py` (`stage_system`, the user-mode install, `sleep` and `clock`).
+- Test: a new `tests/unit/test_launchd_reload.py`; a new `tests/os/test_launchd_reload_macos.py` and a reinstall of the
+  running service in `tests/os/test_service_macos.py` (after the review of B, LR-1); `test_schedule_system_stage.py`, `test_service_render.py` (the
+  printed steps); `test_schedule_render.py`, `test_schedule_drift.py` (their fakes: launchd holds a job from its
+  `bootstrap` to its `bootout`).
+- Docs: spec §7 and §15 (O18), §16; ADR-021; `deploy.md`; `troubleshooting.md`; `TODO.md`; the `v2` version 0.3.3
+  with `uv lock`.
+
+**Interfaces:**
+- `UNLOAD_MARGIN_SECONDS: Final = 15` and `POLL_SECONDS: Final = 0.5` in `schedule/launchctl.py`.
+- `reload_commands(label: str, plist: Path, *, stop_seconds: int, domain: str = "system", sudo: str = "sudo") ->
+  tuple[str, str, str]`: `sudo launchctl bootout system/<label> || true`; `for i in $(seq 1 <stop_seconds + 15>); do
+  launchctl print system/<label> >/dev/null 2>&1 || break; sleep 1; done`; `sudo launchctl bootstrap system <plist>`.
+  `domain="gui/<uid>"` and `sudo=""` give the same lines for a LaunchAgent without privileges (the OS test). The schedule passes
+  `STOP_GRACE_SECONDS`, the service `SERVICE_STOP_SECONDS` (each the job's `ExitTimeOut`).
+- `wait_unloaded(loaded, *, stop_seconds, sleep, clock) -> None`: polls `loaded()` every `POLL_SECONDS` until it is
+  false or `stop_seconds + UNLOAD_MARGIN_SECONDS` have passed; the caller's `bootstrap` then reports a job that
+  launchd still holds.
+- `LaunchdBackend(..., sleep=time.sleep, clock=time.monotonic)` and `LaunchdService(..., sleep=..., clock=...)`.
+
+- [ ] **Step 1: RED.** The new tests: the printed steps, run in `sh` and in `zsh` with a stand-in `launchctl` that
+  holds a booted-out job for three polls, end with a loaded job (calls `bootout`, four `print` with three `sleep`,
+  `bootstrap`); with a job that never goes, `print` runs 75 times and the steps fail at `bootstrap`; each user-mode
+  install waits two polls (1.0 s on the fake clock), does not wait on a first install, and raises launchd's
+  `CalledProcessError` after 75 s when the job never goes. The two command-tuple tests expect the wait line.
+  Expected: the import of `schedule.launchctl` fails; the tuple tests fail at index 3 and 2.
+- [ ] **Step 2: Implement** to the interfaces. Expected: the unit tests pass; ruff, format and pyright for Windows,
+  Linux and Darwin are clean.
+- [ ] **Step 3: GREEN on the Mac.** The new tests in `sh` and `zsh`, the macOS OS tests, then the full Mac tier.
+  Expected: all pass. After the review of B (LR-1): `test_launchd_reload_macos.py` runs the steps in the user domain
+  against a job that takes 2 s to stop; its control, the steps without the wait line (as in afb9da44), fails with
+  "Bootstrap failed: 5", and the steps with it load the new job in bash and in zsh. A reinstall of the running web
+  service runs a new wrapper.
+- [ ] **Step 4:** the docs above, the version and `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 5 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI.
+- [ ] **Step 6 (owner):** `deploy mac-mini` (the owner's yes) and the re-stage of both LaunchDaemons with the printed
+  steps; they end without `Bootstrap failed`, launchd's log (`log show`) has each `bootstrap` after the removal of the
+  old job, and `doctor` shows no drift.
+
 ---
 
 ## Dispositions

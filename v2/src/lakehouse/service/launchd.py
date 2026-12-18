@@ -15,6 +15,7 @@ import plistlib
 import re
 import shlex
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -35,6 +36,7 @@ from lakehouse.schedule.base import (
     stage_files,
     verified_root_copy,
 )
+from lakehouse.schedule.launchctl import reload_commands, wait_unloaded
 from lakehouse.service.base import SERVICE_NAME, SERVICE_STOP_SECONDS, ServiceStatus
 from lakehouse.wrapper.logsink import NATIVE_LOG_ENV
 
@@ -104,6 +106,8 @@ class LaunchdService:
         native_log: bool = False,
         home_of: Callable[[str], Path] = account_home,
         working_dir: Path | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._name = name
         self._command = list(command)
@@ -116,6 +120,8 @@ class LaunchdService:
         self._native_log = native_log
         self._home_of = home_of
         self._working_dir = working_dir
+        self._sleep = sleep
+        self._clock = clock
 
     def _place(self, system: bool) -> tuple[Path, str]:
         if system:
@@ -170,6 +176,12 @@ class LaunchdService:
         path.write_bytes(plist)
         path.chmod(0o644)
         self._launchctl("bootout", domain, str(path), check=False)  # a service that is not loaded: nothing to stop
+        wait_unloaded(
+            lambda: self._launchctl("print", f"{domain}/{self._name}", check=False).returncode == 0,
+            stop_seconds=SERVICE_STOP_SECONDS,
+            sleep=self._sleep,
+            clock=self._clock,
+        )  # bootout returns before launchd removes the service; a bootstrap before that fails (Task 26)
         self._launchctl("bootstrap", domain, str(path), check=True)
 
     def stage_system(self, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
@@ -178,7 +190,6 @@ class LaunchdService:
         rendered = self.render(system=True, env=env, run_as=run_as)
         self._make_native_folder(system=True, run_as=run_as)
         files = stage_files(folder, rendered)
-        target = shlex.quote(str(self._system_dir / f"{self._name}.plist"))
         # root installs the plist from a checked copy, never the staged file that the operator can still change (O12)
         installs = tuple(
             verified_root_copy(
@@ -186,12 +197,10 @@ class LaunchdService:
             )
             for name, data in rendered.items()
         )
-        commands = (
-            *installs,
-            f"sudo launchctl bootout system/{self._name} || true",
-            f"sudo launchctl bootstrap system {target}",
+        reload = reload_commands(
+            self._name, self._system_dir / f"{self._name}.plist", stop_seconds=SERVICE_STOP_SECONDS
         )
-        return PrivilegedSteps(files, commands)
+        return PrivilegedSteps(files, (*installs, *reload))
 
     def system_removal(self) -> tuple[str, ...]:
         target = shlex.quote(str(self._system_dir / f"{self._name}.plist"))

@@ -73,7 +73,7 @@ def test_launchd_service_makes_the_native_log_folder_before_launchd_loads_it(tmp
     def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if list(args)[1:2] == ["bootstrap"]:
             seen.append(_native(tmp_path).parent.is_dir())
-        return subprocess.CompletedProcess(list(args), 0, "", "")
+        return subprocess.CompletedProcess(list(args), 113 if list(args)[1:2] == ["print"] else 0, "", "")
 
     LaunchdService(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501, native_log=True).install_user(env=ENV)
     assert seen == [True]
@@ -84,8 +84,15 @@ def test_launchd_service_status_reads_the_number_of_a_named_exit_code(tmp_path: 
     keeps the number, which `doctor` explains (owner decision O15)."""
     shown = "\tstate = spawn scheduled\n\truns = 7\n\tlast exit code = 78: EX_CONFIG\n"
 
+    loaded = [False]  # launchd holds the service from its `bootstrap` to its `bootout`
+
     def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(args), 0, shown if list(args)[1:2] == ["print"] else "", "")
+        verb = list(args)[1]
+        if verb in ("bootstrap", "bootout"):
+            loaded[0] = verb == "bootstrap"
+        if verb == "print":
+            return subprocess.CompletedProcess(list(args), 0 if loaded[0] else 113, shown if loaded[0] else "", "")
+        return subprocess.CompletedProcess(list(args), 0, "", "")
 
     backend = LaunchdService(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501)
     backend.install_user(env=ENV)
@@ -298,6 +305,7 @@ def test_posix_system_services_install_the_staged_file_through_the_check(tmp_pat
     assert steps.commands == (
         verified_root_copy(plist, daemons / plist.name, digest=digest, group="wheel", sha256="shasum -a 256"),
         f"sudo launchctl bootout system/{SERVICE_NAME} || true",
+        f"for i in $(seq 1 75); do launchctl print system/{SERVICE_NAME} >/dev/null 2>&1 || break; sleep 1; done",
         f"sudo launchctl bootstrap system {command_line([str(daemons / plist.name)])}",
     )
     systemd = SystemdService(command=WRAPPED, home=tmp_path, system_dir=units)

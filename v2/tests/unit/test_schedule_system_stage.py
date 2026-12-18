@@ -57,6 +57,8 @@ def test_system_mode_stages_the_files_and_prints_the_exact_commands(tmp_path: Pa
         verified_root_copy(plist, daemons / plist.name, digest=_digest(plist), **shasum),
         verified_root_copy(side, daemons / side.name, digest=_digest(side), **shasum),
         f"sudo launchctl bootout system/{TASK_NAME} || true",
+        # bootout returns before launchd removes the job; a bootstrap before that fails (Task 26)
+        f"for i in $(seq 1 75); do launchctl print system/{TASK_NAME} >/dev/null 2>&1 || break; sleep 1; done",
         f"sudo launchctl bootstrap system {_q(daemons / plist.name)}",
     )
 

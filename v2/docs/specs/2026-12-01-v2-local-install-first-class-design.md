@@ -3,7 +3,7 @@
 **Status:** APPROVED by the owner on 2026-12-01 ("Approve the spec (Recommended)"). Reviewers A and B approved round 5
 (sha256 `91a0a7c85d1b35698e9852efba4e09ddff16bbee47a9d4afdf60e74258b23f6a`; reports
 `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r5-{A,B}.md`). After that approval the text changed only to
-record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O17, §15) with
+record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O18, §15) with
 the text that each of them changes. Rounds 2 to 5 answered rounds 1 to 4 (§19). The owner's decisions are in §15. No
 code until a plan is written, reviewed and approved.
 
@@ -418,8 +418,9 @@ calls later if a need appears.
 - **No Python as root** [call]: for system mode, `lakehouse schedule install` runs as the operator. It renders the task
   definition and its side files (launchd: the plist and the `.cron` side file, `schedule/launchd.py:137,172`) into the
   install's folder, and prints the exact privileged commands that put them in place (macOS: copy both files to
-  `/Library/LaunchDaemons/` with owner `root:wheel` and mode `0644`, then `launchctl bootstrap system`). The owner runs
-  them with `sudo`. User mode installs directly, as today. The same rule applies to systemd and Windows.
+  `/Library/LaunchDaemons/` with owner `root:wheel` and mode `0644`, then `launchctl bootout` of the loaded job, a wait
+  until launchd has removed it (O18), and `launchctl bootstrap system`). The owner runs them with `sudo`. User mode
+  installs directly, as today. The same rule applies to systemd and Windows.
   **Owner decision O12 (2026-12-03):** root never installs a staged file that the operator's account can still change.
   Each printed step copies the staged file into a new file that only root can read or write, checks that copy's
   SHA-256 against the digest of the rendered bytes, only then installs it in place (a new file, with the target
@@ -901,6 +902,17 @@ question dialog:
   profiles folder. The owner chose "Yes, turn it off (Recommended)": every dbt invocation gets
   `--no-send-anonymous-usage-stats`, so no run sends usage events to dbt Labs. This holds for every run, HF Jobs
   included.
+- **O18.** `launchctl bootout <domain>/<label>`, the form of the printed root steps, returns before launchd has removed
+  the job: launchd sends SIGTERM and removes the job when its process has ended, up to the job's `ExitTimeOut`. A
+  `bootstrap` in that window fails. (On the Mac the path form `bootout <domain> <plist>`, which the user-mode installs
+  use, waited until the removal: 2.3 s against 15 ms for a job that took 2 s to stop.) At the Mac's re-stage
+  of 2026-12-14 the bootout of the web service started at 21:07:09.763, the bootstrap at 21:07:09.774 failed (launchd:
+  "37: Operation already in progress"; launchctl: "Bootstrap failed: 5: Input/output error"), and launchd removed the
+  service at 21:07:09.921. The root steps stopped there, and the web service stayed down until the owner ran them
+  again. The owner chose "yes, fold it in": the printed root steps and the user-mode installs of the schedule and the
+  service wait until `launchctl print` no longer finds the job, for at most the job's stop time plus 15 seconds, and
+  only then run `bootstrap`; a job that launchd still holds after that stops the steps with launchd's own error
+  (§7).
 
 **Open:** none.
 
@@ -942,7 +954,12 @@ question dialog:
     CLI's `schedule` and `service` commands build their OS managers with the install root; the Task Scheduler entry
     refuses a command without `-P`; systemd's folder doubles `%` and refuses a line break, a NUL, a trailing
     backslash and a relative folder; the wrapper's re-execution keeps `-P`; `doctor` check 9 and the deploy's
-    commands on the install start with `-P`; dbt writes no tracking cookie.
+    commands on the install start with `-P`; dbt writes no tracking cookie;
+  - O18: the printed root steps, in sh and in zsh, and the user-mode installs of the schedule and the service, load
+    the job only after launchd has removed the old one, do not wait on a first install, and stop with launchd's error
+    when the old job is still there after its stop time plus the margin; on macOS the same steps in the user domain,
+    against a job that takes 2 s to stop, fail without the wait line and load the new job with it, and a reinstall
+    of the running web service runs a new wrapper.
 - **OS (CI, markers `macos`/`linux`/`windows`):** `service install/status/uninstall/restart` under a test label, as
   `tests/os/test_schedule_macos.py` does for the schedule; per backend, a kill of the web process (the wrapper
   restarts it), a kill of the wrapper (the OS manager restarts it, and no orphan remains), no restart after a normal

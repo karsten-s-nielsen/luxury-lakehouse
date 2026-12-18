@@ -259,7 +259,8 @@ def test_system_install_never_opens_the_lake(tmp_path: Path, monkeypatch: pytest
 
     monkeypatch.setattr(local.LocalStorage, "__init__", refuse)
     monkeypatch.setattr(roots, "resolve_roots", refuse)
-    LaunchdBackend(command=COMMAND, run=Recorder(), tool=str, home=tmp_path, system_dir=tmp_path / "d").install(
+    gone = Recorder({("launchctl", "print"): (113, "")})  # after the bootout launchd holds no job
+    LaunchdBackend(command=COMMAND, run=gone, tool=str, home=tmp_path, system_dir=tmp_path / "d").install(
         "0 6 * * *", system=True, env=ENV, run_as="ops"
     )
     SystemdBackend(command=COMMAND, run=Recorder(), tool=str, home=tmp_path, system_dir=tmp_path / "s").install(
@@ -301,7 +302,8 @@ def test_install_idempotent(tmp_path: Path) -> None:
     systemd.uninstall()
     assert not (units / f"{TASK_NAME}.timer").exists()
 
-    launchd_run = Recorder({("launchctl", "bootout"): (5, "")})  # nothing loaded yet: bootout fails, install goes on
+    # nothing loaded yet: bootout fails, install goes on; `print` finds no job, so install does not wait
+    launchd_run = Recorder({("launchctl", "bootout"): (5, ""), ("launchctl", "print"): (113, "")})
     launchd = LaunchdBackend(command=COMMAND, run=launchd_run, tool=str, home=tmp_path, uid=501)
     launchd.install("0 6 * * *", system=False, env=ENV)
     launchd.install("0 6 * * *", system=False, env=ENV)
@@ -612,7 +614,7 @@ def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_p
     def run(args: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if list(args)[1:2] == ["bootstrap"]:
             seen.append(folder.is_dir())
-        return subprocess.CompletedProcess(list(args), 0, "", "")
+        return subprocess.CompletedProcess(list(args), 113 if list(args)[1:2] == ["print"] else 0, "", "")
 
     LaunchdBackend(command=WRAPPED, run=run, tool=str, home=tmp_path, uid=501, native_log=True).install(
         WRAP_CRON, system=False, env=ENV
@@ -655,10 +657,12 @@ def test_launchd_status_reads_the_number_of_a_named_exit_code(tmp_path: Path) ->
     """`launchctl print` names a sysexits code: `last exit code = 78: EX_CONFIG`. The status took `78:`, which no reader
     counts as a failure, so `doctor` passed a task that launchd could not start (owner decision O15)."""
     shown = "\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n"
+    LaunchdBackend(command=WRAPPED, run=Recorder({("launchctl", "print"): (113, "")}), tool=str, home=tmp_path).install(
+        WRAP_CRON, system=False, env=ENV
+    )
     launchd = LaunchdBackend(
         command=WRAPPED, run=Recorder({("launchctl", "print"): (0, shown)}), tool=str, home=tmp_path
     )
-    launchd.install(WRAP_CRON, system=False, env=ENV)
     assert launchd.status().last_result == "78"
     assert last_result_text(launchd.status()) == "failed (exit 78)"
 
