@@ -251,7 +251,7 @@ def _ran(world: World, label: str) -> bool:
     return any(line.strip().startswith("runs = ") and line.strip() != "runs = 0" for line in shown.splitlines())
 
 
-RedKind = Literal["root", "account", "group", "loads", "if-accepted", "refused"]
+RedKind = Literal["root", "account", "loads", "if-accepted", "refused"]
 Caller = Literal["sudo", "plain", "root-sudo"]
 
 
@@ -292,7 +292,8 @@ CASES = [
     Case("no UserName", "root", "the key UserName is required", _changed(UserName=_DROP)),
     Case("empty UserName", "if-accepted", "UserName must be", _changed(UserName="")),
     Case("UserName root", "root", "UserName must be", _changed(UserName="root")),
-    Case("UserName another account", "account", "UserName must be", _changed(UserName="nobody")),
+    # no log path: nobody cannot open a file in the runner's Logs folder, and launchd then never starts the job
+    Case("UserName another account", "account", "UserName must be", _changed(UserName="nobody", StandardOutPath=_DROP)),
     Case(
         "UserName as an array",
         "if-accepted",
@@ -303,7 +304,7 @@ CASES = [
     Case("no GroupName", "loads", "the key GroupName is required", _changed(GroupName=_DROP)),
     Case(
         "a foreign GroupName",
-        "group",
+        "loads",  # CI macOS (2026-12-19): launchd loads it but runs the job as the account's group (id -gn: staff)
         "GroupName must be one of the groups",
         lambda w, label: plistlib.dumps(w.document(label, GroupName=w.foreign_group)),
     ),
@@ -434,7 +435,7 @@ def _call(
             list(argv), stdin=subprocess.PIPE, stdout=out, stderr=err, env={**os.environ, **(env or {})}
         )
         assert proc.stdin is not None
-        size = -(-len(data) // chunks)
+        size = max(1, -(-len(data) // chunks))  # `remove` sends no input
         try:
             for start in range(0, len(data), size):
                 proc.stdin.write(data[start : start + size])
@@ -520,12 +521,7 @@ def _check_red(world: World, case: Case, label: str, command: str, code: int, er
     who = world.markers / f"{label}.who"
     _until(who.exists, within=20.0, what=f"the start of {label}")
     user, group = who.read_text(encoding="utf-8").split()
-    if case.red == "root":
-        assert user == "root", user
-    elif case.red == "account":
-        assert user == "nobody", user
-    else:
-        assert group == world.foreign_group, group
+    assert user == ("root" if case.red == "root" else "nobody"), (user, group)
 
 
 def _installed(label: str) -> dict[str, Any]:
