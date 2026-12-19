@@ -21,9 +21,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final, Literal, Protocol
+from typing import Final, Literal, Protocol, runtime_checkable
 
 from lakehouse.credentials import SECRET_REGISTRY
+from lakehouse.schedule.roothelper import RootHelper, SystemApply
 from lakehouse.wrapper.release import SAFE_PATH
 
 __all__ = [
@@ -34,9 +35,11 @@ __all__ = [
     "Backend",
     "CronSpec",
     "Drift",
+    "HelperSchedule",
     "PrivilegedSteps",
     "ScheduleBackend",
     "ScheduleStatus",
+    "StagedSchedule",
     "account_home",
     "backend_for_host",
     "check_env",
@@ -111,6 +114,9 @@ class PrivilegedSteps:
 
 
 class ScheduleBackend(Protocol):
+    """An OS task manager. A system-mode install goes one of two ways: the printed root steps (`StagedSchedule`:
+    systemd, cron, Task Scheduler) or the root helper of macOS (`HelperSchedule`: launchd, owner decision O19)."""
+
     def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None: ...
 
     def uninstall(self) -> None: ...
@@ -121,13 +127,31 @@ class ScheduleBackend(Protocol):
         self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None
     ) -> dict[str, bytes]: ...
 
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift: ...
+
+
+@runtime_checkable
+class StagedSchedule(ScheduleBackend, Protocol):
+    """System mode through printed root steps (local-install spec §7): the files go to the install folder, and an
+    administrator runs the commands."""
+
     def stage_system(
         self, cron: str, *, env: Mapping[str, str], run_as: str | None, folder: Path
     ) -> PrivilegedSteps: ...
 
-    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift: ...
-
     def system_removal(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class HelperSchedule(ScheduleBackend, Protocol):
+    """System mode through the root helper of macOS (local-install spec §7, owner decision O19): no root step waits
+    for the owner."""
+
+    def apply_system(
+        self, cron: str, *, env: Mapping[str, str], run_as: str | None, helper: RootHelper
+    ) -> SystemApply: ...
+
+    def remove_system(self, helper: RootHelper) -> SystemApply: ...
 
 
 def compare_files(

@@ -1110,6 +1110,176 @@ owner's yes. The `doctor` check for a run past its time budget, planned on 2026-
 - [ ] **Step 6 (owner):** `deploy mac-mini` (the owner's yes) and the re-stage of both LaunchDaemons with the printed
   steps; they end without `Bootstrap failed`, launchd's log (`log show`) has each `bootstrap` after the removal of the
   old job, and `doctor` shows no drift.
+  Owner decision O19 (2026-12-18): no paste. The deploy of `965f762b` ran; the three staged files were byte-identical
+  to the installed ones, so the re-stage was not run. Task 28 Step 7 does this step's proof through the root helper.
+
+### Task 28: a root helper loads each LaunchDaemon, and no root step needs the owner at the Mac (owner decision O19)
+
+After the deploy of `965f762b` on 2026-12-18, `schedule install` and `service install` printed nine root steps for
+the owner to paste, although the staged files were byte-identical to the installed ones. The owner rejected the paste
+and any reliance on local access to the Mac, and chose "sudo helper (Recommended)". Spec §7 (O19), §10.2 check 18,
+§16. One branch `feat/v2-root-helper` from `main` at `965f762b`, one commit, each gate on the owner's yes. Read-only
+facts on the Mac (macOS 26.2, 2026-12-18): `plutil -convert xml1` puts each top-level key on a line with one tab and
+each nested key with two or more; `/Library/PrivilegedHelperTools` is `root:wheel` `drwxr-xr-t` under `root:wheel`
+`/Library`; `/private/etc/sudoers.d` exists (`root:wheel`, `0755`, empty); `/etc/sudoers` is readable by root only;
+`sudo -n -l /bin/echo` exits 1 without a rule; `dscl`, `id`, `install`, `shasum`, `visudo` and `launchctl` are in
+`/usr/bin`, `/usr/sbin` and `/bin`. Round 2 facts (as `karsten`, in `/private/tmp`, removed after): `plutil -convert
+json` keeps booleans, integers and arrays and `plutil -convert xml1` turns that JSON back with the same types; `plutil
+-lint` accepts a plist with two `UserName` keys and its JSON keeps the last one; a `date` value fails the JSON
+conversion; `osascript -l JavaScript -` with arguments runs over SSH without a desktop, reads and writes files through
+`Foundation`; `~/Library/Logs/lakehouse/lakehouse-v2-ingestion.native.log` was born 2026-12-05 03:00:02 (the first
+launchd start of that daemon), uid 501, and the code makes only its folder. Round 3 facts (read-only):
+`/private/var/db` is `root:wheel` `0755`; `karsten` is in neither `wheel` nor `daemon`; `/bin/sh` is bash 3.2;
+`/usr/bin/head -c` is BSD `head`.
+
+**Files:**
+- Create: `deploy/macos/lakehouse-launchd` (the helper, POSIX `sh`, with its JavaScript check inside);
+  `deploy/macos/root-helper-setup.sh` (the setup); `src/lakehouse/schedule/roothelper.py`.
+- Modify: `schedule/launchd.py`, `service/launchd.py` (the system-mode apply and removal); `cli.py` (`schedule
+  install`, `schedule uninstall`, `service install`, `service uninstall`: the JSON line; `deploy --root-setup`);
+  `deploy/remote.py` (an interactive SSH run); `ui/pages/schedule.py` and its composition (the Settings page applies
+  the schedule); `ops/doctor.py` (check 18); `.github/workflows/v2-ci.yml` (a `shellcheck -s sh` step on both
+  scripts).
+- Test: new `tests/unit/test_root_helper.py`; new `tests/os/test_root_helper_macos.py` (marker `macos`; it runs only
+  where `sudo -n true` passes, which is the CI macOS runner, and skips elsewhere with that reason);
+  `test_schedule_system_stage.py`, `test_service_render.py`, `test_doctor.py`, the deploy CLI tests, the Settings page
+  tests.
+- Docs: spec §7, §8, §10.2, §14.1, §15 (O19), §16, §17; ADR-021; `deploy.md` (step 4, step 7's count, a section
+  "The root helper (macOS)"); `troubleshooting.md` (check 18, and `schedule.task` and `service.web` on macOS);
+  `TODO.md`; the `v2` version 0.4.0 (a new install part, a new command option and a new `doctor` check) with `uv lock`.
+
+**Interfaces:**
+- `roothelper.py`: `HELPER_PATH: Final = Path("/Library/PrivilegedHelperTools/lakehouse-launchd")`, `SUDOERS_PATH:
+  Final = Path("/etc/sudoers.d/lakehouse-launchd")`, `SETUP_RELPATH: Final = "deploy/macos/root-helper-setup.sh"`,
+  `HELPER_SHA256: Final[str]` (the digest of `deploy/macos/lakehouse-launchd`; a unit test keeps it equal to the file
+  and to the digest in the setup script), `setup_hint(host: str | None) -> str` (`lakehouse deploy <host>
+  --root-setup`, run on the workstation; `<host>` when the install does not know its name).
+- `HELPER_TMP: Final = Path("/private/var/db/lakehouse-launchd")`; `HELPER_CAP: Final = 1048576`.
+- `HelperState = Literal["ok", "missing", "unsafe", "other-digest", "not-allowed", "setenv", "env-keep"]`; `class
+  RootHelper(*, run=subprocess.run, sudo: str = "/usr/bin/sudo", path: Path = HELPER_PATH)` with `state(account: str) ->
+  HelperState` (the file and folder checks of check 18, `HELPER_TMP` `root:wheel` `0700`, the digest, then `sudo -n -l
+  <helper>`: allowed, no `SETENV`, `!env_keep` listed), `install(label: str, plist: bytes, cron: str | None) ->
+  subprocess.CompletedProcess[str]` and `remove(label: str) -> CompletedProcess[str]` (each `sudo -n <helper> ...` as an
+  argument list, the plist on standard input).
+- `SystemApply` (frozen dataclass): `state: Literal["current", "applied", "stale"]`, `detail: str`, `setup: str | None`.
+  `LaunchdBackend.apply_system(cron, *, env, run_as, helper: RootHelper) -> SystemApply` and
+  `LaunchdService.apply_system(*, env, run_as, helper) -> SystemApply`: `current` when the drift check is `current` and
+  `launchctl print system/<label>` exits 0 (no helper call); else `stale` with the reason when the rendered plist is
+  above `HELPER_CAP` (no helper call); else, with the helper `ok`, `install` and `applied` (exit 0) or `stale` with
+  launchd's error line (or the helper's exit-64 or exit-75 line); else `stale` with `setup`. `remove_system(helper) ->
+  SystemApply` replaces `system_removal` on macOS.
+- The JSON line of `schedule install` and `service install` on macOS system mode: `"root": "current" | "applied" |
+  "stale"`, `"detail"`, and `"setup"` when the helper is not `ok`; no `"commands"` key. systemd and Windows keep
+  `"staged"` and `"commands"`.
+- `doctor` check 18 id `root.helper`: `skip` with the reason off macOS system mode; `ok`; else `fail` with
+  `setup_hint(...)`.
+- `lakehouse deploy <host> --root-setup [--commit <rev>]` (a local host whose manifest says macOS system mode): resolves
+  the commit on the workstation (default `HEAD`, as `deploy`), never reads the host's `BUILD.json`, prints the commit,
+  reads `v2/deploy/macos/root-helper-setup.sh` at that commit from the workstation's git (`git show <commit>:<path>`),
+  computes its SHA-256, and runs through `SshRemote.interactive(argv) -> int` (`ssh -t <target> <one quoted command>`,
+  the workstation's terminal on stdin, stdout and stderr) the command `/usr/bin/sudo /bin/sh -c '<make a root-only
+  folder with mktemp -d; copy <install root>/current/<setup path> into it with /bin/cat; check the copy with
+  /usr/bin/shasum -a 256 -c against the digest; run the copy with /bin/sh; remove the folder>'`; when the check fails,
+  the message says that the host's release holds another setup script and to deploy that commit first. It refuses a host
+  that is not local or not macOS system mode, a commit that the workstation's git does not hold, and a run without a
+  terminal (stdin is not a TTY). It returns the remote exit code and prints the setup's JSON line.
+- The helper (`lakehouse-launchd`): `install <label> [<cron text>]` (plist on standard input) and `remove <label>`; any
+  other argument list exits 64. It sets `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and `umask 077`, names each tool by its
+  absolute path, and reads no environment variable except `SUDO_USER` and `SUDO_UID`. Its order: the caller checks
+  (root, `SUDO_USER` not root, `SUDO_UID` = `id -u "$SUDO_USER"`); the label and cron checks; the check of `HELPER_TMP`
+  (owner root, `0700`, not a symlink) and `mktemp -d "$HELPER_TMP/run.XXXXXX"`; `/usr/bin/head -c 1048577` of standard
+  input into the folder (it reads to end of input) and a refusal above 1048576 bytes; `plutil -lint -s`; `plutil
+  -convert json`; the JavaScript check (`/usr/bin/osascript -l JavaScript - <json in> <json out> <label> <SUDO_USER>
+  <home> <groups>`, the program from a here-document in the helper), which applies spec §7's key and value table and
+  writes the checked document; `plutil -convert xml1` of that document; the symlink check of the log folder and files;
+  then `trap '' HUP INT TERM`, `launchctl bootout`, the wait (at most `ExitTimeOut` plus 15 s), a last `launchctl print
+  system/<label>` that exits `75` with `launchd still holds <label> after <n> s; nothing changed` when it finds the job,
+  `install -m 0644 -o root -g wheel` into `/Library/LaunchDaemons/`, the `.cron` file and `launchctl bootstrap system`;
+  `remove` sets the same `trap ''` before its `bootout`, and the same last `print` comes before its deletes. The home
+  comes from `dscl . -read /Users/<account> NFSHomeDirectory`, the groups from `id -Gn <account>`. Every child runs as
+  `/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root TMPDIR=<its run folder> LANG=C <tool> ...`; the
+  `mktemp -d` that makes the run folder runs with `TMPDIR=$HELPER_TMP`. Its first lines set and export `LC_ALL=C`; every
+  pattern is an explicit character list, never a range; a `trap` on `EXIT` removes the run folder, and a `trap` on
+  `HUP`, `INT` and `TERM` removes it and exits `129`, `130` or `143` (in `sh` a handler that does not exit lets the
+  script go on).
+- The setup script: refuses without root or without `SUDO_USER` (or with `SUDO_USER` root); stops with the reason when
+  `/etc/sudoers` has no `#includedir` or `@includedir` line for `/private/etc/sudoers.d` (it never edits
+  `/etc/sudoers`); makes `HELPER_TMP` (`root:wheel`, `0700`) or checks it; copies the helper from its own release
+  (`$(dirname "$0")` is the root-only copy's folder, so the workstation's command passes the release folder as `$1`)
+  into a root-only file, checks its SHA-256 against the digest in the script, installs it with `install -m 0755 -o root
+  -g wheel`, writes the sudoers line `<SUDO_USER> ALL=(root) NOPASSWD: NOSETENV: <helper path>` and the line
+  `Defaults!<helper path> !env_keep` to a root-only file, runs `visudo -cf` on it, installs it with mode `0440`, and
+  prints `{"setup": "ok", "helper": "<path>", "sudoers": "<path>", "account": "<SUDO_USER>"}`. Run again, it replaces
+  both.
+
+- [ ] **Step 1: RED.** Unit tests with a fake `run` and fake files: `apply_system` is `current` with no helper call when
+  the drift check and launchd agree; it calls `install` with the rendered plist bytes and the cron text when one key
+  differs or launchd has no job; `stale` with `setup` and no `install` for each helper state other than `ok`; `stale`
+  with launchd's line when the helper exits 5 and with the helper's line when it exits 64 or 75; `stale` with the reason
+  and no helper call for a rendered plist above `HELPER_CAP` (the cron `0-24 0-9 * * 1-2`, 500 intervals, is below it);
+  the CLI's JSON line for each state, and no `commands` on macOS; the Settings page applies a saved cron and shows
+  `applied`, launchd's error, or the setup hint; `doctor` check 18 passes once and fails once for each broken condition
+  (missing, wrong owner, a group- or other-writable file or folder, another digest, `sudo -n -l` refused, `SETENV`
+  listed, `!env_keep` not listed, `HELPER_TMP` missing or open); `deploy --root-setup` builds the exact remote command
+  from the digest of the setup script at the workstation's commit, prints the commit, reads no `BUILD.json`, and refuses
+  a non-macOS or non-local host, a commit that git lacks, and no TTY; `HELPER_SHA256` equals the helper file's digest
+  and the digest in the setup script; both scripts are LF-only and start with `#!/bin/sh`; the helper's text names no
+  environment variable other than `SUDO_USER`, `SUDO_UID`, `PATH` (set, not read) and its own locals, and no subcommand
+  other than `install` and `remove`, each tool call in it runs under `/usr/bin/env -i`, `LC_ALL=C` is set and exported
+  before the first pattern, no pattern holds a range such as `a-z`, and each signal trap ends with its `exit`, and the
+  `install` into `/Library/LaunchDaemons/` and each delete there come after the `trap ''`, the wait and a last
+  `launchctl print` whose success exits `75` (a static scan). Expected: the import of `schedule.roothelper` fails; the
+  changed CLI and page tests fail on the missing `root` key.
+- [ ] **Step 2: Implement** to the interfaces, the helper and the setup script included. Expected: the unit tests pass;
+  ruff, format, import-linter and pyright for Windows, Linux and Darwin are clean; `sh -n` passes on both scripts, and
+  `shellcheck -s sh` passes on them (on the workstation through `uv run --with shellcheck-py`, and as the new CI step).
+- [ ] **Step 3: the OS test, RED then GREEN in one CI run.** `test_root_helper_macos.py` on the CI macOS runner, which
+  is thrown away after the job. Its fixture runs the shipped setup script with `sudo`, checks that the installed
+  helper's digest is `HELPER_SHA256`, asserts that `sudo -n -l` lists the helper without `SETENV` and with its
+  `!env_keep` default (check 18 relies on that listing; if sudo does not print it, the task stops and the plan amends
+  check 18 before Step 4), and removes the helper, the sudoers file and every test LaunchDaemon at the end.
+  - The premise (spec §7): a test LaunchDaemon that runs as the runner's account, with its log path a symlink to a
+    root-owned target in a root-only folder, and another with its log folder a symlink to a root-only folder, start;
+    each target stays uncreated and unwritten, and an existing target keeps its owner and bytes. If a target is
+    written, the task stops here and the owner decides (spec §7).
+  - The cases of spec §16, each run twice. The RED: a stand-in helper that the test writes into its own temporary
+    folder (never a file of the release, never a switch of the shipped helper), which installs and loads its standard
+    input without checks; each case whose plist launchd accepts loads its job (for `UserName` absent or root, the
+    job's marker file belongs to root). The GREEN: the shipped helper, through the real sudoers line; each case exits
+    64 with one line that names its check, `/Library/LaunchDaemons` is unchanged and `launchctl print` finds no job.
+  - The good path through the shipped helper: install, reload with the O18 wait, the installed plist equal in keys
+    and values to the input, and `remove`; a valid plist written in three writes with pauses installs whole; an input
+    over 1 MiB written in several writes is refused with the size line.
+  - The environment: a call through `sudo` with `TMPDIR` and `HOME` set to folders of the runner's account leaves
+    them empty, and the helper's run folder is under `HELPER_TMP`; a call with `LC_ALL` and `LANG` set to
+    `en_US.UTF-8` and an upper-case letter in the label is refused (exit 64, the label line).
+  - The daemon context: a test LaunchDaemon that runs as the runner's account calls the shipped helper to install and
+    remove another test job (as the web service does for the Settings page), and records exit 0 for both.
+  Expected: the premise holds; each RED case loads; each GREEN case refuses; the good path, the environment and the
+  daemon context pass; nothing is left, and `HELPER_TMP` is empty after each call, a refused one included; a helper
+  that gets `TERM` while it reads its input exits `143` within 10 s after the test closes its input (`sh` runs a trap
+  only after the foreground child returns), changes nothing and leaves `HELPER_TMP` empty; a helper that gets `TERM`
+  during its O18 wait (a test job whose program ignores `TERM` for 5 s and has `ExitTimeOut` 10) exits 0 with the new
+  plist installed and the job loaded; a helper that the test kills with `KILL` (as root) during that wait leaves the
+  old plist and `.cron` unchanged and `launchctl print` finding no job; a reload whose old job has `ExitTimeOut` 60
+  and ignores `TERM`, with a new plist whose `ExitTimeOut` is 1, exits `75` with its line after about 16 s and leaves
+  the old plist and `.cron` unchanged (the test then waits until launchd has removed the old job and cleans up).
+- [ ] **Step 4: GREEN on the Mac.** The full Mac tier (the new OS test skips there: no `sudo -n`). Expected: all pass.
+- [ ] **Step 5:** the docs above, the version and `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 6 (owner's yes, each):** the commit, the push, the pull request, the merge after green CI; then `deploy
+  mac-mini` (the owner's yes).
+- [ ] **Step 7 (owner, once):** on the workstation, `uv run lakehouse deploy mac-mini --root-setup --commit <the merge
+  commit>` from `v2/`, then the Mac password at the `sudo` prompt. It prints the setup's JSON line. This is the only
+  owner step of the task.
+- [ ] **Step 8 (session, with the owner's yes at that time for the two reloads):** on the Mac, `doctor` check 18 `ok`;
+  `schedule install` and `service install` report `current` with no root step; the helper reloads the web service
+  and the schedule from their installed files (`sudo -n <helper> install <label> [<the installed .cron text>] <
+  /Library/LaunchDaemons/<label>.plist`), so no setting changes and nothing needs a restore; the web service is
+  down for a few seconds; launchd's log (`log show`) has each `bootstrap` after the removal of the old job (this closes
+  Task 26 Step 6); a plist with no `UserName` and one with `UserName` root are refused with exit 64 and nothing
+  changed; a test LaunchDaemon `lakehouse-v2-test-helper` that runs as `karsten` calls the helper to install and
+  remove `lakehouse-v2-test-probe` (the web service's context, `osascript` included), and the helper then removes
+  the test daemon; `doctor` has no failed check. Expected: all hold; the ledger records each.
 
 ---
 
@@ -1147,3 +1317,87 @@ agree: B's LI-P03 is A's C-30, and B's C45 is A's C-29.
 | B LI-P03 / A C-30 — Task 0 sources `env.sh`, the secrets file | Task 0 Step 1 finds `uv` by a read-only search and `git` at `/usr/bin/git`, with no session process that sources `env.sh`; when the search does not find exactly one `uv`, the owner gives the path. |
 | B C45 / A C-29 — how `init` over SSH gets the tool paths | `init --tool uv=<path> --tool git=<path>` (Task 8, with tests); Task 20 Step 3 passes Task 0's paths. |
 | A C-28 — `git archive -- v2` unpacks to `releases/<x>/v2/` | Task 0 Step 2 and Task 12 strip the `v2/` prefix; a Task 12 test checks the release folder's top. |
+
+### Task 28 (O19), round 1
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-A.md` (REQUEST CHANGES: 1 BLOCKING, 3 SHOULD
+FIX, 7 CONSIDER) and `...-spec-plan-B.md` (REQUEST CHANGES: 2 BLOCKING, 2 SHOULD FIX, 3 CONSIDER). They agree on the
+substance: A's O19-PLAN-01 is B's T28-TEST-02 (a) and (b); A's O19-SPEC-02 is B's T28-SEC-01; A's O19-PLAN-03 is B's
+T28-TEST-02 (d); A's O19-PLAN-04 is B's T28-TEST-04; A's O19-SPEC-08 is B's T28-SEC-03. They disagree on none.
+
+| Finding | Answer |
+|---|---|
+| A O19-PLAN-01 / B T28-TEST-02 (a, b) — no case for a plist without `UserName`, an empty one, or another account; launchd runs a daemon without `UserName` as root | Spec §7: `UserName` and `GroupName` are required, `UserName` equal to `SUDO_USER`, absent or empty refused, with the reason. Spec §16 and Step 3: cases for no `UserName`, an empty one, root, another existing account, an array, and two keys with the last one root; the RED shows each load (as root where it applies). |
+| B T28-TEST-02 (c) — one key case passes a denylist | Cases for an unknown key, `Sockets`, `MachServices`, a non-letter key and `KeepAlive.PathState`. |
+| A O19-PLAN-03 / B T28-TEST-02 (d) — no case for the 64 KiB cap, `plutil -lint`, `..`, a non-letter key, a wrong type, an extra argument | One case each (spec §16, Step 3), plus `ExitTimeOut` 0 and a real number, a `date` value, `ProcessType` `Interactive`, no `GroupName`, a symlinked log folder, and `SUDO_USER` root. |
+| A O19-SPEC-02 / B T28-SEC-01 — the argument rests on who opens the log files; a symlink can appear after the check | Spec §7 states the premise with its evidence (the native file born at the first launchd start of the daemon, uid 501; the code makes only the folder; the O15 `xpcproxy` deny). Step 3 proves it on the runner with a symlinked file and a symlinked folder to root-owned targets; a write stops the task for the owner. The helper also refuses a symlink at install time, as a second line only. |
+| A O19-PLAN-04 / B T28-TEST-04 — the mechanism of the RED | Step 3: a stand-in helper that the test writes into its own temporary folder, in the same CI run (no extra push); the GREEN checks that the installed helper's digest is `HELPER_SHA256`. Step 1: a static scan proves that the shipped helper reads no other environment variable and has no other subcommand. |
+| A O19-SPEC-08 / B T28-SEC-03 — the setup's trust root is in the account-writable release | `lakehouse deploy <host> --root-setup` on the workstation: it takes the setup script's digest from the workstation's git at the host's commit and has root check a root-only copy against it before it runs; the helper's digest is inside that script. The residuals that stay (an admin account; the owner runs a script as root) are named in §7 and ADR-021. |
+| B T28-SEC-05 — `SUDO_USER` relies on `env_reset` | The sudoers line carries `NOSETENV`; the helper also checks `SUDO_UID` against `id -u "$SUDO_USER"`; check 18 fails when `sudo -n -l` lists `SETENV`. |
+| B T28-OPS-06 — Step 8 changes production without a stated go or restore | Step 8 needs the owner's yes at that time; it reloads both daemons from their installed files, so no setting changes and nothing needs a restore. |
+| B T28-SPEC-07 — `current` does not prove what launchd loaded | Spec §7 states the limit and why it holds: only root writes `/Library/LaunchDaemons`, and the helper always reloads after it writes. |
+| A O19-SPEC-05 — how values are read; the installed file is the checked file; a duplicate key | The helper parses the plist (`plutil` to JSON, a JavaScript check) and installs a new plist written from the checked values only. On the Mac, `plutil -lint` accepts two `UserName` keys and its JSON keeps the last; a case covers it. |
+| A O19-SPEC-06 — the line-regex key scan | Gone: the JSON is parsed. |
+| A O19-SPEC-07 — nested keys (`KeepAlive.PathState`) and `ProcessType` | Spec §7's table checks nested values: `KeepAlive` exactly `{SuccessfulExit = false}`, `SoftResourceLimits` exactly `{NumberOfFiles}`, `StartCalendarInterval` entries, `ProcessType` `Background` or `Standard`. |
+| A O19-PLAN-09 — `shellcheck` only "when present" | A required `shellcheck -s sh` step in `v2-ci.yml`; on the workstation through `uv run --with shellcheck-py`. |
+| A O19-SPEC-10 — "Drift is visible" still names commands on macOS | Amended: on macOS `doctor` names `schedule install` or `service install`, or the setup command. |
+| A O19-SPEC-11 — the web service calls the helper | Named in §7 ("The root helper" and the security bullet). |
+
+### Task 28 (O19), round 2
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-r2-A.md` (REQUEST CHANGES: every round-1
+finding resolved, no regression; 2 new SHOULD FIX, 1 CONSIDER, 1 outside-the-round note) and `...-r2-B.md` (REQUEST
+CHANGES, wording only: all 7 round-1 findings resolved; 1 SHOULD FIX, 2 CONSIDER). They agree: A's O19-SPEC-14 is B's
+T28-SEC-08 and T28-SEC-09. They disagree on none.
+
+| Finding | Answer |
+|---|---|
+| A O19-PLAN-12 — `dd bs=65537 count=1` does one read on a pipe; split input is cut, large input passes the size check | The helper reads with `/usr/bin/head -c 1048577`, which reads to end of input. Step 3: a valid plist in three writes with pauses installs whole; an input over the cap in several writes is refused with the size line. |
+| A outside the round — the 64 KiB cap is below the renderer (`0-24 0-9 * * 1-2`: 500 intervals, 77,041 bytes) | The cap is 1 MiB (`HELPER_CAP`). `apply_system` refuses a rendered plist above it with the reason before any helper call (unit test). |
+| A O19-SPEC-13 — root children inherit sudo's kept variables; a kept `TMPDIR` puts the root-only folder under the account | The sudoers file holds `Defaults!<helper> !env_keep`; the helper runs each child under `/usr/bin/env -i` with `PATH`, `HOME=/var/root`, its own `TMPDIR` and `LANG=C`; its run folders live under `/private/var/db/lakehouse-launchd` (`root:wheel`, `0700`, made by the setup, checked before each use). Step 1 scans the helper for the `env -i` form; Step 3 calls it with `TMPDIR` and `HOME` set to the account's folders; check 18 checks the default and the folder. |
+| B T28-SEC-08 / A O19-SPEC-14 — `ssh -t` runs through the account's login shell (`~/.zshenv`); "the account cannot change what root runs" is too strong | Spec §7 and ADR-021: the digest protects the release files only; the account's shell startup files are named in the admin-account residual (it could change the command or fake the prompt). |
+| B T28-SEC-09 / A O19-SPEC-14 — `BUILD.json` lets the account pick an older commit | `--root-setup` takes the commit on the workstation (`--commit`, default `HEAD`), prints it, and never reads `BUILD.json`; a host whose release holds another setup script fails the check and is told to deploy that commit first. Step 7 names the merge commit. |
+| B T28-TEST-10 — no proof of the helper from a daemon context | Step 3: a test LaunchDaemon that runs as the runner's account calls the helper (install and remove of another test job). Step 8: the same on the Mac with `lakehouse-v2-test-helper` and `lakehouse-v2-test-probe`, removed after. |
+
+### Task 28 (O19), round 3
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-r3-A.md` (REQUEST CHANGES: O19-PLAN-12,
+SPEC-13, SPEC-14 and the cap note resolved, no regression; 1 new SHOULD FIX, 1 CONSIDER, 1 could-not-verify) and
+`...-r3-B.md` (APPROVE: SEC-08, SEC-09 and TEST-10 resolved, no new finding). They do not disagree: B's approval
+predates A's new finding, which B did not judge.
+
+| Finding | Answer |
+|---|---|
+| A O19-SPEC-15 — sudo still passes its `env_check` variables (`LANG`, `LC_*`, ...) to the helper's own shell; with a UTF-8 locale `[a-z]` matches `B` | Spec §7: the helper's first lines set and export `LC_ALL=C`, every pattern is an explicit character list, and the claim is now "no variable of the caller changes a check or reaches a child". Step 1's static scan checks both; Step 3 refuses an upper-case label under `LC_ALL=en_US.UTF-8` and `LANG=en_US.UTF-8`. |
+| A O19-PLAN-16 — (a) the run folder on every exit; (b) the `mktemp` of the run folder | (a) A `trap` on `EXIT`, `HUP`, `INT` and `TERM` removes it; Step 3 asserts that `HELPER_TMP` is empty after each call, a refused one included. (b) That `mktemp -d` runs with `TMPDIR=$HELPER_TMP`. |
+| A could not verify — `sudo -n -l` printing the command-specific `!env_keep` | Step 3's fixture asserts it on the runner; if sudo does not print it, the task stops and the plan amends check 18 before Step 4. |
+
+### Task 28 (O19), round 4
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-r4-A.md` (APPROVE: O19-SPEC-15 and
+O19-PLAN-16 resolved, no regression; 1 CONSIDER) and `...-r4-B.md` (APPROVE: the delta breaks nothing, no new finding).
+
+| Finding | Answer |
+|---|---|
+| A O19-PLAN-17 (a) — in `/bin/sh` a trap handler for `INT`, `HUP` or `TERM` runs and then the script goes on | Spec §7 and the plan: the `EXIT` trap removes the run folder; the `HUP`, `INT` and `TERM` traps remove it and exit `129`, `130` or `143`. Step 1's static scan checks that each signal trap ends with its `exit`; Step 3: a helper that gets `TERM` while it reads its input exits `143`, changes nothing and leaves `HELPER_TMP` empty. |
+| A O19-PLAN-17 (b) — ADR-021 "sudo keeps none" says less than the spec | ADR-021 now says that sudo keeps no `env_keep` variable and passes only its `env_check` list (such as `LANG` and `LC_*`) to the helper's shell, which the helper neutralizes with `LC_ALL=C` first. |
+
+### Task 28 (O19), round 5
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-r5-A.md` (APPROVE: O19-PLAN-17 (a) and (b)
+resolved, the delta breaks nothing; 1 CONSIDER) and `...-r5-B.md` (APPROVE: the delta breaks nothing; 1 CONSIDER).
+
+| Finding | Answer |
+|---|---|
+| B T28-SPEC-11 — a signal between the install of the plist and the reload leaves the new file with the old job; the drift check reads `current` | The helper writes the files only after `bootout` and the O18 wait, then runs `bootstrap`; from `bootout` to `bootstrap` (and in `remove`) it ignores `HUP`, `INT` and `TERM` (`trap ''`; the `EXIT` trap stays), and the account cannot send a root process `KILL`. A helper stopped in that window leaves no loaded job, which reads `stale`. Spec §7 (the limit, the steps) and §16; Step 1's static scan checks the order; Step 3: `TERM` during the wait finishes the reload; `KILL` (as root) during the wait leaves the old files and no job. |
+| A O19-PLAN-18 — `sh` runs a trap only after the foreground child returns, so the `TERM`-while-reading case exits only when the test closes the input | Spec §16 and Step 3 state it: the case closes the input and expects exit `143` within 10 s after that. |
+
+### Task 28 (O19), round 6
+
+Reports: `D:\Development\_reviews\2026-12-18-v2-root-helper-spec-plan-r6-A.md` (REQUEST CHANGES: O19-PLAN-18
+resolved; 1 new SHOULD FIX) and `...-r6-B.md` (APPROVE: T28-SPEC-11 resolved, no new finding). They do not disagree:
+B's approval predates A's new finding.
+
+| Finding | Answer |
+|---|---|
+| A O19-SPEC-19 — on O18's timeout path the r6 order installs the new files under the still-loaded old job, and the drift check reads `current` | After the wait the helper runs a last `launchctl print system/<label>`; when it finds the job, the helper exits `75` with `launchd still holds <label> after <n> s; nothing changed`, installs nothing and runs no `bootstrap`; `remove` deletes nothing on the same path. The caller reports `stale` with that line. Spec §7 (the limit, the steps), the O18 note in §15, §16 and ADR-021 now match on every path. Step 1: the static scan checks that the install and each delete come after that last `print`; `apply_system` maps exit `75` to `stale` with the helper's line. Step 3: an old job with `ExitTimeOut` 60 that ignores `TERM`, reloaded with `ExitTimeOut` 1, exits `75` after about 16 s and leaves the old files. |

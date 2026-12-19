@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from defusedxml import ElementTree
+from helperkit import HelperWorld, launchctl
 
 from lakehouse.limits import OPEN_FILES_TARGET
 from lakehouse.schedule.base import (
@@ -607,7 +608,7 @@ def test_launchd_renders_the_side_file_and_the_native_log_keys(tmp_path: Path) -
 
 def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_path: Path) -> None:
     """launchd creates the native file but not its folder. The install makes the folder as the run-as account: in user
-    mode before `bootstrap`, in system mode at the staging, which the operator runs (owner decision O15)."""
+    mode before `bootstrap`, in system mode before it calls the root helper (owner decisions O15, O19)."""
     folder = _native(tmp_path).parent
     seen: list[bool] = []
 
@@ -622,35 +623,52 @@ def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_p
     assert seen == [True]
     homes = tmp_path / "homes"
     (homes / "ops").mkdir(parents=True)
-    staged = LaunchdBackend(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+    world = HelperWorld()
+    made: list[bool] = []
+    helper_run = world.run
+
+    def helper_sees(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        made.append(_native(homes / "ops").parent.is_dir())
+        return helper_run(argv, **kwargs)
+
+    world.run = helper_sees  # type: ignore[method-assign]
+    system = LaunchdBackend(
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=lambda user: homes / user,
+        system_dir=tmp_path / "d",
     )
-    staged.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert _native(homes / "ops").parent.is_dir()
+    assert system.apply_system(WRAP_CRON, env=ENV, run_as="ops", helper=world.helper()).state == "applied"
+    assert made[-1] is True and world.runs()[0][0][3] == "install"
 
 
-def test_a_native_log_folder_that_the_staging_cannot_make_stops_with_the_account(tmp_path: Path) -> None:
-    """A home that does not exist, or a file where the folder must be: the staging stops and names the account that must
-    make the folder, before any file is staged (owner decision O15)."""
-    homes = tmp_path / "homes"
+def test_a_native_log_folder_that_the_install_cannot_make_stops_with_the_account(tmp_path: Path) -> None:
+    """A home that does not exist, or a file where the folder must be: the system-mode install stops and names the
+    account that must make the folder, before it calls the root helper (owner decisions O15, O19)."""
+    homes, world = tmp_path / "homes", HelperWorld()
 
-    def stage(user: str) -> None:
+    def apply(user: str) -> None:
         backend = LaunchdBackend(
             command=WRAPPED,
+            run=launchctl(loaded=False),
+            tool=str,
             home=tmp_path,
             native_log=True,
             home_of=lambda name: homes / name,
             system_dir=tmp_path / "d",
         )
-        backend.stage_system(WRAP_CRON, env=ENV, run_as=user, folder=tmp_path / "staged")
+        backend.apply_system(WRAP_CRON, env=ENV, run_as=user, helper=world.helper())
 
     with pytest.raises(ValueError, match=r"home folder .* of the run-as account 'ghost' does not exist"):
-        stage("ghost")
+        apply("ghost")
     (homes / "ops" / "Library").mkdir(parents=True)
     (homes / "ops" / "Library" / "Logs").write_text("a file where the folder must be", encoding="utf-8")
     with pytest.raises(ValueError, match=r"make it as ops"):
-        stage("ops")
-    assert not (tmp_path / "staged").exists()
+        apply("ops")
+    assert world.runs() == []
 
 
 def test_launchd_status_reads_the_number_of_a_named_exit_code(tmp_path: Path) -> None:
@@ -691,15 +709,22 @@ def test_account_home_is_an_error_on_windows() -> None:
 
 
 def test_the_native_log_folder_is_never_made_as_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A staging run with `sudo` would make a root-owned folder in the run-as account's home, and launchd's file there
-    would fail again with exit 78 (review A29). The install refuses before it makes the folder or stages a file: it
-    prints its root steps and runs as the operator (spec §7)."""
+    """An install run with `sudo` would make a root-owned folder in the run-as account's home, and launchd's file there
+    would fail again with exit 78 (review A29). The install refuses before it makes the folder or calls the root helper:
+    it runs as the operator, and the helper does the root steps (spec §7, O19)."""
     homes = tmp_path / "homes"
     (homes / "ops").mkdir(parents=True)
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    world = HelperWorld()
     backend = LaunchdBackend(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=lambda user: homes / user,
+        system_dir=tmp_path / "d",
     )
     with pytest.raises(ValueError, match="not as root"):
-        backend.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert not (homes / "ops" / "Library").exists() and not (tmp_path / "staged").exists()
+        backend.apply_system(WRAP_CRON, env=ENV, run_as="ops", helper=world.helper())
+    assert not (homes / "ops" / "Library").exists() and world.runs() == []

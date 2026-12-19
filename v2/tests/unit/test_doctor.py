@@ -1,5 +1,5 @@
-"""`lakehouse doctor` (local-install spec §10.1, §10.2; plan Task 10): each of the 17 checks gives `ok` on a fixture
-install, and `warn` or `fail` with its exact fix when the install is broken the way the check is about.
+"""`lakehouse doctor` (local-install spec §10.1, §10.2; plan Tasks 10, 28): each of the 18 checks gives `ok` on a
+fixture install, and `warn` or `fail` with its exact fix when the install is broken the way the check is about.
 
 The breaks these catch: a check that cannot fail (each `..._fails_with_its_fix` test, and each test of a further
 condition of a check, watches it fail), a fix text that leaves the operator guessing, a doctor that prints a secret,
@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from clikit import Cli, refused_commands
 from credkit import write_credentials
+from helperkit import BROKEN, HelperWorld
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 
@@ -45,6 +46,7 @@ from lakehouse.ops.doctor import (
 from lakehouse.runs.failures import FailureRecord, write_failure_record
 from lakehouse.runs.run import new_run_id, run_ingestion
 from lakehouse.schedule.base import Backend, Drift, ScheduleStatus
+from lakehouse.schedule.roothelper import STATE_TEXT, HelperState, setup_hint
 from lakehouse.service.base import ServiceStatus, hold_path
 from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
 from lakehouse.storage.base import Storage
@@ -123,6 +125,7 @@ class _Install:
     env: dict[str, str]
     schedule: _Schedule = field(default_factory=_Schedule)
     service: _Service = field(default_factory=_Service)
+    helper: HelperWorld = field(default_factory=HelperWorld)  # the root helper of macOS, set up (check 18, O19)
     child: ChildResult = field(default_factory=lambda: ChildResult(0, "preflight ok"))
     children: list[tuple[list[str], dict[str, str], Path | None]] = field(
         default_factory=list[tuple[list[str], dict[str, str], Path | None]]
@@ -171,6 +174,7 @@ class _Install:
             open_files=lambda: self.open_files,
             free_bytes=lambda path: self.free,
             platform="darwin",
+            root_helper=self.helper.helper,
         )
 
     def check(self, check_id: str) -> CheckResult:
@@ -666,6 +670,31 @@ def test_service_hold_fails_with_its_fix(install: _Install) -> None:
     three_hours_ago = (CLOCK - timedelta(hours=3)).timestamp()
     os.utime(hold, (three_hours_ago, three_hours_ago))
     _bad(install.check("service.hold"), str(hold))
+
+
+# 18. root.helper
+
+
+def test_root_helper_ok(install: _Install) -> None:
+    result = install.check("root.helper")
+    assert result.result == "ok" and "lakehouse-launchd" in result.detail
+
+
+@pytest.mark.parametrize(("case", "breaks", "state"), BROKEN, ids=[case for case, _, _ in BROKEN])
+def test_root_helper_fails_with_the_setup_command(
+    install: _Install, case: str, breaks: Callable[[HelperWorld], None], state: HelperState
+) -> None:
+    breaks(install.helper)
+    result = install.check("root.helper")
+    _bad(result, setup_hint(None))
+    assert STATE_TEXT[state] in result.detail
+
+
+def test_root_helper_skips_off_macos_and_in_user_mode(install: _Install) -> None:
+    linux = run_check("root.helper", replace(install.context(), platform="linux"))
+    user = install.manifest.model_copy(update={"mode": "user", "run_as": None})
+    user_mode = run_check("root.helper", replace(install.context(), manifest=user))
+    assert (linux.result, user_mode.result) == ("skip", "skip") and install.helper.calls == []
 
 
 # the whole run, the output forms, the exit code

@@ -17,6 +17,9 @@ launchd create it on the external `Development` disk (decision 3). Amended 2026-
 every Python command of a task, the web service and their children runs with `-P`, each OS manager starts them in the
 install root, and dbt runs without its anonymous usage tracking (decision 3). Amended 2026-12-14 by owner decision
 O18: on macOS each reload of a job waits until launchd has removed the old one before `bootstrap` (decision 3).
+Amended 2026-12-18 by owner decision O19: on macOS a root-owned helper, which one sudoers line allows without a
+password, checks and loads each LaunchDaemon, so no root step needs the owner at the Mac; an install whose files are
+current runs no root step (decision 1).
 
 ## Context
 
@@ -49,6 +52,31 @@ O18: on macOS each reload of a job waits until launchd has removed the old one b
      already in progress"), as at the Mac's re-stage of 2026-12-14. The root steps and the user-mode installs wait until
      `launchctl print` no longer finds the job, for at most its `ExitTimeOut` plus 15 seconds; after that `bootstrap`
      runs and fails with launchd's own error, so no install waits without end.
+   - **A root helper on macOS, not printed steps (O19):** the printed steps needed the owner at the Mac for each
+     install, and printed them even when nothing had changed. Now an install whose files are current runs no root step,
+     and any other macOS root step is `sudo -n /Library/PrivilegedHelperTools/lakehouse-launchd`, which one sudoers line
+     allows for the run-as account without a password and without `SETENV`. The helper is a root-owned `sh` script. It
+     reads the plist from its standard input into a root-only folder, parses it (`plutil` to JSON, a JavaScript check
+     through `osascript`), checks every key and value against what the renderers write (`UserName` present and equal to
+     the calling account, no key such as `Sockets` or `KeepAlive.PathState`, log paths in the account's
+     `Logs/lakehouse`), and writes a new plist from the checked values only, so a duplicate key cannot give launchd
+     another value. Then, ignoring `HUP`, `INT` and `TERM`, it boots the old job out, waits (O18), and installs and
+     loads the new plist only when launchd no longer holds the job; when the wait ends with the job still held, it
+     changes nothing and exits `75`. So a stopped or timed-out helper never leaves a new file under an old job. With the
+     premise that launchd opens the log files as the job's user (evidence on the Mac, proved by a symlink test on the CI
+     runner), the sudoers line gives the account one power it lacks: its own job starts at boot without a login. No
+     variable of the caller changes a check or reaches a tool: sudo keeps no `env_keep` variable (`!env_keep`,
+     `NOSETENV`) and passes the helper's shell only its `env_check` list (such as `LANG` and `LC_*`), the helper sets
+     `LC_ALL=C` first and matches only explicit character lists, and it runs each tool under `env -i` with a run folder
+     that only root can read. The owner sets the helper up once from the workstation (`lakehouse deploy <host>
+     --root-setup`, then the Mac password); the workstation checks the release's setup script by its digest at the
+     workstation's own commit, so a changed release file stops the setup. That check does not cover the account's login
+     shell, through which `ssh -t` runs the command (`~/.zshenv`): like the account's password, it stays in the
+     admin-account residual. `doctor` check 18 fails when the helper or the line is missing, changed, writable by
+     another account, or allows `SETENV` or kept variables. Rejected: a root daemon that watches a staged folder
+     (asynchronous, and a root job that reads the `Development` disk may meet the macOS privacy rules of O15 and O16),
+     and LaunchAgents (they need a login, and an automatic login is off with FileVault). systemd and Windows keep the
+     printed steps.
    - **Why a file, and not the macOS keychain, systemd `LoadCredential=` or Windows Credential Manager:** one mechanism
      on three OSes; no dependence on a login session, which a system-mode task does not have; and the owner's threat
      model (one user, local access only) does not need more. The residual S1-IMPL-18 stays accepted and documented:

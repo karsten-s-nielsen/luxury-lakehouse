@@ -1,18 +1,18 @@
-"""A system-mode task without Python as root (local-install spec §7; plan Task 8; owner decision O12).
+"""A system-mode task without Python as root (local-install spec §7; plan Task 8; owner decisions O12, O19).
 
-The breaks this catches: an install that tries to write `/Library/LaunchDaemons` (or `/etc/systemd/system`,
-`/etc/cron.d`, a SYSTEM-level task) as the operator, fails, and leaves the nightly as it was; a staged file that is not
-the one the command then puts in place; and a root step that installs a staged file that the operator's account changed
-after the render. The operator renders the files into the install's folder; the owner runs the printed commands with
-`sudo` (Windows: in an elevated PowerShell). Root checks the SHA-256 of the rendered bytes on a copy that only root can
-write, and only then puts it in place (the security review of PR #676).
+The breaks this catches: an install that tries to write `/etc/systemd/system`, `/etc/cron.d` or a SYSTEM-level task as
+the operator, fails, and leaves the nightly as it was; a staged file that is not the one the command then puts in
+place; a root step that installs a staged file that the operator's account changed after the render; and printed root
+steps on macOS, where the root helper applies the LaunchDaemon instead (O19, `test_root_helper.py`). The operator
+renders the files into the install's folder; the owner runs the printed commands with `sudo` (Windows: in an elevated
+PowerShell). Root checks the SHA-256 of the rendered bytes on a copy that only root can write, and only then puts it in
+place (the security review of PR #676).
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -20,7 +20,14 @@ from pathlib import Path
 
 import pytest
 
-from lakehouse.schedule.base import TASK_NAME, WINDOWS_SCHTASKS, resolve_tool, verified_root_copy, verified_task_step
+from lakehouse.schedule.base import (
+    TASK_NAME,
+    WINDOWS_SCHTASKS,
+    StagedSchedule,
+    resolve_tool,
+    verified_root_copy,
+    verified_task_step,
+)
 from lakehouse.schedule.cron import CronBackend
 from lakehouse.schedule.launchd import LaunchdBackend
 from lakehouse.schedule.systemd import SystemdBackend
@@ -35,32 +42,13 @@ CRON = "0 3 * * *"
 ENV = {"LAKEHOUSE_LAKE_ROOT": "/inst/lake"}
 
 
-def _q(path: Path) -> str:
-    return shlex.quote(str(path))
-
-
 def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_system_mode_stages_the_files_and_prints_the_exact_commands(tmp_path: Path) -> None:
     staged = tmp_path / "staged"
-    daemons = Path("/Library/LaunchDaemons")
-    launchd = LaunchdBackend(command=WRAPPED, home=tmp_path / "home", system_dir=daemons)
-    steps = launchd.stage_system(CRON, env=ENV, run_as="ops", folder=staged)
-    plist, side = staged / f"{TASK_NAME}.plist", staged / f"{TASK_NAME}.cron"
-    rendered = launchd.render(CRON, system=True, env=ENV, run_as="ops")
-    assert steps.files == (plist, side)
-    assert (plist.read_bytes(), side.read_bytes()) == (rendered[plist.name], rendered[side.name])
-    shasum = {"group": "wheel", "sha256": "shasum -a 256"}
-    assert steps.commands == (
-        verified_root_copy(plist, daemons / plist.name, digest=_digest(plist), **shasum),
-        verified_root_copy(side, daemons / side.name, digest=_digest(side), **shasum),
-        f"sudo launchctl bootout system/{TASK_NAME} || true",
-        # bootout returns before launchd removes the job; a bootstrap before that fails (Task 26)
-        f"for i in $(seq 1 75); do launchctl print system/{TASK_NAME} >/dev/null 2>&1 || break; sleep 1; done",
-        f"sudo launchctl bootstrap system {_q(daemons / plist.name)}",
-    )
+    assert not isinstance(LaunchdBackend(command=WRAPPED), StagedSchedule)  # macOS: the root helper, no printed steps
 
     units = Path("/etc/systemd/system")
     systemd = SystemdBackend(command=WRAPPED, home=tmp_path / "home", system_dir=units).stage_system(
@@ -77,7 +65,7 @@ def test_system_mode_stages_the_files_and_prints_the_exact_commands(tmp_path: Pa
     cron = CronBackend(command=WRAPPED, system_dir=cron_d).stage_system(CRON, env=ENV, run_as="ops", folder=staged)
     entry = staged / TASK_NAME
     assert cron.commands == (verified_root_copy(entry, cron_d / TASK_NAME, digest=_digest(entry), **sha256sum),)
-    assert not any("sudo cp" in command for command in (*steps.commands, *systemd.commands, *cron.commands))
+    assert not any("sudo cp" in command for command in (*systemd.commands, *cron.commands))
 
     windows = WindowsBackend(command=WRAPPED, user="host\\ops").stage_system(
         CRON, env=ENV, run_as="host\\ops", folder=staged

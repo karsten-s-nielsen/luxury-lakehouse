@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from pydantic import ValidationError
 
@@ -27,7 +27,7 @@ from lakehouse.install.stamp import BUILD_FILE, BuildStamp
 from lakehouse.install.taskenv import task_child_environment
 from lakehouse.wrapper.release import CURRENT_LINK, SAFE_PATH
 
-__all__ = ["DeployMode", "DeployReport", "deploy", "install_env"]
+__all__ = ["DeployMode", "DeployReport", "ManifestSource", "deploy", "install_env", "read_host_manifest"]
 
 DeployMode = Literal["deploy", "rollback", "reactivate"]
 # The install's CLI with `-P`, so the SSH session's working folder (the home folder) is not on `sys.path` and a module
@@ -68,7 +68,16 @@ def _name(remote: Remote, path: str) -> str:
     return (PureWindowsPath(path) if remote.windows else PurePosixPath(path)).name
 
 
-def _read_manifest(remote: Remote, host: LocalHost) -> InstallManifest:
+class ManifestSource(Protocol):
+    """What reading the install manifest needs of a remote: its paths and a file read."""
+
+    def path(self, root: str, *parts: str) -> str: ...
+
+    def read_file(self, path: str) -> bytes | None: ...
+
+
+def read_host_manifest(remote: ManifestSource, host: LocalHost) -> InstallManifest:
+    """The install manifest of `host`, checked against the hosts file (its install root, its `uv` and `git`)."""
     path = remote.path(host.config_dir, MANIFEST_FILE_NAME)
     raw = remote.read_file(path)
     if raw is None:
@@ -252,7 +261,7 @@ def deploy(
     resolve: Callable[..., str] = resolve_build_rev,
 ) -> DeployReport:
     """Deploy `rev` to `host` (or roll back, or run the switch again), then run `doctor` there."""
-    manifest = _read_manifest(remote, host)
+    manifest = read_host_manifest(remote, host)
     env = install_env(manifest, host, remote)
     root = manifest.install_root
     current = _current(remote, root)
