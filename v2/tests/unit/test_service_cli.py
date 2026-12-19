@@ -17,8 +17,9 @@ from clikit import Cli, backend_factory
 from holdkit import Acker
 
 import lakehouse.wrapper.hold as hold_module
-from lakehouse.install.manifest import InstallManifest, manifest_path, write_manifest
+from lakehouse.install.manifest import InstallManifest, manifest_path, read_manifest, write_manifest
 from lakehouse.schedule.base import Drift, PrivilegedSteps
+from lakehouse.schedule.roothelper import SystemApply, setup_hint
 from lakehouse.service.base import ServiceStatus
 
 ROOT = Path(sys.executable).parent
@@ -50,6 +51,43 @@ class _FakeService:
 
     def drift(self, *, system: bool, env: dict[str, str], run_as: str | None = None) -> Drift:
         return Drift("current")
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        return None
+
+
+class _FakeHelperService:
+    """launchd in system mode (owner decision O19): the root helper applies and removes the service."""
+
+    def __init__(self, applied: SystemApply) -> None:
+        self.applied = applied
+        self.calls: list[tuple[str, Any]] = []
+
+    def render(self, *, system: bool, env: dict[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        return {"service": repr(sorted(env.items())).encode()}
+
+    def install_user(self, *, env: dict[str, str]) -> None:
+        self.calls.append(("install_user", dict(env)))
+
+    def apply_system(self, *, env: dict[str, str], run_as: str | None, helper: Any) -> SystemApply:
+        self.calls.append(("apply", (run_as, helper)))
+        return self.applied
+
+    def remove_system(self, helper: Any) -> SystemApply:
+        self.calls.append(("remove", helper))
+        return self.applied
+
+    def uninstall(self) -> None:
+        self.calls.append(("uninstall", None))
+
+    def status(self) -> ServiceStatus:
+        return ServiceStatus("launchd", True, True, 4321, None, 0)
+
+    def drift(self, *, system: bool, env: dict[str, str], run_as: str | None = None) -> Drift:
+        return Drift("current")
+
+    def native_log_path(self, *, system: bool, run_as: str | None) -> Path | None:
+        return None
 
 
 def _install(tmp_path: Path, mode: Literal["system", "user"] = "user") -> tuple[dict[str, str], Path]:
@@ -125,3 +163,32 @@ def test_service_install_hands_the_install_root_to_the_os_manager(tmp_path: Path
 
     assert Cli(env, service_backend=make)("service", "install")[0] == 0
     assert [kwargs.get("working_dir") for kwargs in made] == [tmp_path / "install"]
+
+
+@pytest.mark.parametrize(
+    ("applied", "code"),
+    [
+        (SystemApply("current", "nothing to do"), 0),
+        (SystemApply("applied", "launchd loaded the service"), 0),
+        (SystemApply("stale", "the root helper is missing", setup_hint(None)), 1),
+    ],
+    ids=["current", "applied", "stale"],
+)
+def test_service_install_on_macos_system_mode_applies_through_the_root_helper(
+    applied: SystemApply, code: int, tmp_path: Path
+) -> None:
+    """Owner decision O19: the JSON line names the root helper's result and, without the helper, the one setup command;
+    no `commands`, no `staged`. A stale service fails the command and is not recorded in the manifest."""
+    env, _hold = _install(tmp_path, mode="system")
+    service, helper = _FakeHelperService(applied), object()
+    cli = Cli(env, service_backend=backend_factory(service), root_helper=lambda: helper)
+    out, [line] = cli("service", "install")
+    assert (out, line["status"]) == (code, "failed" if code else "ok")
+    assert "commands" not in line and "staged" not in line
+    assert (line["root"], line["detail"], line.get("setup")) == (applied.state, applied.detail, applied.setup)
+    assert service.calls == [("apply", ("ops", helper))]
+    manifest = read_manifest(manifest_path(env))
+    assert manifest is not None and (manifest.service is not None) == (applied.state != "stale")
+    out, [line] = cli("service", "uninstall")
+    assert (out, line["root"], line.get("setup")) == (code, applied.state, applied.setup) and "commands" not in line
+    assert service.calls[-1] == ("remove", helper)

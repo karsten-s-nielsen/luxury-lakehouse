@@ -53,6 +53,7 @@ from lakehouse.deploy.hosts import LOCAL_SSH, load_hosts
 from lakehouse.deploy.local import DeployMode
 from lakehouse.deploy.local import deploy as deploy_to_host
 from lakehouse.deploy.remote import LocalRemote, Remote, SshRemote
+from lakehouse.deploy.rootsetup import prepare_root_setup, refuse_this_machine
 from lakehouse.deploy.switch import WrapperHold, activate
 from lakehouse.errors import (
     ConfigError,
@@ -81,9 +82,12 @@ from lakehouse.ops.status import DEFAULT_RUNS, ScheduleLine, status_json, status
 from lakehouse.parsers.base import ProviderParser
 from lakehouse.runs.run import ReparseTarget, RunResult, Trigger, exit_code, new_run_id, reparse_matches, run_ingestion
 from lakehouse.schedule.base import TASK_NAME, ScheduleBackend, backend_for_host, rendered_digest
+from lakehouse.schedule.roothelper import RootHelper, SystemApply
 from lakehouse.service.base import (
     SERVICE_NAME,
+    HelperService,
     ServiceBackend,
+    StagedService,
     hold_path,
     service_command,
     service_environment,
@@ -214,6 +218,7 @@ class Deps:
     service_backend: Callable[..., ServiceBackend] = service_for_host
     doctor_checks: Callable[[Mapping[str, str]], list[CheckResult]] = _local_doctor_checks
     hf_doctor_checks: Callable[[Mapping[str, str], Path | None], list[CheckResult]] = _hf_doctor_checks
+    root_helper: Callable[[], RootHelper] = RootHelper
 
 
 class _Context:
@@ -524,6 +529,8 @@ def _deploy(ctx: _Context) -> int:
     """`deploy <host>` on the workstation (spec §12): build a release on a local install, switch to it, run its
     doctor; or `--rollback`, or `--reactivate`."""
     args = ctx.args
+    if args.root_setup:
+        return _deploy_root_setup(ctx)
     if args.commit and (args.rollback or args.reactivate):
         raise UsageError("--commit names a build to deploy: --rollback and --reactivate take none")
     if args.host in _HF_HOSTS:
@@ -551,6 +558,48 @@ def _deploy(ctx: _Context) -> int:
 
 
 _HF_HOSTS: Final[Mapping[str, SpaceKind]] = {"hf-space": "ops", "hf-job": "job"}
+
+
+def _deploy_root_setup(ctx: _Context) -> int:
+    """`deploy <host> --root-setup [--commit <rev>]` (local-install spec §7, owner decision O19): the one-time setup
+    of the root helper of a macOS system-mode install, from the workstation's git, with the host's `sudo` prompt in
+    this terminal. It prints the commit first."""
+    args = ctx.args
+    if args.host in _HF_HOSTS:
+        raise UsageError("--root-setup sets up the root helper of a local macOS install: hf-space and hf-job have none")
+    if args.rollback or args.reactivate or args.confirm:
+        raise UsageError("--root-setup takes no --rollback, --reactivate or --confirm: it sets up the root helper only")
+    host = load_hosts(Path(args.hosts) if args.hosts else None, env=ctx.env).host(args.host)
+    refuse_this_machine(host)
+    remote = SshRemote(host.ssh)
+    plan = prepare_root_setup(
+        host, remote=remote, repo=repo_root(Path.cwd()), rev=args.commit or "HEAD", terminal=ctx.deps.stdin.isatty()
+    )
+    ctx.emit(
+        {
+            "command": "deploy",
+            "host": host.name,
+            "step": "root-setup",
+            "commit": plan.commit,
+            "setup_sha256": plan.digest,
+        }
+    )
+    code = remote.interactive(plan.argv)
+    message = (
+        f"the root helper of {host.name} is set up: lakehouse doctor there shows check 18 (root.helper) ok"
+        if code == 0
+        else f"the root setup on {host.name} ended with exit {code}: its message is above"
+    )
+    ctx.emit(
+        {
+            "command": "deploy",
+            "status": "ok" if code == 0 else "failed",
+            "host": host.name,
+            "root_setup": code,
+            "message": message,
+        }
+    )
+    return 0 if code == 0 else 1
 
 
 def _deploy_hf(ctx: _Context, kind: SpaceKind) -> int:
@@ -875,7 +924,10 @@ def _relocate_manifest(
         )
         if record is not None
     ]
-    held = "; the installed task files still hold the old roots (in system mode each install prints its sudo commands)"
+    held = (
+        "; the installed task files still hold the old roots (in system mode each install applies them through the "
+        "root helper on macOS, and prints its sudo commands elsewhere)"
+    )
     steps = ", then ".join([*installed, "lakehouse doctor"])
     return "updated", f"the install manifest names the new roots{held if installed else ''}: run {steps}"
 
@@ -999,24 +1051,33 @@ def _schedule(ctx: _Context) -> int:
         system=system,
         run_as=run_as,
         stage_folder=setup.stage_folder,
+        helper=ctx.deps.root_helper() if system else None,
     )
     result: dict[str, Any] = {"command": "schedule", "status": "ok", "action": action}
     result["mode"] = "system" if system else "user"
+    recorded = True
     if action == "install":
-        if system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7)
+        if service.helper_mode:  # macOS: the root helper applies it; no root step waits for the owner (O19)
+            recorded = _applied(result, service.apply())
+            status = service.get()
+        elif system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7)
             steps = service.stage()
             result |= {"staged": [str(path) for path in steps.files], "commands": list(steps.commands)}
             status = service.get()
         else:
             status = service.install()
-        _record_task(
-            ctx,
-            setup.manifest,
-            "schedule",
-            TaskRecord(backend=status.backend, label=TASK_NAME, digest=service.digest()),
-        )
+        if recorded:
+            _record_task(
+                ctx,
+                setup.manifest,
+                "schedule",
+                TaskRecord(backend=status.backend, label=TASK_NAME, digest=service.digest()),
+            )
     elif action == "uninstall":
-        if system:
+        if service.helper_mode:
+            _applied(result, service.remove())
+            status = service.get()
+        elif system:
             result["commands"] = list(service.removal())
             status = service.get()
         else:
@@ -1027,8 +1088,23 @@ def _schedule(ctx: _Context) -> int:
         if state.drift is not None:
             result |= {"drift": state.drift.state, "differing": list(state.drift.differing)}
             result["commands"] = list(state.commands)
+            if state.setup is not None:
+                result["setup"] = state.setup
     ctx.emit({**result, **asdict(status)})
-    return 0
+    return 0 if result["status"] == "ok" else 1
+
+
+def _applied(result: dict[str, Any], applied: SystemApply) -> bool:
+    """The root helper's result in a JSON line (owner decision O19): `root` (`current`, `applied` or `stale`), the
+    detail, and the setup command when the helper is not set up. A stale task fails the command. True when the OS
+    task is in force."""
+    result |= {"root": applied.state, "detail": applied.detail}
+    if applied.setup is not None:
+        result["setup"] = applied.setup
+    if applied.state == "stale":
+        result["status"] = "failed"
+        return False
+    return True
 
 
 def _record_task(ctx: _Context, manifest: InstallManifest | None, field: str, record: TaskRecord) -> None:
@@ -1065,18 +1141,25 @@ def _service(ctx: _Context) -> int:
     result: dict[str, Any] = {"command": "service", "status": "ok", "action": action}
     result["mode"] = "system" if system else "user"
     if action == "install":
-        if system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7, §8)
+        recorded = True
+        if system and isinstance(backend, HelperService):  # macOS: the root helper loads it (spec §7, §8, O19)
+            applied = backend.apply_system(env=env, run_as=manifest.run_as, helper=ctx.deps.root_helper())
+            recorded = _applied(result, applied)
+        elif system:  # no Python as root: the files go to the install folder, the owner runs the commands (spec §7, §8)
             folder = Path(manifest.install_root) / STAGED_FOLDER
-            steps = backend.stage_system(env=env, run_as=manifest.run_as, folder=folder)
+            steps = _staged_service(backend).stage_system(env=env, run_as=manifest.run_as, folder=folder)
             result |= {"staged": [str(path) for path in steps.files], "commands": list(steps.commands)}
         else:
             backend.install_user(env=env)
-        digest = rendered_digest(backend.render(system=system, env=env, run_as=manifest.run_as))
-        record = TaskRecord(backend=backend.status().backend, label=SERVICE_NAME, digest=digest)
-        _record_task(ctx, manifest, "service", record)
+        if recorded:
+            digest = rendered_digest(backend.render(system=system, env=env, run_as=manifest.run_as))
+            record = TaskRecord(backend=backend.status().backend, label=SERVICE_NAME, digest=digest)
+            _record_task(ctx, manifest, "service", record)
     elif action == "uninstall":
-        if system:
-            result["commands"] = list(backend.system_removal())
+        if system and isinstance(backend, HelperService):
+            _applied(result, backend.remove_system(ctx.deps.root_helper()))
+        elif system:
+            result["commands"] = list(_staged_service(backend).system_removal())
         else:
             backend.uninstall()
     elif action == "restart":
@@ -1085,7 +1168,13 @@ def _service(ctx: _Context) -> int:
         drift = backend.drift(system=system, env=env, run_as=manifest.run_as)
         result |= {"drift": drift.state, "differing": list(drift.differing)}
     ctx.emit({**result, **asdict(backend.status())})
-    return 0
+    return 0 if result["status"] == "ok" else 1
+
+
+def _staged_service(backend: ServiceBackend) -> StagedService:
+    if not isinstance(backend, StagedService):
+        raise ValueError("this OS manager has no printed root steps for a system-mode service")
+    return backend
 
 
 def _set_value(settings: Settings, key: str, text: str) -> Settings:
@@ -1218,6 +1307,11 @@ def build_parser() -> argparse.ArgumentParser:
     switching = deploy.add_mutually_exclusive_group()
     switching.add_argument("--rollback", action="store_true", help="switch back to the build that the current replaced")
     switching.add_argument("--reactivate", action="store_true", help="run the switch again for the current release")
+    deploy.add_argument(
+        "--root-setup",
+        action="store_true",
+        help="macOS system mode, once: set up the root helper that loads the LaunchDaemons (asks for a password)",
+    )
     deploy.set_defaults(handler=_deploy)
 
     # the install side of a deploy: run by the new release's interpreter, never by hand, so not in the help

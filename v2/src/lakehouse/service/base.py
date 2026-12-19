@@ -15,11 +15,12 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Protocol
+from typing import Final, Protocol, runtime_checkable
 
 from lakehouse.install.manifest import InstallManifest
 from lakehouse.install.taskenv import task_command, task_environment
 from lakehouse.schedule.base import Drift, PrivilegedSteps
+from lakehouse.schedule.roothelper import RootHelper, SystemApply
 from lakehouse.wrapper.release import CHILD_PYTHON, SAFE_PATH
 
 __all__ = [
@@ -29,8 +30,10 @@ __all__ = [
     "SERVICE_STOP_SECONDS",
     "WEB_CHILD",
     "WEB_LOG",
+    "HelperService",
     "ServiceBackend",
     "ServiceStatus",
+    "StagedService",
     "hold_path",
     "service_command",
     "service_environment",
@@ -64,10 +67,6 @@ class ServiceBackend(Protocol):
 
     def install_user(self, *, env: Mapping[str, str]) -> None: ...
 
-    def stage_system(self, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps: ...
-
-    def system_removal(self) -> tuple[str, ...]: ...
-
     def uninstall(self) -> None: ...
 
     def status(self) -> ServiceStatus: ...
@@ -78,6 +77,24 @@ class ServiceBackend(Protocol):
         """The OS manager's own capture of the wrapper's output, as a file: launchd's (spec §5, owner decision O15).
         None for systemd, whose journal keeps it, and for Task Scheduler, which keeps none."""
         ...
+
+
+@runtime_checkable
+class StagedService(ServiceBackend, Protocol):
+    """System mode through printed root steps (local-install spec §7, §8): systemd and Task Scheduler."""
+
+    def stage_system(self, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps: ...
+
+    def system_removal(self) -> tuple[str, ...]: ...
+
+
+@runtime_checkable
+class HelperService(ServiceBackend, Protocol):
+    """System mode through the root helper of macOS (local-install spec §7, §8, owner decision O19)."""
+
+    def apply_system(self, *, env: Mapping[str, str], run_as: str | None, helper: RootHelper) -> SystemApply: ...
+
+    def remove_system(self, helper: RootHelper) -> SystemApply: ...
 
 
 def hold_path(manifest: InstallManifest) -> Path:

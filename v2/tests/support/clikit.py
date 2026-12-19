@@ -22,6 +22,7 @@ from typing import Any, Final
 
 from lakehouse import cli
 from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleStatus
+from lakehouse.schedule.roothelper import SystemApply
 
 # A `lakehouse ...` command in an operator text (a doctor's fix): it starts at the word `lakehouse` and ends at `,`,
 # `;`, a parenthesis or the next command.
@@ -119,3 +120,35 @@ class FakeBackend:
 
     def system_removal(self) -> tuple[str, ...]:
         return ("sudo remove the task",)
+
+
+class FakeHelperBackend:
+    """launchd in system mode (local-install spec §7, owner decision O19): the root helper applies and removes the
+    task, so there is no staged file and no printed command. `apply_system` and `remove_system` give `applied`."""
+
+    def __init__(self, applied: SystemApply) -> None:
+        self.applied = applied
+        self.calls: list[tuple[str, Any]] = []
+
+    def install(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> None:
+        self.calls.append(("install", (cron, system, dict(env), run_as)))
+
+    def uninstall(self) -> None:
+        self.calls.append(("uninstall", None))
+
+    def status(self) -> ScheduleStatus:
+        return ScheduleStatus("launchd", True, True, "0 6 * * *", datetime(2026, 10, 28, 6, tzinfo=UTC), "0")
+
+    def render(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> dict[str, bytes]:
+        return {"task": f"{cron} {sorted(env.items())} {system} {run_as}".encode()}
+
+    def drift(self, cron: str, *, system: bool, env: Mapping[str, str], run_as: str | None = None) -> Drift:
+        return Drift("current") if self.applied.state != "stale" else Drift("stale", ("task:StartCalendarInterval",))
+
+    def apply_system(self, cron: str, *, env: Mapping[str, str], run_as: str | None, helper: Any) -> SystemApply:
+        self.calls.append(("apply", (cron, run_as, helper)))
+        return self.applied
+
+    def remove_system(self, helper: Any) -> SystemApply:
+        self.calls.append(("remove", helper))
+        return self.applied

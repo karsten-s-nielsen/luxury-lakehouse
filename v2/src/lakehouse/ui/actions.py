@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final
 from lakehouse.config.model import Clause, ModuleId, ScheduleConfig
 from lakehouse.services.authz import ActionRegistry, Permission, Principal
 from lakehouse.services.filters import FilterDiff
+from lakehouse.services.schedule import ScheduleSaved, applied_text
 from lakehouse.ui.pages.filters import diff_text
 
 if TYPE_CHECKING:
@@ -58,6 +59,18 @@ def _fixed(message: str) -> ActionOutcome:
     return outcome
 
 
+def _schedule_outcome(message: str) -> ActionOutcome:
+    """A schedule action's notice: the fixed message and, on a macOS system-mode install, what the root helper did,
+    with launchd's error or the one setup command when the OS task is stale (local-install spec §7, O19)."""
+
+    def outcome(state: Any, result: Any) -> str:
+        if isinstance(result, ScheduleSaved) and result.applied is not None:
+            return f"{message}; {applied_text(result.applied)}"
+        return message
+
+    return outcome
+
+
 def _preview_outcome(state: Any, result: Any) -> str:
     """Show what saving the draft would change beside the Preview button, and in the notice (spec §19.5)."""
     text = diff_text(result) if isinstance(result, FilterDiff) else "no preview available"
@@ -70,9 +83,9 @@ ACTION_OUTCOMES: Final[Mapping[str, ActionOutcome]] = {
     "on_module_active": _fixed("the source's Active setting is saved"),
     "on_save_filter": _fixed("the filter is saved; the next run downloads the new selection"),
     "on_preview_filter": _preview_outcome,
-    "on_save_schedule": _fixed("the schedule is saved"),
-    "on_pause_schedule": _fixed("the schedule is paused"),
-    "on_resume_schedule": _fixed("the schedule is resumed"),
+    "on_save_schedule": _schedule_outcome("the schedule is saved"),
+    "on_pause_schedule": _schedule_outcome("the schedule is paused"),
+    "on_resume_schedule": _schedule_outcome("the schedule is resumed"),
     "on_accept_recommended": _fixed("the recommended items are accepted"),
     "on_undo_batch": _fixed("the batch is undone"),
     "on_decide": _fixed("the decision is saved"),

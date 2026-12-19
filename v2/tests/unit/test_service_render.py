@@ -20,11 +20,12 @@ from typing import Any
 
 import pytest
 from defusedxml import ElementTree
+from helperkit import HelperWorld, launchctl
 
 from lakehouse.errors import ServiceError
 from lakehouse.schedule.base import WINDOWS_SCHTASKS, command_line, verified_root_copy, verified_task_step
 from lakehouse.schedule.windows import entry_arguments
-from lakehouse.service.base import SERVICE_NAME, service_for_host
+from lakehouse.service.base import SERVICE_NAME, StagedService, service_for_host
 from lakehouse.service.launchd import SERVICE_STOP_SECONDS, LaunchdService
 from lakehouse.service.systemd import SystemdService
 from lakehouse.service.windows import WindowsService
@@ -290,24 +291,31 @@ def test_windows_system_install_and_removal_end_the_running_wrapper_first(tmp_pa
     )
 
 
-def test_posix_system_services_install_the_staged_file_through_the_check(tmp_path: Path) -> None:
-    """Root installs the staged unit or plist only from a checked copy (owner decision O12): no `sudo cp` of a file
-    that the operator's account can still change."""
-    daemons, units = Path("/Library/LaunchDaemons"), Path("/etc/systemd/system")
+def test_a_macos_system_service_makes_its_native_folder_before_the_root_helper(tmp_path: Path) -> None:
+    """The native capture's folder is made as the operator, never by a root step (O12, O15), and before the root helper
+    loads the LaunchDaemon (O19); there are no printed root steps on macOS."""
     (tmp_path / "homes" / "ops").mkdir(parents=True)
+    world = HelperWorld()
     launchd = LaunchdService(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=_homes(tmp_path), system_dir=daemons
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=_homes(tmp_path),
+        system_dir=tmp_path / "LaunchDaemons",
     )
-    steps = launchd.stage_system(env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert _native(tmp_path / "homes" / "ops").parent.is_dir()  # made as the operator, never by a root step (O12, O15)
-    [plist] = steps.files
-    digest = hashlib.sha256(plist.read_bytes()).hexdigest()
-    assert steps.commands == (
-        verified_root_copy(plist, daemons / plist.name, digest=digest, group="wheel", sha256="shasum -a 256"),
-        f"sudo launchctl bootout system/{SERVICE_NAME} || true",
-        f"for i in $(seq 1 75); do launchctl print system/{SERVICE_NAME} >/dev/null 2>&1 || break; sleep 1; done",
-        f"sudo launchctl bootstrap system {command_line([str(daemons / plist.name)])}",
-    )
+    assert not isinstance(launchd, StagedService)
+    assert launchd.apply_system(env=ENV, run_as="ops", helper=world.helper()).state == "applied"
+    assert _native(tmp_path / "homes" / "ops").parent.is_dir()
+    [(argv, plist)] = world.runs()
+    assert argv[3:] == ["install", SERVICE_NAME] and plist is not None and b"<key>UserName</key>" in plist
+
+
+def test_posix_system_services_install_the_staged_file_through_the_check(tmp_path: Path) -> None:
+    """Root installs the staged unit only from a checked copy (owner decision O12): no `sudo cp` of a file that the
+    operator's account can still change."""
+    units = Path("/etc/systemd/system")
     systemd = SystemdService(command=WRAPPED, home=tmp_path, system_dir=units)
     unit_steps = systemd.stage_system(env=ENV, run_as="ops", folder=tmp_path / "staged-units")
     [unit] = unit_steps.files

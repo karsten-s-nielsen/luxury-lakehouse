@@ -22,7 +22,7 @@ from typing import Final
 from lakehouse.errors import DeployError
 from lakehouse.install.manifest import BuildRef
 
-__all__ = ["ArchivedTree", "archive_v2", "repo_root", "resolve_build_rev", "v2_tree"]
+__all__ = ["ArchivedTree", "archive_v2", "commit_file", "repo_root", "resolve_build_rev", "v2_tree"]
 
 V2: Final = "v2"
 # a revision: no leading dash (git would read an option) and no white space
@@ -120,6 +120,19 @@ def resolve_build_rev(ref: BuildRef, *, repo: Path, git: str = "git") -> str:
         f"no ref reaches the v2 tree {ref.tree} of the recorded build (commit {ref.commit or 'none'}, root tree "
         f"{ref.root_tree or 'none'}): fetch the commit that holds it, or deploy a commit with --commit"
     )
+
+
+def commit_file(rev: str, path: str, *, repo: Path, git: str = "git") -> tuple[str, bytes]:
+    """The commit that `rev` names and the bytes of `path` (from the repository root) in it, as git stores them: the
+    root setup of macOS checks the host's copy against them (local-install spec §7, owner decision O19)."""
+    revision = _checked(rev)
+    commit = _object(repo, f"{revision}^{{commit}}", git=git)
+    if commit is None:
+        raise DeployError(f"no commit {revision} in {repo}: fetch it, or name another commit with --commit")
+    done = _git(repo, "cat-file", "blob", f"{commit}:{path}", git=git)
+    if done.returncode != 0:
+        raise DeployError(f"commit {commit} has no {path}: name a commit that has it with --commit")
+    return commit, done.stdout
 
 
 def v2_tree(rev: str, *, repo: Path, git: str = "git") -> str:

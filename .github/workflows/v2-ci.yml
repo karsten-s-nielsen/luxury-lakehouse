@@ -53,6 +53,13 @@ jobs:
         run: uv run pyright
       - name: import-linter
         run: uv run lint-imports
+      - name: The root helper of macOS and its setup are POSIX sh (sh -n, shellcheck)
+        if: runner.os == 'Linux'
+        # /bin/sh runs both on the Mac (owner decision O19, plan Task 28); shellcheck-py ships the shellcheck binary
+        run: |
+          sh -n deploy/macos/lakehouse-launchd
+          sh -n deploy/macos/root-helper-setup.sh
+          uv run --with shellcheck-py==0.12.0.1 shellcheck -s sh deploy/macos/lakehouse-launchd deploy/macos/root-helper-setup.sh
       - name: A user systemd manager for the Linux service tests
         if: runner.os == 'Linux'
         # A runner has no login session, so `systemctl --user` finds no manager; lingering starts one for this user.
