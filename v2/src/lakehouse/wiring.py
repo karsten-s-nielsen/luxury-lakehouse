@@ -241,8 +241,10 @@ def build_services(
         from lakehouse.catalog.publish import roots_record
         from lakehouse.install.taskenv import schedule_setup
         from lakehouse.schedule.base import backend_for_host
+        from lakehouse.schedule.roothelper import RootHelper
 
-        # one builder of the task environment and the mode for the CLI and the web (local-install spec §3.5, §7)
+        # one builder of the task environment and the mode for the CLI and the web (local-install spec §3.5, §7); on
+        # macOS system mode the Settings page applies the schedule through the root helper (owner decision O19)
         record = roots_record(resolved.roots)
         setup = schedule_setup(env, lake_root=record["lake"], restricted_root=record["restricted"])
         runs = RunService(storage, trigger=LocalRunTrigger.for_install(env), catalog=catalog)
@@ -253,6 +255,7 @@ def build_services(
             system=setup.system,
             run_as=setup.run_as,
             stage_folder=setup.stage_folder,
+            helper=RootHelper(),
         )
     return Services(
         settings=settings,

@@ -35,17 +35,24 @@ class ScheduleView:
     cron: str
     enabled: bool
     version: int
-    #: Why the OS task is not current, and the exact commands of a system-mode install (local-install spec §7).
+    #: Why the OS task is not current, and the exact commands of a system-mode install, or on macOS the one setup
+    #: command of the root helper (local-install spec §7, owner decision O19).
     drift_note: str = ""
 
 
 def _drift_note(state: ScheduleState) -> str:
     """The OS task against the saved schedule, in words. A system-mode task needs an administrator: the note gives the
-    exact commands (the web process runs as the operator and cannot install it)."""
+    exact commands (the web process runs as the operator and cannot install it). On macOS the root helper applies it
+    when the schedule is saved; without a healthy helper the note gives the one setup command (O19)."""
     drift = state.drift
     if drift is None or drift.state == "current":
         return ""
     what = "missing" if drift.state == "missing" else f"stale ({', '.join(drift.differing)})"
+    if state.setup is not None:
+        return (
+            f"The OS task is {what}. The root helper of this Mac is not set up, so saving the schedule cannot apply "
+            f"it. On the workstation, run: {state.setup}"
+        )
     if state.commands:
         lines = "\n".join(state.commands)
         return (

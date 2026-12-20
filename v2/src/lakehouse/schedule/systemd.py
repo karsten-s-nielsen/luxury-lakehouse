@@ -33,6 +33,7 @@ from lakehouse.schedule.base import (
     next_run,
     parse_cron,
     read_installed,
+    real_home,
     resolve_tool,
     stage_files,
     unit_keys,
@@ -149,7 +150,7 @@ class SystemdBackend:
         self._command = list(command) if command is not None else default_command()
         self._run = run
         self._tool = tool
-        self._home = home if home is not None else Path.home()
+        self._home = home if home is not None else real_home()
         self._system_dir = system_dir
         self._working_dir = working_dir
 

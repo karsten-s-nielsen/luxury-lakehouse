@@ -1,7 +1,7 @@
 """The web service under launchd (local-install spec §8).
 
 User mode is a LaunchAgent (`gui/<uid>`, starts at log-in); system mode a LaunchDaemon (`system`, starts at boot) that
-runs as the operator and that the owner puts in place with the printed `sudo` commands (§7). `KeepAlive` is
+runs as the operator and that the root helper loads (§7, owner decision O19). `KeepAlive` is
 `{SuccessfulExit = false}`: launchd starts the wrapper again when it dies, never after its normal exit (a stop that the
 wrapper passed on to the web process). `AbandonProcessGroup` stays false, so launchd kills the job's process group, the
 web process included, when the wrapper dies. The native capture holds the wrapper's own failure before its log opens.
@@ -9,11 +9,9 @@ web process included, when the wrapper dies. The native capture holds the wrappe
 
 from __future__ import annotations
 
-import getpass
 import os
 import plistlib
 import re
-import shlex
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -23,20 +21,25 @@ from typing import Any, Final
 from lakehouse.limits import OPEN_FILES_TARGET
 from lakehouse.schedule.base import (
     Drift,
-    PrivilegedSteps,
     account_home,
     check_env,
     check_run_as,
     compare_files,
-    file_digest,
     make_native_log_folder,
     native_log_file,
     read_installed,
+    real_home,
     resolve_tool,
-    stage_files,
-    verified_root_copy,
 )
-from lakehouse.schedule.launchctl import reload_commands, wait_unloaded
+from lakehouse.schedule.launchctl import wait_unloaded
+from lakehouse.schedule.roothelper import (
+    CURRENT_TEXT,
+    RootHelper,
+    SystemApply,
+    apply_with_helper,
+    real_account,
+    remove_with_helper,
+)
 from lakehouse.service.base import SERVICE_NAME, SERVICE_STOP_SECONDS, ServiceStatus
 from lakehouse.wrapper.logsink import NATIVE_LOG_ENV
 
@@ -113,7 +116,7 @@ class LaunchdService:
         self._command = list(command)
         self._run = run
         self._tool = tool
-        self._home = home if home is not None else Path.home()
+        self._home = home if home is not None else real_home()
         self._system_dir = system_dir
         getuid: Callable[[], int] | None = getattr(os, "getuid", None)
         self._uid = uid if uid is not None else (getuid() if getuid is not None else 0)
@@ -146,7 +149,7 @@ class LaunchdService:
         """Make the native capture's folder as this account, before launchd loads the service (O15)."""
         native = self.native_log_path(system=system, run_as=run_as)
         if native is not None:
-            account = (run_as or "").partition(":")[0] if system else getpass.getuser()
+            account = (run_as or "").partition(":")[0] if system else real_account()
             make_native_log_folder(native, home=self._native_home(system, run_as), account=account)
 
     def service_target(self, *, system: bool = False) -> str:
@@ -184,30 +187,30 @@ class LaunchdService:
         )  # bootout returns before launchd removes the service; a bootstrap before that fails (Task 26)
         self._launchctl("bootstrap", domain, str(path), check=True)
 
-    def stage_system(self, *, env: Mapping[str, str], run_as: str | None, folder: Path) -> PrivilegedSteps:
-        """The LaunchDaemon's plist in `folder`, and the root steps that put it in place (spec §7). The native capture's
-        folder is made first, as the operator (the run-as account), never by a root step (O12, O15)."""
-        rendered = self.render(system=True, env=env, run_as=run_as)
+    def apply_system(self, *, env: Mapping[str, str], run_as: str | None, helper: RootHelper) -> SystemApply:
+        """Put the LaunchDaemon in force through the root helper (spec §7, owner decision O19): nothing when the
+        installed plist is the rendered one and launchd holds the service; else the helper loads the rendered plist.
+        The native capture's folder is made first, as the operator (the run-as account), never by a root step (O12,
+        O15)."""
+        [(name, plist)] = self.render(system=True, env=env, run_as=run_as).items()
+        installed = {name: read_installed(self._system_dir / name)}
+        if compare_files(installed, {name: plist}, _keyed).state == "current":
+            if self._launchctl("print", f"system/{self._name}", check=False).returncode == 0:
+                return SystemApply("current", CURRENT_TEXT)
         self._make_native_folder(system=True, run_as=run_as)
-        files = stage_files(folder, rendered)
-        # root installs the plist from a checked copy, never the staged file that the operator can still change (O12)
-        installs = tuple(
-            verified_root_copy(
-                folder / name, self._system_dir / name, digest=file_digest(data), group="wheel", sha256="shasum -a 256"
-            )
-            for name, data in rendered.items()
-        )
-        reload = reload_commands(
-            self._name, self._system_dir / f"{self._name}.plist", stop_seconds=SERVICE_STOP_SECONDS
-        )
-        return PrivilegedSteps(files, (*installs, *reload))
+        account = (check_run_as(run_as, system=True) or "").partition(":")[0]
+        return apply_with_helper(helper, self._name, plist, None, account=account)
 
-    def system_removal(self) -> tuple[str, ...]:
-        target = shlex.quote(str(self._system_dir / f"{self._name}.plist"))
-        return (f"sudo launchctl bootout system/{self._name} || true", f"sudo rm -f {target}")
+    def remove_system(self, helper: RootHelper) -> SystemApply:
+        """Remove the LaunchDaemon through the root helper; nothing when no plist is installed and launchd holds no
+        service."""
+        installed = (self._system_dir / f"{self._name}.plist").exists()
+        if not installed and self._launchctl("print", f"system/{self._name}", check=False).returncode != 0:
+            return SystemApply("current", "no LaunchDaemon is installed and launchd holds no job: nothing to do")
+        return remove_with_helper(helper, self._name)
 
     def uninstall(self) -> None:
-        """Remove the user-mode service (a system-mode one needs `system_removal`'s commands)."""
+        """Remove the user-mode service (a system-mode one goes through `remove_system`)."""
         path, domain = self._place(False)
         if path.exists():
             self._launchctl("bootout", domain, str(path), check=False)

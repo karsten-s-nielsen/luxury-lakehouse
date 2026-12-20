@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from defusedxml import ElementTree
+from helperkit import HelperWorld, launchctl
 
 from lakehouse.limits import OPEN_FILES_TARGET
 from lakehouse.schedule.base import (
@@ -607,7 +608,7 @@ def test_launchd_renders_the_side_file_and_the_native_log_keys(tmp_path: Path) -
 
 def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_path: Path) -> None:
     """launchd creates the native file but not its folder. The install makes the folder as the run-as account: in user
-    mode before `bootstrap`, in system mode at the staging, which the operator runs (owner decision O15)."""
+    mode before `bootstrap`, in system mode before it calls the root helper (owner decisions O15, O19)."""
     folder = _native(tmp_path).parent
     seen: list[bool] = []
 
@@ -622,35 +623,52 @@ def test_launchd_makes_the_native_log_folder_before_launchd_loads_the_task(tmp_p
     assert seen == [True]
     homes = tmp_path / "homes"
     (homes / "ops").mkdir(parents=True)
-    staged = LaunchdBackend(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+    world = HelperWorld()
+    made: list[bool] = []
+    helper_run = world.run
+
+    def helper_sees(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        made.append(_native(homes / "ops").parent.is_dir())
+        return helper_run(argv, **kwargs)
+
+    world.run = helper_sees  # type: ignore[method-assign]
+    system = LaunchdBackend(
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=lambda user: homes / user,
+        system_dir=tmp_path / "d",
     )
-    staged.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert _native(homes / "ops").parent.is_dir()
+    assert system.apply_system(WRAP_CRON, env=ENV, run_as="ops", helper=world.helper()).state == "applied"
+    assert made[-1] is True and world.runs()[0][0][3] == "install"
 
 
-def test_a_native_log_folder_that_the_staging_cannot_make_stops_with_the_account(tmp_path: Path) -> None:
-    """A home that does not exist, or a file where the folder must be: the staging stops and names the account that must
-    make the folder, before any file is staged (owner decision O15)."""
-    homes = tmp_path / "homes"
+def test_a_native_log_folder_that_the_install_cannot_make_stops_with_the_account(tmp_path: Path) -> None:
+    """A home that does not exist, or a file where the folder must be: the system-mode install stops and names the
+    account that must make the folder, before it calls the root helper (owner decisions O15, O19)."""
+    homes, world = tmp_path / "homes", HelperWorld()
 
-    def stage(user: str) -> None:
+    def apply(user: str) -> None:
         backend = LaunchdBackend(
             command=WRAPPED,
+            run=launchctl(loaded=False),
+            tool=str,
             home=tmp_path,
             native_log=True,
             home_of=lambda name: homes / name,
             system_dir=tmp_path / "d",
         )
-        backend.stage_system(WRAP_CRON, env=ENV, run_as=user, folder=tmp_path / "staged")
+        backend.apply_system(WRAP_CRON, env=ENV, run_as=user, helper=world.helper())
 
     with pytest.raises(ValueError, match=r"home folder .* of the run-as account 'ghost' does not exist"):
-        stage("ghost")
+        apply("ghost")
     (homes / "ops" / "Library").mkdir(parents=True)
     (homes / "ops" / "Library" / "Logs").write_text("a file where the folder must be", encoding="utf-8")
     with pytest.raises(ValueError, match=r"make it as ops"):
-        stage("ops")
-    assert not (tmp_path / "staged").exists()
+        apply("ops")
+    assert world.runs() == []
 
 
 def test_launchd_status_reads_the_number_of_a_named_exit_code(tmp_path: Path) -> None:
@@ -691,15 +709,95 @@ def test_account_home_is_an_error_on_windows() -> None:
 
 
 def test_the_native_log_folder_is_never_made_as_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A staging run with `sudo` would make a root-owned folder in the run-as account's home, and launchd's file there
-    would fail again with exit 78 (review A29). The install refuses before it makes the folder or stages a file: it
-    prints its root steps and runs as the operator (spec §7)."""
+    """An install run with `sudo` would make a root-owned folder in the run-as account's home, and launchd's file there
+    would fail again with exit 78 (review A29). The install refuses before it makes the folder or calls the root helper:
+    it runs as the operator, and the helper does the root steps (spec §7, O19)."""
     homes = tmp_path / "homes"
     (homes / "ops").mkdir(parents=True)
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    world = HelperWorld()
     backend = LaunchdBackend(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=lambda user: homes / user, system_dir=tmp_path / "d"
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=lambda user: homes / user,
+        system_dir=tmp_path / "d",
     )
     with pytest.raises(ValueError, match="not as root"):
-        backend.stage_system(WRAP_CRON, env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert not (homes / "ops" / "Library").exists() and not (tmp_path / "staged").exists()
+        backend.apply_system(WRAP_CRON, env=ENV, run_as="ops", helper=world.helper())
+    assert not (homes / "ops" / "Library").exists() and world.runs() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's account needs a POSIX user database")
+def test_a_user_mode_native_folder_names_the_real_uids_account_not_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviews A and B, outside round 2 of Task 28: in user mode the account that must make the native log's folder is
+    the real uid's, as for the root helper (O19-IMPL-20). USER and LOGNAME belong to the caller's shell."""
+    assert sys.platform != "win32"  # tells the type checker that this is the POSIX branch
+    import pwd
+
+    real = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setenv("USER", f"{real}-other")
+    monkeypatch.setenv("LOGNAME", f"{real}-other")
+    backend = LaunchdBackend(
+        command=WRAPPED, run=launchctl(loaded=False), tool=str, home=tmp_path / "absent", native_log=True
+    )
+    with pytest.raises(ValueError, match=rf"of the run-as account {re.escape(repr(real))} does not exist"):
+        backend.install(WRAP_CRON, system=False, env=ENV)
+
+
+def _other_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A HOME that is not the real uid's home, as a caller's shell can set it."""
+    other = tmp_path / "other-home"
+    other.mkdir()
+    monkeypatch.setenv("HOME", str(other))
+    return other
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's home needs a POSIX user database")
+def test_the_real_home_is_the_real_uids_home_not_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review A, round 3 of Task 28: a user-mode install places its files in the real uid's home from the user
+    database, the home that launchd and systemd read; HOME belongs to the caller's shell."""
+    assert sys.platform != "win32"  # tells the type checker that this is the POSIX branch
+    import pwd
+
+    from lakehouse.schedule.base import real_home
+
+    other = _other_home(tmp_path, monkeypatch)
+    assert real_home() == Path(pwd.getpwuid(os.getuid()).pw_dir) != other
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's home needs a POSIX user database")
+def test_a_user_mode_launchd_task_uses_the_real_uids_home_not_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user-mode LaunchAgent and its native capture are in the real uid's home, not in HOME (review A, round 3)."""
+    assert sys.platform != "win32"  # tells the type checker that this is the POSIX branch
+    import pwd
+
+    other = _other_home(tmp_path, monkeypatch)
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    native = LaunchdBackend(command=WRAPPED, native_log=True).native_log_path(system=False, run_as=None)
+    assert native is not None and native.is_relative_to(real) and not native.is_relative_to(other)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's home needs a POSIX user database")
+def test_a_user_mode_systemd_timer_is_looked_up_in_the_real_uids_home_not_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timer under HOME's ~/.config/systemd/user is not the account's: systemd --user reads the real uid's home
+    (review A, round 3). The task name is unique, so the real home holds no such timer."""
+    other = _other_home(tmp_path, monkeypatch)
+    name = f"lakehouse-home-probe-{os.getpid()}"
+    folder = other / ".config" / "systemd" / "user"
+    folder.mkdir(parents=True)
+    (folder / f"{name}.timer").write_text("[Timer]\nOnCalendar=*-*-* 03:00:00\n", encoding="utf-8")
+
+    def run(argv: Sequence[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+    status = SystemdBackend(name=name, command=COMMAND, run=run, tool=str, system_dir=tmp_path / "none").status()
+    assert status.installed is False

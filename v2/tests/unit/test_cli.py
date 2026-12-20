@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from clikit import Cli, FakeBackend, Recorder, backend_factory, refused_commands
+from clikit import Cli, FakeBackend, FakeHelperBackend, Recorder, backend_factory, refused_commands
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
 
@@ -36,6 +36,7 @@ from lakehouse.install.manifest import InstallManifest, TaskRecord, manifest_pat
 from lakehouse.resolve.decisions import DecisionStore, MustLink
 from lakehouse.resolve.model import RecordRef
 from lakehouse.runs.run import RunCounts, RunError, RunResult, reparse_matches, run_ingestion
+from lakehouse.schedule.roothelper import SystemApply, setup_hint
 from lakehouse.services.account import AccountService
 from lakehouse.services.settings import SettingsService
 from lakehouse.storage.base import Storage
@@ -575,6 +576,39 @@ def test_schedule_install_uninstall_status(tmp_path: Path, env: dict[str, str]) 
     assert nowhere("schedule", "status")[0] == 0
     assert nowhere("schedule", "uninstall")[0] == 0 and backend.calls[-1] == ("uninstall", None)
     assert nowhere("schedule", "install")[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("applied", "code"),
+    [
+        (SystemApply("current", "nothing to do"), 0),
+        (SystemApply("applied", "launchd loaded the job"), 0),
+        (SystemApply("stale", "the root helper is missing", setup_hint(None)), 1),
+    ],
+    ids=["current", "applied", "stale"],
+)
+def test_schedule_install_on_macos_system_mode_applies_through_the_root_helper(
+    applied: SystemApply, code: int, tmp_path: Path, env: dict[str, str]
+) -> None:
+    """Owner decision O19: on macOS no root step waits for the owner. The JSON line names the helper's result and, when
+    the helper is not set up, the one setup command; it has no `commands` and no `staged` key. A stale task fails the
+    command and is not recorded in the manifest as installed."""
+    shell = {**env, "PATH": "/bin"}
+    assert Cli(shell)("init", "--lake", str(tmp_path / "lake"), "--mode", "system", "--run-as", "ops")[0] == 0
+    backend, helper = FakeHelperBackend(applied), object()
+    c = Cli(shell, schedule_backend=backend_factory(backend), root_helper=lambda: helper)
+    assert c("config", "set", "schedule.cron", "0 6 * * *")[0] == 0
+    assert c("config", "set", "schedule.enabled", "true")[0] == 0
+    out, [line] = c("schedule", "install")
+    assert (out, line["mode"], line["status"]) == (code, "system", "failed" if code else "ok")
+    assert "commands" not in line and "staged" not in line
+    assert (line["root"], line["detail"], line.get("setup")) == (applied.state, applied.detail, applied.setup)
+    assert backend.calls == [("apply", ("0 6 * * *", "ops", helper))]
+    manifest = read_manifest(manifest_path(shell))
+    assert manifest is not None and (manifest.schedule is not None) == (applied.state != "stale")
+    out, [line] = c("schedule", "uninstall")
+    assert (out, line["root"], line.get("setup")) == (code, applied.state, applied.setup) and "commands" not in line
+    assert backend.calls[-1] == ("remove", helper)
 
 
 def test_config_show_and_set(tmp_path: Path, env: dict[str, str]) -> None:

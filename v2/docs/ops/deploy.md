@@ -50,19 +50,23 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    no secret; a guard refuses a secret name in it. Proves: `lake.roots`, `lake.catalog`.
 3. **The first release.** From a workstation: `uv run lakehouse deploy <host>` ("Deploy a release" below). Proves:
    `install.code`, `install.venv`.
-4. **The schedule.** `lakehouse schedule install` on the install. In system mode it stages the task file under
-   `<install root>/staged` and prints the `sudo` commands; **(owner)** run them. Each command copies a staged file
-   into a new file that only root can read or write, checks its SHA-256 against the rendered file, and only then
+4. **The schedule.** `lakehouse schedule install` on the install. On macOS in system mode no root step needs the
+   owner (owner decision O19): the command applies the LaunchDaemon through the root helper ("The root helper
+   (macOS)" below). When the installed plist is the rendered one and launchd holds the job, its JSON line says
+   `"root": "current"` and nothing changes. Else the helper installs and loads it (`"root": "applied"`). A helper
+   that is not set up gives `"root": "stale"`, exit 1 and the setup command in `"setup"`. Before the helper call, the
+   command makes the folder of launchd's native log, `~/Library/Logs/lakehouse/` of the run-as account, on the
+   internal disk: launchd cannot create that log on an external disk such as the Mac's `Development`, and it then
+   never starts the task (owner decision O15). On Linux and Windows in system mode the command stages the task file
+   under `<install root>/staged` and prints the `sudo` commands; **(owner)** run them. Each command copies a staged
+   file into a new file that only root can read or write, checks its SHA-256 against the rendered file, and only then
    installs it, so a staged file that changed after the render never reaches its place, and the copy is always
-   removed (owner decision O12). On macOS the steps then stop the loaded job, wait until launchd has removed it (at
-   most its stop time plus 15 seconds), and load the new one: `launchctl bootout` returns before the removal, and a
-   `bootstrap` before it fails with `Bootstrap failed: 5: Input/output error` (owner decision O18). Run them in a
-   shell on the install machine: from a workstation, log in with `ssh <user>@<host>` and paste them at its prompt. A one-line `ssh <host> '<commands>'` from Windows PowerShell 5.1
-   loses the commands' inner double quotes, and cmd splits it at `&&`. On macOS the staging also makes the folder of
-   launchd's native log, `~/Library/Logs/lakehouse/` of the run-as account, on the internal disk: launchd cannot create
-   that log on an external disk such as the Mac's `Development`, and it then never starts the task (owner decision
-   O15). On Windows the commands are for an elevated PowerShell. Proves: `schedule.task`, `schedule.preflight`.
-5. **The web service.** `lakehouse service install`; in system mode the same **(owner)** step. Proves: `service.web`,
+   removed (owner decision O12). Run them in a shell on the install machine: from a workstation, log in with `ssh
+   <user>@<host>` and paste them at its prompt. A one-line `ssh <host> '<commands>'` from Windows PowerShell 5.1
+   loses the commands' inner double quotes, and cmd splits it at `&&`. On Windows the commands are for an elevated
+   PowerShell. Proves: `schedule.task`, `schedule.preflight`.
+5. **The web service.** `lakehouse service install`: on macOS in system mode through the root helper, as in step 4;
+   on Linux and Windows in system mode the same **(owner)** step. Proves: `service.web`,
    `service.hold`, `service.secrets_age`. On Windows a watchdog trigger starts the task every minute and does nothing
    while the wrapper runs, so a dead wrapper runs again within about a minute (Task Scheduler's restart settings do
    not do it). So `schtasks /End` is not a lasting stop there: the lasting stop is `lakehouse service uninstall`. No
@@ -70,7 +74,7 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    window.
 6. **(owner) The operator account.** `lakehouse account create <name>` prompts for the password. Proves:
    `account.operator`.
-7. **The check.** `lakehouse doctor` runs the 17 local checks (`--json` gives one object per check; exit 1 when one
+7. **The check.** `lakehouse doctor` runs the 18 local checks (`--json` gives one object per check; exit 1 when one
    fails). `lakehouse status` shows the last runs with their reasons, the compute completeness per step and provider,
    the lease, the next scheduled run and the deployed build. `lakehouse run --preflight` checks every step of a run up
    to the lease and writes nothing.
@@ -116,8 +120,50 @@ tool runs by the absolute path of the manifest.
 A release that changes a task or service definition (0.3.2: `-P` on each Python command and the install root as the
 working folder, owner decision O16) leaves the installed definitions `stale` until they are installed again: `doctor`
 fails `schedule.task` and `service.web` with the commands. Run `lakehouse schedule install` and `lakehouse service
-install` on the install; in system mode **(owner)** run the printed `sudo` commands (step 4 and step 5 of "An install
-that runs unattended": log in with `ssh`, then paste them at the prompt).
+install` on the install. On macOS in system mode the root helper applies them. On Linux and Windows in system mode
+**(owner)** run the printed `sudo` commands (step 4 and step 5 of "An install that runs unattended": log in with
+`ssh`, then paste them at the prompt).
+
+### The root helper (macOS)
+
+On macOS in system mode, a root helper installs, loads and removes the install's LaunchDaemons, so no root step needs
+the owner at the Mac (owner decision O19; spec §7; ADR-021).
+
+- **The one-time setup (owner).** Deploy the commit first. Then, on the workstation, from `v2/`: `uv run lakehouse
+  deploy <host> --root-setup [--commit <commit>]` (default `HEAD`). Its first JSON line names the commit and the
+  SHA-256 of `deploy/macos/root-helper-setup.sh` at that commit, read from the workstation's git; it never reads the
+  host's `BUILD.json`. It then runs `ssh -t <host> sudo /bin/sh -c '...'`: type the Mac's password at the `sudo`
+  prompt, and nothing else. On the host, that command copies the release's setup script into a root-only folder,
+  checks the copy against the SHA-256, runs it and removes the folder. A release that holds another script stops the
+  setup, and the message names the commit to deploy first. The last JSON line gives `"root_setup"` (the exit code).
+- **What the setup does.** It installs `/Library/PrivilegedHelperTools/lakehouse-launchd` (`root:wheel`, `0755`)
+  after it checks the helper against the digest written in the script. It writes `/etc/sudoers.d/lakehouse-launchd`
+  and checks it with `visudo`. It makes `/private/var/db/lakehouse-launchd` (`root:wheel`, `0700`), the parent of the
+  helper's run folders. It never edits `/etc/sudoers`: it stops when that file has no `#includedir
+  /private/etc/sudoers.d` line. Run again, it replaces both files.
+- **The sudoers file** holds two lines: `<run-as account> ALL=(root) NOPASSWD: NOSETENV:
+  /Library/PrivilegedHelperTools/lakehouse-launchd` and `Defaults!/Library/PrivilegedHelperTools/lakehouse-launchd
+  !env_keep`. So the account runs the helper, and no other command, without a password, and sudo passes it no
+  variable of the account.
+- **The refusals of `--root-setup`.** A host with `ssh = local` (the script must come from the workstation's git), a
+  run without a terminal (the `sudo` prompt needs one), a commit without the setup script, an install that is not in
+  system mode, and a host that is not macOS. `--root-setup` takes no `--rollback`, `--reactivate` or `--confirm`, and
+  no HF host.
+- **What the helper does.** `sudo -n /Library/PrivilegedHelperTools/lakehouse-launchd install <label> [<cron
+  text>]`, with the plist on its standard input, or `remove <label>`. It loads only a LaunchDaemon that runs as the
+  calling account, under a `lakehouse-v2-` label, with the keys that the lakehouse renderers write; a log path must be
+  a file in `~/Library/Logs/lakehouse/` of that account, and neither the file nor its folder may be a symlink. It
+  refuses anything else with exit 64 and one line that names the check, before it changes a file. It then stops the
+  loaded job and waits until launchd has removed it, for at most the new plist's `ExitTimeOut` plus 15 seconds
+  (`launchctl bootout` returns before the removal, and a `bootstrap` before it fails; owner decision O18). Then it
+  installs the files and loads the job. A job that launchd still holds after the wait gives exit 75 and changes
+  nothing: run the install again. launchd's own refusal of the load gives its exit code (5).
+- **Who calls it.** `schedule install` and `uninstall`, `service install` and `uninstall`, and the Settings page when
+  it saves, pauses or resumes the schedule. Each JSON line holds `"root"` (`current`, `applied` or `stale`),
+  `"detail"`, and `"setup"` when the helper is not set up; `stale` exits 1, and the install manifest records the task
+  only when it is `current` or `applied`.
+- **After a release that changes the helper**, `doctor` check `root.helper` fails (the SHA-256 differs) and the
+  installs give `stale` with the setup command: run the setup again with that release's commit.
 
 ### Move a lake
 
@@ -126,8 +172,8 @@ local install, run each command on the install with `LAKEHOUSE_CONFIG_DIR` set t
 `config_dir` of its hosts-file entry; "The Mac Mini" below names the Mac's), so that `relocate` finds the bootstrap
 file and the install manifest:
 
-1. Stop the web service: `lakehouse service uninstall` (in system mode it prints the `sudo` commands; **(owner)** run
-   them).
+1. Stop the web service: `lakehouse service uninstall` (on macOS in system mode the root helper removes it; on Linux
+   and Windows in system mode it prints the `sudo` commands; **(owner)** run them).
 2. Move the lake folder and its restricted folder while no run holds the lease and none is due (`lakehouse status`
    shows both).
 3. Run `lakehouse relocate --from <old root> --to <new root>`. Add `--from-restricted <old> --to-restricted <new>`
@@ -139,8 +185,8 @@ file and the install manifest:
    manifest keeps its task records and its credentials file. A second `relocate` is refused, because the catalog
    already names the new roots.
 4. Render the task files again, because they still hold the old roots: `lakehouse schedule install`, then `lakehouse
-   service install` (in system mode each prints its `sudo` commands; **(owner)** run them). Then run `lakehouse
-   doctor`.
+   service install` (on macOS in system mode the root helper applies each; on Linux and Windows in system mode each
+   prints its `sudo` commands; **(owner)** run them). Then run `lakehouse doctor`.
 
 On an HF lake, `relocate` runs only inside an HF Job that the owner launches (`README.md`, "Other commands").
 
@@ -152,8 +198,9 @@ On an HF lake, `relocate` runs only inside an HF Job that the owner launches (`R
 - The lake (`lake/`), the restricted root (`lake-restricted/`) and the config folder are siblings of `releases/` and
   `current`, outside every release. The restricted root must exist as a folder, or the app refuses to start; an empty
   folder is correct when there are no private matches.
-- The schedule and the web service run in system mode as the operator, from launchd LaunchDaemons that only the owner
-  installs (`sudo`).
+- The schedule and the web service run in system mode as the operator, from launchd LaunchDaemons that the root
+  helper installs ("The root helper (macOS)" above). The owner sets the helper up once, from the workstation:
+  `uv run lakehouse deploy mac-mini --root-setup --commit <the deployed commit>`.
 - Until its first `lakehouse deploy`, the Mac ran from a `v2/` copy that a tar over SSH refreshed and from `env.sh`
   beside the lake. The migration (spec §14.1) replaces both; the old `v2/` folder stays until the owner approves its
   removal.
