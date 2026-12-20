@@ -11,20 +11,23 @@ wrapper that nothing starts again; and a Windows task that opens a console windo
 from __future__ import annotations
 
 import hashlib
+import os
 import plistlib
 import re
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 from defusedxml import ElementTree
+from helperkit import HelperWorld, launchctl
 
 from lakehouse.errors import ServiceError
 from lakehouse.schedule.base import WINDOWS_SCHTASKS, command_line, verified_root_copy, verified_task_step
 from lakehouse.schedule.windows import entry_arguments
-from lakehouse.service.base import SERVICE_NAME, service_for_host
+from lakehouse.service.base import SERVICE_NAME, StagedService, service_for_host
 from lakehouse.service.launchd import SERVICE_STOP_SECONDS, LaunchdService
 from lakehouse.service.systemd import SystemdService
 from lakehouse.service.windows import WindowsService
@@ -290,24 +293,31 @@ def test_windows_system_install_and_removal_end_the_running_wrapper_first(tmp_pa
     )
 
 
-def test_posix_system_services_install_the_staged_file_through_the_check(tmp_path: Path) -> None:
-    """Root installs the staged unit or plist only from a checked copy (owner decision O12): no `sudo cp` of a file
-    that the operator's account can still change."""
-    daemons, units = Path("/Library/LaunchDaemons"), Path("/etc/systemd/system")
+def test_a_macos_system_service_makes_its_native_folder_before_the_root_helper(tmp_path: Path) -> None:
+    """The native capture's folder is made as the operator, never by a root step (O12, O15), and before the root helper
+    loads the LaunchDaemon (O19); there are no printed root steps on macOS."""
     (tmp_path / "homes" / "ops").mkdir(parents=True)
+    world = HelperWorld()
     launchd = LaunchdService(
-        command=WRAPPED, home=tmp_path, native_log=True, home_of=_homes(tmp_path), system_dir=daemons
+        command=WRAPPED,
+        run=launchctl(loaded=False),
+        tool=str,
+        home=tmp_path,
+        native_log=True,
+        home_of=_homes(tmp_path),
+        system_dir=tmp_path / "LaunchDaemons",
     )
-    steps = launchd.stage_system(env=ENV, run_as="ops", folder=tmp_path / "staged")
-    assert _native(tmp_path / "homes" / "ops").parent.is_dir()  # made as the operator, never by a root step (O12, O15)
-    [plist] = steps.files
-    digest = hashlib.sha256(plist.read_bytes()).hexdigest()
-    assert steps.commands == (
-        verified_root_copy(plist, daemons / plist.name, digest=digest, group="wheel", sha256="shasum -a 256"),
-        f"sudo launchctl bootout system/{SERVICE_NAME} || true",
-        f"for i in $(seq 1 75); do launchctl print system/{SERVICE_NAME} >/dev/null 2>&1 || break; sleep 1; done",
-        f"sudo launchctl bootstrap system {command_line([str(daemons / plist.name)])}",
-    )
+    assert not isinstance(launchd, StagedService)
+    assert launchd.apply_system(env=ENV, run_as="ops", helper=world.helper()).state == "applied"
+    assert _native(tmp_path / "homes" / "ops").parent.is_dir()
+    [(argv, plist)] = world.runs()
+    assert argv[3:] == ["install", SERVICE_NAME] and plist is not None and b"<key>UserName</key>" in plist
+
+
+def test_posix_system_services_install_the_staged_file_through_the_check(tmp_path: Path) -> None:
+    """Root installs the staged unit only from a checked copy (owner decision O12): no `sudo cp` of a file that the
+    operator's account can still change."""
+    units = Path("/etc/systemd/system")
     systemd = SystemdService(command=WRAPPED, home=tmp_path, system_dir=units)
     unit_steps = systemd.stage_system(env=ENV, run_as="ops", folder=tmp_path / "staged-units")
     [unit] = unit_steps.files
@@ -317,3 +327,47 @@ def test_posix_system_services_install_the_staged_file_through_the_check(tmp_pat
         "sudo systemctl daemon-reload",
         f"sudo systemctl enable --now {unit.name}",
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's account needs a POSIX user database")
+def test_a_user_mode_service_native_folder_names_the_real_uids_account_not_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reviews A and B, outside round 2 of Task 28: the user-mode service names the real uid's account, as the root
+    helper does (O19-IMPL-20)."""
+    assert sys.platform != "win32"  # tells the type checker that this is the POSIX branch
+    import pwd
+
+    real = pwd.getpwuid(os.getuid()).pw_name
+    monkeypatch.setenv("USER", f"{real}-other")
+    monkeypatch.setenv("LOGNAME", f"{real}-other")
+    backend = LaunchdService(
+        command=WRAPPED, run=launchctl(loaded=False), tool=str, home=tmp_path / "absent", native_log=True
+    )
+    with pytest.raises(ValueError, match=rf"of the run-as account {re.escape(repr(real))} does not exist"):
+        backend.install_user(env=ENV)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the real uid's home needs a POSIX user database")
+def test_a_user_mode_service_uses_the_real_uids_home_not_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user-mode LaunchAgent, its native capture and the systemd --user unit are in the real uid's home, not in
+    HOME (review A, round 3 of Task 28)."""
+    assert sys.platform != "win32"  # tells the type checker that this is the POSIX branch
+    import pwd
+
+    other = tmp_path / "other-home"
+    monkeypatch.setenv("HOME", str(other))
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    native = LaunchdService(command=WRAPPED, native_log=True).native_log_path(system=False, run_as=None)
+    assert native is not None and native.is_relative_to(real) and not native.is_relative_to(other)
+
+    name = f"lakehouse-home-probe-{os.getpid()}"
+    folder = other / ".config" / "systemd" / "user"
+    folder.mkdir(parents=True)
+    (folder / f"{name}.service").write_text("[Service]\n", encoding="utf-8")
+
+    def run(argv: Sequence[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+    status = SystemdService(name=name, command=WRAPPED, run=run, tool=str, system_dir=tmp_path / "none").status()
+    assert status.installed is False

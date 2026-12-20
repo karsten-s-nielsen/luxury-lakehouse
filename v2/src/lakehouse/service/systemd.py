@@ -23,6 +23,7 @@ from lakehouse.schedule.base import (
     compare_files,
     file_digest,
     read_installed,
+    real_home,
     resolve_tool,
     stage_files,
     unit_keys,
@@ -91,7 +92,7 @@ class SystemdService:
         self._command = list(command)
         self._run = run
         self._tool = tool
-        self._home = home if home is not None else Path.home()
+        self._home = home if home is not None else real_home()
         self._system_dir = system_dir
         self._working_dir = working_dir
 

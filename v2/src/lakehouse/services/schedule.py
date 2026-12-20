@@ -1,6 +1,8 @@
 """The schedule's service (spec §18; plan Task 25): saving the schedule setting, then applying it.
 
-Locally, an enabled schedule installs the native OS task (idempotent) and a disabled one removes it. On HF, an enabled
+Locally, an enabled schedule installs the native OS task (idempotent) and a disabled one removes it. In system mode
+the web process cannot install the OS task: on macOS the root helper applies it at once (local-install spec §7, owner
+decision O19); elsewhere the files are staged and an administrator runs the printed commands. On HF, an enabled
 schedule reschedules and resumes the owner-created scheduled job and a disabled one suspends it; nothing creates a job
 or sends a secret. The setting is saved first, so a failure to apply it is visible against the saved value.
 
@@ -17,10 +19,19 @@ from typing import Final, Protocol, runtime_checkable
 
 from lakehouse.config.model import ScheduleConfig
 from lakehouse.runs.run import EXIT_CODES
-from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleBackend, ScheduleStatus, rendered_digest
+from lakehouse.schedule.base import (
+    Drift,
+    HelperSchedule,
+    PrivilegedSteps,
+    ScheduleBackend,
+    ScheduleStatus,
+    StagedSchedule,
+    rendered_digest,
+)
+from lakehouse.schedule.roothelper import RootHelper, SystemApply, setup_hint
 from lakehouse.services.settings import SettingsService
 
-__all__ = ["HfSchedule", "ScheduleService", "ScheduleState", "last_result_text"]
+__all__ = ["HfSchedule", "ScheduleSaved", "ScheduleService", "ScheduleState", "applied_text", "last_result_text"]
 
 #: The two results of the Windows Task Scheduler that are not the result of a start: the task has not run yet
 #: (`SCHED_S_TASK_HAS_NOT_RUN`, 0x41303) and the task runs now (`SCHED_S_TASK_RUNNING`, 0x41301).
@@ -66,13 +77,33 @@ class HfSchedule(Protocol):
 
 @dataclass(frozen=True)
 class ScheduleState:
-    """The OS task against the saved schedule (local-install spec §7): its status, its drift (None on HF), and the
-    exact commands that make a system-mode task current (empty when it is current, and in user mode, where saving the
-    schedule installs it)."""
+    """The OS task against the saved schedule (local-install spec §7): its status, its drift (None on HF), the exact
+    commands that make a system-mode task current (empty when it is current, in user mode, where saving the schedule
+    installs it, and on macOS, where the root helper applies it), and the one setup command when a macOS system-mode
+    install has no healthy root helper (owner decision O19)."""
 
     status: ScheduleStatus
     drift: Drift | None
     commands: tuple[str, ...] = ()
+    setup: str | None = None
+
+
+@dataclass(frozen=True)
+class ScheduleSaved:
+    """What saving the schedule did: the OS task's status and, on a macOS system-mode install, the root helper's
+    result (None elsewhere)."""
+
+    status: ScheduleStatus
+    applied: SystemApply | None = None
+
+
+def applied_text(applied: SystemApply) -> str:
+    """The root helper's result in words, for the Settings page: what launchd did, or why the task is stale and the
+    one setup command."""
+    if applied.state != "stale":
+        return applied.detail
+    setup = f"; set up the root helper with {applied.setup}" if applied.setup else ""
+    return f"the OS task is stale: {applied.detail}{setup}"
 
 
 class ScheduleService:
@@ -85,6 +116,7 @@ class ScheduleService:
         system: bool = False,
         run_as: str | None = None,
         stage_folder: Path | None = None,
+        helper: RootHelper | None = None,
     ) -> None:
         self._settings = settings
         self._backend = backend
@@ -92,6 +124,7 @@ class ScheduleService:
         self._system = system
         self._run_as = run_as
         self._stage_folder = stage_folder
+        self._helper = helper
 
     @property
     def task_env(self) -> dict[str, str]:
@@ -101,6 +134,11 @@ class ScheduleService:
     @property
     def system(self) -> bool:
         return self._system
+
+    @property
+    def helper_mode(self) -> bool:
+        """A system-mode task that the root helper of macOS applies (owner decision O19), not printed root steps."""
+        return self._system and isinstance(self._backend, HelperSchedule)
 
     def get(self) -> ScheduleStatus:
         return self._backend.status()
@@ -117,13 +155,23 @@ class ScheduleService:
         """System mode, without Python as root (spec §7): the task's files in the install folder, and the commands."""
         if self._stage_folder is None:
             raise ValueError("a system-mode task is staged in the install folder: write the manifest (lakehouse init)")
-        return self._native().stage_system(
+        return self._staged().stage_system(
             self._saved_cron(), env=self._env, run_as=self._run_as, folder=self._stage_folder
         )
 
     def removal(self) -> tuple[str, ...]:
         """System mode: the commands that remove the OS task."""
-        return self._native().system_removal()
+        return self._staged().system_removal()
+
+    def apply(self) -> SystemApply:
+        """System mode on macOS (owner decision O19): put the saved schedule in force through the root helper."""
+        return self._helper_backend().apply_system(
+            self._saved_cron(), env=self._env, run_as=self._run_as, helper=self._root_helper()
+        )
+
+    def remove(self) -> SystemApply:
+        """System mode on macOS (owner decision O19): remove the OS task through the root helper."""
+        return self._helper_backend().remove_system(self._root_helper())
 
     def digest(self) -> str:
         """The digest of the rendered task files: the install manifest records the installed task by it (spec §9)."""
@@ -139,12 +187,22 @@ class ScheduleService:
         cfg = self._settings.load()[0].schedule
         if cfg.enabled and cfg.cron is not None:
             drift = backend.drift(cfg.cron, system=self._system, env=self._env, run_as=self._run_as)
+            if drift.state != "current" and self.helper_mode:
+                return ScheduleState(status, drift, setup=self._setup())
             if drift.state != "current" and self._system:
                 return ScheduleState(status, drift, self.stage().commands)
             return ScheduleState(status, drift)
         if status.installed:  # the saved schedule is off, and the OS task still runs
-            return ScheduleState(status, Drift("stale", ("enabled",)), backend.system_removal() if self._system else ())
+            stale = Drift("stale", ("enabled",))
+            if self.helper_mode:
+                return ScheduleState(status, stale, setup=self._setup())
+            return ScheduleState(status, stale, self._staged().system_removal() if self._system else ())
         return ScheduleState(status, Drift("current"))
+
+    def _setup(self) -> str | None:
+        """The one setup command when the root helper is not healthy for the run-as account (owner decision O19)."""
+        account = (self._run_as or "").partition(":")[0]
+        return None if self._root_helper().state(account) == "ok" else setup_hint(None)
 
     def uninstall(self) -> ScheduleStatus:
         """`lakehouse schedule uninstall` in user mode: remove the native OS task; the saved setting stays."""
@@ -174,9 +232,27 @@ class ScheduleService:
             raise ValueError("on HF the owner-created scheduled job holds the schedule: change it on the Schedule page")
         return self._backend
 
-    def set(self, cfg: ScheduleConfig, *, expected_version: int, operator: str) -> ScheduleStatus:
-        """Save the schedule, then apply it. In system mode the web process cannot install the OS task (it runs as the
-        operator): it stages the files, and the page shows the commands (`state`); it never installs a second,
+    def _staged(self) -> StagedSchedule:
+        backend = self._native()
+        if not isinstance(backend, StagedSchedule):
+            raise ValueError("on macOS the root helper applies a system-mode task: lakehouse schedule install")
+        return backend
+
+    def _helper_backend(self) -> HelperSchedule:
+        backend = self._native()
+        if not isinstance(backend, HelperSchedule):
+            raise ValueError("only launchd applies a system-mode task through the root helper (macOS)")
+        return backend
+
+    def _root_helper(self) -> RootHelper:
+        if self._helper is None:
+            raise ValueError("a macOS system-mode install applies its task through the root helper: none is given")
+        return self._helper
+
+    def set(self, cfg: ScheduleConfig, *, expected_version: int, operator: str) -> ScheduleSaved:
+        """Save the schedule, then apply it. In system mode the web process cannot install the OS task itself (it runs
+        as the operator): on macOS the root helper applies it at once and the result says what launchd did (O19);
+        elsewhere it stages the files, and the page shows the commands (`state`). It never installs a second,
         user-level task (spec §7)."""
         service = self._service()
         settings, _ = service.load()
@@ -190,6 +266,9 @@ class ScheduleService:
                 backend.resume()
             else:
                 backend.suspend()
+        elif self.helper_mode:
+            applied = self.apply() if cfg.enabled and cfg.cron is not None else self.remove()
+            return ScheduleSaved(backend.status(), applied)
         elif self._system:
             if cfg.enabled and cfg.cron is not None:
                 self.stage()
@@ -197,4 +276,4 @@ class ScheduleService:
             backend.install(cfg.cron, system=False, env=self._env, run_as=self._run_as)
         else:
             backend.uninstall()
-        return backend.status()
+        return ScheduleSaved(backend.status())

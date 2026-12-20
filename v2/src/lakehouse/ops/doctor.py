@@ -50,6 +50,7 @@ from lakehouse.mask import Masker, secret_values
 from lakehouse.ops.preflight import ListPining, active_pining
 from lakehouse.runs.failures import list_failure_records
 from lakehouse.schedule.base import TASK_NAME, ScheduleBackend
+from lakehouse.schedule.roothelper import HELPER_PATH, STATE_TEXT, RootHelper, setup_hint
 from lakehouse.service.base import (
     SERVICE_NAME,
     WEB_LOG,
@@ -226,6 +227,7 @@ class DoctorContext:
     open_files: Callable[[], int | None] = reachable_open_files
     free_bytes: Callable[[Path], int] = free_bytes
     platform: str = sys.platform
+    root_helper: Callable[[], RootHelper] = RootHelper
 
 
 class _Skip(Exception):  # noqa: N818 - a check's outcome, not an error
@@ -503,8 +505,7 @@ def _schedule_task(probe: _Probe) -> Finding:
     drift = backend.drift(schedule.cron, system=system, env=task_environment(manifest), run_as=manifest.run_as)
     if drift.state != "current":
         differing = f": {', '.join(drift.differing)}" if drift.differing else ""
-        fix = "lakehouse schedule install (in system mode it stages the files and prints the sudo commands)"
-        return "fail", f"the OS task is {drift.state}{differing}", fix
+        return "fail", f"the OS task is {drift.state}{differing}", _install_fix(probe, "schedule")
     status = backend.status()
     last = last_result_text(status)
     if _launchd_could_not_start(status.backend, status.last_result):
@@ -527,7 +528,7 @@ def _service_web(probe: _Probe) -> Finding:
     drift = backend.drift(system=system, env=service_environment(manifest), run_as=manifest.run_as)
     if drift.state != "current":
         differing = f": {', '.join(drift.differing)}" if drift.differing else ""
-        return "fail", f"the OS service is {drift.state}{differing}", "lakehouse service install"
+        return "fail", f"the OS service is {drift.state}{differing}", _install_fix(probe, "service")
     log = Path(manifest.log_dir) / WEB_LOG
     status = probe.service_status
     if not status.running:
@@ -679,6 +680,33 @@ def _config_retired_keys(probe: _Probe) -> Finding:
     return "ok", "no retired key", None
 
 
+def _helper_mode(probe: _Probe, manifest: InstallManifest) -> bool:
+    """A macOS system-mode install: the root helper loads its LaunchDaemons (owner decision O19)."""
+    return probe.ctx.platform == "darwin" and manifest.mode == "system"
+
+
+def _install_fix(probe: _Probe, what: Literal["schedule", "service"]) -> str:
+    """The fix of a stale OS task or service: the install command, which on macOS system mode applies it through the
+    root helper (O19) and elsewhere in system mode stages the files and prints the sudo commands."""
+    manifest = probe.manifest()
+    if _helper_mode(probe, manifest):
+        return f"lakehouse {what} install (it applies the LaunchDaemon through the root helper)"
+    if manifest.mode == "system":
+        return f"lakehouse {what} install (in system mode it stages the files and prints the sudo commands)"
+    return f"lakehouse {what} install"
+
+
+def _root_helper(probe: _Probe) -> Finding:
+    manifest = probe.manifest()
+    if not _helper_mode(probe, manifest):
+        raise _Skip("the root helper is for a macOS system-mode install")
+    account = (manifest.run_as or "").partition(":")[0]
+    state = probe.ctx.root_helper().state(account)
+    if state == "ok":
+        return "ok", f"{HELPER_PATH} is this release's; sudo allows it for {account} (NOSETENV, !env_keep)", None
+    return "fail", STATE_TEXT[state], setup_hint(None)
+
+
 def _service_hold(probe: _Probe) -> Finding:
     manifest = probe.manifest()
     hold = hold_path(manifest)
@@ -719,6 +747,11 @@ CHECKS: Final[tuple[_Check, ...]] = (
     _Check("service.secrets_age", "the web process started after the credentials file changed", _service_secrets_age),
     _Check("config.retired_keys", "the saved config holds no retired key", _config_retired_keys),
     _Check("service.hold", "no hold file is left without a deploy or a restart in progress", _service_hold),
+    _Check(
+        "root.helper",
+        "macOS system mode: the root helper is this release's, root-only, and sudo allows it",
+        _root_helper,
+    ),
 )
 CHECK_IDS: Final = tuple(check.id for check in CHECKS)
 

@@ -1,0 +1,452 @@
+#!/bin/sh
+LC_ALL=C
+export LC_ALL
+# lakehouse-launchd: the root helper of a lakehouse install on macOS (local-install spec section 7, owner decision
+# O19). One sudoers file lets the run-as account run it without a password, without SETENV and without kept
+# variables:
+#   sudo -n /Library/PrivilegedHelperTools/lakehouse-launchd install <label> <cron text>   (the plist on stdin)
+#   sudo -n /Library/PrivilegedHelperTools/lakehouse-launchd install <label>               (a service: no cron)
+#   sudo -n /Library/PrivilegedHelperTools/lakehouse-launchd remove <label>
+# It loads only a LaunchDaemon that runs as the calling account, under a lakehouse-v2- label, with the keys that the
+# lakehouse renderers write. A failed check exits 64 with one line that names it, before anything changes. launchd's
+# error at bootstrap gives its own exit code (5); a job that launchd still holds after the wait gives 75.
+#
+# Its rules, which tests/unit/test_root_helper.py scans for: LC_ALL=C first, because sudo passes LANG and LC_* to
+# this shell, and with a UTF-8 locale a range such as a-z matches upper-case letters; every pattern is an explicit
+# character list (a *_chars variable, with - only last), never a range; the only variables of the caller that it
+# reads are SUDO_USER and SUDO_UID, which sudo sets; every tool runs by its absolute path under env -i (the run
+# function); a signal ends it with 128 plus the signal number after the run folder is removed; and from the stop of
+# the old job to the load of the new one it ignores HUP, INT and TERM.
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+umask 077
+set -f
+
+daemons=/Library/LaunchDaemons
+base=/private/var/db/lakehouse-launchd
+cap=1048576
+margin=15
+tmpdir=$base
+work=
+
+label_chars='abcdefghijklmnopqrstuvwxyz0123456789-'
+cron_chars='0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz*/,@ -'
+account_chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-'
+digit_chars='0123456789'
+
+run() { /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=/var/root TMPDIR="$tmpdir" LANG=C "$@"; }
+
+# The traps call it (shellcheck does not see that).
+# shellcheck disable=SC2329
+cleanup() {
+  if [ -n "$work" ]; then
+    run /bin/rm -rf "$work"
+  fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+refuse() {
+  printf 'lakehouse-launchd: %s\n' "$1" >&2
+  exit 64
+}
+
+fail() {
+  printf 'lakehouse-launchd: %s\n' "$1" >&2
+  exit 1
+}
+
+# One line, as every refusal: install <label> and its cron text (none for a service), or remove <label>.
+usage() {
+  printf '%s\n' 'lakehouse-launchd: usage: install <label> <cron text>, or install <label> for a service (the plist on standard input), or remove <label>' >&2
+  exit 64
+}
+
+# The caller: root through sudo, for an account that is not root, whose uid sudo gives.
+check_caller() {
+  uid=$(run /usr/bin/id -u)
+  if [ "$uid" != 0 ]; then
+    refuse "it runs as root through sudo"
+  fi
+  user=${SUDO_USER-}
+  case $user in
+    ''|root|-*|*[!$account_chars]*) refuse "SUDO_USER must name the calling account, and not root" ;;
+  esac
+  want=${SUDO_UID-}
+  case $want in
+    ''|*[!$digit_chars]*) refuse "SUDO_UID must be the uid of the calling account" ;;
+  esac
+  got=$(run /usr/bin/id -u "$user") || refuse "the account $user does not exist"
+  if [ "$got" != "$want" ]; then
+    refuse "SUDO_UID is not the uid of $user"
+  fi
+}
+
+# The label: lakehouse-v2- and 1 to 40 lower-case letters, digits and dashes.
+check_label() {
+  label=$1
+  case $label in
+    lakehouse-v2-*) ;;
+    *) refuse "the label must start with lakehouse-v2-" ;;
+  esac
+  suffix=${label#lakehouse-v2-}
+  case $suffix in
+    ''|*[!$label_chars]*) refuse "the label must be lakehouse-v2- and lower-case letters, digits or dashes" ;;
+  esac
+  if [ "${#suffix}" -gt 40 ]; then
+    refuse "the label has more than 40 characters after lakehouse-v2-"
+  fi
+}
+
+# The cron text: one line of at most 100 characters (digits, letters, and * / , @ space -).
+check_cron() {
+  cron=$1
+  case $cron in
+    ''|*[!$cron_chars]*) refuse "the cron text must be one line of digits, letters, and * / , @ space or dash" ;;
+  esac
+  if [ "${#cron}" -gt 100 ]; then
+    refuse "the cron text has more than 100 characters"
+  fi
+}
+
+# The parent of the run folders: a real folder, owned by root, with no access for group or other.
+check_base() {
+  if [ -L "$base" ]; then
+    refuse "$base is a symlink: run the root setup again"
+  fi
+  if [ ! -d "$base" ]; then
+    refuse "$base is missing: run the root setup again"
+  fi
+  facts=$(run /usr/bin/stat -f '%u:%Lp' "$base") || fail "cannot read the owner of $base"
+  if [ "$facts" != "0:700" ]; then
+    refuse "$base must be owned by root with mode 0700: run the root setup again"
+  fi
+}
+
+# The JavaScript check: the plist's keys and values (spec section 7), then a new document from the checked values only.
+# It prints ok, or the reason of the first refusal.
+check_json() {
+  run /usr/bin/osascript -l JavaScript - "$work/in.json" "$work/out.json" "$label" "$user" "$home" "$groups" <<'JXA'
+ObjC.import('Foundation');
+
+var KEYS = ['Label', 'UserName', 'GroupName', 'ProgramArguments', 'StartCalendarInterval', 'RunAtLoad', 'KeepAlive',
+  'ProcessType', 'ExitTimeOut', 'SoftResourceLimits', 'EnvironmentVariables', 'WorkingDirectory', 'StandardOutPath',
+  'StandardErrorPath'];
+var REQUIRED = ['Label', 'UserName', 'GroupName', 'ProgramArguments'];
+var INTERVAL_KEYS = ['Minute', 'Hour', 'Day', 'Weekday', 'Month'];
+var INTERVAL_LOW = [0, 0, 1, 0, 1];
+var INTERVAL_HIGH = [59, 23, 31, 7, 12];
+var LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+var DIGITS = '0123456789';
+var NAME_CHARS = LETTERS + DIGITS + '._-';
+var VARIABLE_CHARS = LETTERS + DIGITS + '_';
+
+function refuse(text) {
+  throw new Error(text);
+}
+
+function has(list, item) {
+  return list.indexOf(item) >= 0;
+}
+
+function isDict(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isText(value) {
+  return typeof value === 'string';
+}
+
+function isInteger(value, low, high) {
+  return typeof value === 'number' && isFinite(value) && Math.floor(value) === value && value >= low && value <= high;
+}
+
+function only(text, chars) {
+  for (var i = 0; i < text.length; i += 1) {
+    if (chars.indexOf(text.charAt(i)) < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function exactly(value, key) {
+  var keys = isDict(value) ? Object.keys(value) : [];
+  return keys.length === 1 && keys[0] === key;
+}
+
+function interval(value) {
+  if (!isDict(value)) {
+    refuse('StartCalendarInterval must be an array of dictionaries');
+  }
+  var checked = {};
+  Object.keys(value).forEach(function (key) {
+    var at = INTERVAL_KEYS.indexOf(key);
+    if (at < 0) {
+      refuse('the key StartCalendarInterval.' + key + ' is not allowed');
+    }
+    if (!isInteger(value[key], INTERVAL_LOW[at], INTERVAL_HIGH[at])) {
+      refuse('StartCalendarInterval.' + key + ' must be an integer from ' + INTERVAL_LOW[at] + ' to ' + INTERVAL_HIGH[at]);
+    }
+    checked[key] = value[key];
+  });
+  return checked;
+}
+
+function logPath(key, value, home) {
+  var folder = home + '/Library/Logs/lakehouse/';
+  if (!isText(value) || value.indexOf(folder) !== 0) {
+    refuse(key + ' must be a file in ' + folder);
+  }
+  var name = value.slice(folder.length);
+  if (name === '' || name === '.' || name === '..' || !only(name, NAME_CHARS)) {
+    refuse(key + ' must name a file of letters, digits, dots, dashes or underscores in ' + folder);
+  }
+  return value;
+}
+
+function check(argv) {
+  if (argv.length !== 6) {
+    refuse('the check takes six arguments');
+  }
+  var label = argv[2];
+  var user = argv[3];
+  var home = argv[4];
+  var groups = argv[5].split(' ');
+  if (home === '' || home.charAt(0) !== '/') {
+    refuse('the home folder of ' + user + ' is not an absolute path');
+  }
+  var read = $.NSString.stringWithContentsOfFileEncodingError(argv[0], $.NSUTF8StringEncoding, null);
+  if (read.isNil()) {
+    refuse('the JSON form of the plist cannot be read');
+  }
+  var doc = JSON.parse(read.js);
+  if (!isDict(doc)) {
+    refuse('the plist must be a dictionary');
+  }
+  var keys = Object.keys(doc);
+  keys.forEach(function (key) {
+    if (!has(KEYS, key)) {
+      refuse('the key ' + key + ' is not allowed');
+    }
+  });
+  REQUIRED.forEach(function (key) {
+    if (!has(keys, key)) {
+      refuse('the key ' + key + ' is required');
+    }
+  });
+  var out = {};
+  if (doc.Label !== label) {
+    refuse('Label must be ' + label);
+  }
+  out.Label = label;
+  if (user === '' || doc.UserName !== user) {
+    refuse('UserName must be ' + user + ', the calling account');
+  }
+  out.UserName = user;
+  if (!isText(doc.GroupName) || doc.GroupName === '' || !has(groups, doc.GroupName)) {
+    refuse('GroupName must be one of the groups of ' + user);
+  }
+  out.GroupName = doc.GroupName;
+  var program = doc.ProgramArguments;
+  if (!Array.isArray(program) || program.length === 0 || !program.every(isText)) {
+    refuse('ProgramArguments must be a non-empty array of strings');
+  }
+  out.ProgramArguments = program.slice();
+  if (has(keys, 'StartCalendarInterval')) {
+    if (!Array.isArray(doc.StartCalendarInterval)) {
+      refuse('StartCalendarInterval must be an array of dictionaries');
+    }
+    out.StartCalendarInterval = doc.StartCalendarInterval.map(interval);
+  }
+  if (has(keys, 'RunAtLoad')) {
+    if (typeof doc.RunAtLoad !== 'boolean') {
+      refuse('RunAtLoad must be true or false');
+    }
+    out.RunAtLoad = doc.RunAtLoad;
+  }
+  if (has(keys, 'KeepAlive')) {
+    if (!exactly(doc.KeepAlive, 'SuccessfulExit') || doc.KeepAlive.SuccessfulExit !== false) {
+      refuse('KeepAlive must be exactly SuccessfulExit = false');
+    }
+    out.KeepAlive = {SuccessfulExit: false};
+  }
+  if (has(keys, 'ProcessType')) {
+    if (doc.ProcessType !== 'Background' && doc.ProcessType !== 'Standard') {
+      refuse('ProcessType must be Background or Standard');
+    }
+    out.ProcessType = doc.ProcessType;
+  }
+  if (has(keys, 'ExitTimeOut')) {
+    if (!isInteger(doc.ExitTimeOut, 1, 600)) {
+      refuse('ExitTimeOut must be an integer from 1 to 600');
+    }
+    out.ExitTimeOut = doc.ExitTimeOut;
+  }
+  if (has(keys, 'SoftResourceLimits')) {
+    var limits = doc.SoftResourceLimits;
+    if (!exactly(limits, 'NumberOfFiles') || !isInteger(limits.NumberOfFiles, 1, 1048576)) {
+      refuse('SoftResourceLimits must be exactly NumberOfFiles = an integer from 1 to 1048576');
+    }
+    out.SoftResourceLimits = {NumberOfFiles: limits.NumberOfFiles};
+  }
+  if (has(keys, 'EnvironmentVariables')) {
+    var variables = doc.EnvironmentVariables;
+    if (!isDict(variables)) {
+      refuse('EnvironmentVariables must be a dictionary of strings');
+    }
+    var checked = {};
+    Object.keys(variables).forEach(function (name) {
+      if (name === '' || DIGITS.indexOf(name.charAt(0)) >= 0 || !only(name, VARIABLE_CHARS)) {
+        refuse('the variable name ' + name + ' must be letters, digits or underscores, not first a digit');
+      }
+      if (!isText(variables[name])) {
+        refuse('the variable ' + name + ' must be a string');
+      }
+      checked[name] = variables[name];
+    });
+    out.EnvironmentVariables = checked;
+  }
+  if (has(keys, 'WorkingDirectory')) {
+    if (!isText(doc.WorkingDirectory) || doc.WorkingDirectory.charAt(0) !== '/') {
+      refuse('WorkingDirectory must be an absolute path');
+    }
+    out.WorkingDirectory = doc.WorkingDirectory;
+  }
+  if (has(keys, 'StandardOutPath')) {
+    out.StandardOutPath = logPath('StandardOutPath', doc.StandardOutPath, home);
+  }
+  if (has(keys, 'StandardErrorPath')) {
+    out.StandardErrorPath = logPath('StandardErrorPath', doc.StandardErrorPath, home);
+  }
+  var written = $(JSON.stringify(out)).writeToFileAtomicallyEncodingError(argv[1], true, $.NSUTF8StringEncoding, null);
+  if (!written) {
+    refuse('the checked plist cannot be written');
+  }
+}
+
+function run(argv) {
+  try {
+    check(argv);
+    return 'ok';
+  } catch (error) {
+    return String(error && error.message ? error.message : error);
+  }
+}
+JXA
+}
+
+# A log path of the checked plist: neither the file nor its folder may be a symlink when the helper runs.
+check_log() {
+  path=$(run /usr/bin/plutil -extract "$1" raw -o - "$work/out.plist" 2>/dev/null) || return 0
+  folder=${path%/*}
+  if [ -L "$folder" ] || [ -L "$path" ]; then
+    refuse "$1 $path, or its folder, is a symlink"
+  fi
+}
+
+# The stop of the old job: from here to the load, a signal of the caller cannot stop the helper half way. It waits
+# until launchd no longer holds the job, for at most the given seconds; a job that launchd still holds ends it with
+# exit 75, and nothing changed.
+unload() {
+  trap '' HUP INT TERM
+  run /bin/launchctl bootout "system/$label" >/dev/null 2>&1
+  waited=0
+  while run /bin/launchctl print "system/$label" >/dev/null 2>&1; do
+    if [ "$waited" -ge "$1" ]; then
+      break
+    fi
+    run /bin/sleep 1
+    waited=$((waited + 1))
+  done
+  if run /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+    printf 'lakehouse-launchd: launchd still holds %s after %s s; nothing changed\n' "$label" "$waited" >&2
+    exit 75
+  fi
+}
+
+# The wait: the plist's ExitTimeOut (1 to 600; 600 when it has none) plus the margin in which launchd removes the job.
+wait_limit() {
+  timeout=$(run /usr/bin/plutil -extract ExitTimeOut raw -o - "$1" 2>/dev/null) || timeout=600
+  case $timeout in
+    ''|*[!$digit_chars]*|????*) timeout=600 ;;
+  esac
+  if [ "$timeout" -gt 600 ]; then
+    timeout=600
+  fi
+  limit=$((timeout + margin))
+}
+
+case "${1-}" in
+  install)
+    check_caller
+    case $# in
+      2|3) ;;
+      *) usage ;;
+    esac
+    check_label "$2"
+    cron=
+    if [ "$#" -eq 3 ]; then
+      check_cron "$3"
+    fi
+    check_base
+    work=$(run /usr/bin/mktemp -d "$base/run.XXXXXX") || fail "cannot make a run folder in $base"
+    case $work in
+      "$base"/run.*) ;;
+      *) fail "the run folder is not in $base" ;;
+    esac
+    tmpdir=$work
+    TMPDIR=$work
+    run /usr/bin/head -c 1048577 >"$work/in.plist" || fail "cannot read the plist from standard input"
+    size=$(run /usr/bin/stat -f %z "$work/in.plist") || fail "cannot read the size of the plist"
+    if [ "$size" -gt "$cap" ]; then
+      refuse "the plist is larger than $cap bytes"
+    fi
+    run /usr/bin/plutil -lint -s "$work/in.plist" >/dev/null 2>&1 || refuse "the plist is not a valid property list"
+    run /usr/bin/plutil -convert json -o "$work/in.json" "$work/in.plist" >/dev/null 2>&1 ||
+      refuse "the plist has a value that JSON cannot hold (a date or data value)"
+    home_line=$(run /usr/bin/dscl . -read "/Users/$user" NFSHomeDirectory) || refuse "$user has no home folder"
+    home=${home_line#NFSHomeDirectory:}
+    home=${home#"${home%%/*}"}
+    groups=$(run /usr/bin/id -Gn "$user") || refuse "the groups of $user cannot be read"
+    checked=$(check_json) || refuse "the JavaScript check of the plist did not run"
+    if [ "$checked" != ok ]; then
+      refuse "$checked"
+    fi
+    run /usr/bin/plutil -convert xml1 -o "$work/out.plist" "$work/out.json" >/dev/null 2>&1 ||
+      fail "cannot write the checked plist"
+    check_log StandardOutPath
+    check_log StandardErrorPath
+    if [ -n "$cron" ]; then
+      printf '%s\n' "$cron" >"$work/out.cron" || fail "cannot write the cron text"
+    fi
+    wait_limit "$work/out.plist"
+    unload "$limit"
+    run /usr/bin/install -S -m 0644 -o root -g wheel "$work/out.plist" "$daemons/$label.plist" ||
+      fail "cannot install $daemons/$label.plist"
+    if [ -n "$cron" ]; then
+      run /usr/bin/install -S -m 0644 -o root -g wheel "$work/out.cron" "$daemons/$label.cron" ||
+        fail "cannot install $daemons/$label.cron"
+    fi
+    run /bin/launchctl bootstrap system "$daemons/$label.plist"
+    exit $?
+    ;;
+  remove)
+    check_caller
+    if [ "$#" -ne 2 ]; then
+      usage
+    fi
+    check_label "$2"
+    wait_limit "$daemons/$label.plist"
+    unload "$limit"
+    run /bin/rm -f "$daemons/$label.plist" "$daemons/$label.cron" || fail "cannot delete the files of $label"
+    exit 0
+    ;;
+  *)
+    usage
+    ;;
+esac

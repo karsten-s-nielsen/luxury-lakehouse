@@ -188,6 +188,14 @@ class SshRemote:
             ["/usr/bin/env", "-i", *(f"{name}={value}" for name, value in env.items()), *argv], stdin=stdin
         )
 
+    def interactive(self, argv: Sequence[str]) -> int:
+        """`argv` on the host with this terminal (`ssh -t`): the host's prompts (the `sudo` password of the root setup)
+        reach the operator, and the command's output goes to this terminal. Its exit code."""
+        done = subprocess.run(  # noqa: S603 - the system ssh client, as an argument list
+            [self._ssh_program, "-t", "-o", "BatchMode=yes", "--", self.target, shlex.join(argv)], check=False
+        )
+        return done.returncode
+
     def user_env(self) -> dict[str, str]:
         found: dict[str, str] = {}
         for name in _USER_NAMES:

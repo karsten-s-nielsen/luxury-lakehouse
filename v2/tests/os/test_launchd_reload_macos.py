@@ -1,10 +1,11 @@
-"""The printed reload steps against the real launchd (marker `macos`; plan Task 26; owner decision O18).
+"""launchd's reload premise against the real launchd (marker `macos`; plan Task 26, owner decision O18; Task 28, O19).
 
-The steps run in the user domain without `sudo` (`reload_commands(..., domain="gui/<uid>", sudo="")`), the same lines
-as the root steps otherwise. The job takes `SLOW_STOP` seconds to end after SIGTERM, as the web service's wrapper does
-while it stops its child, so launchd holds it that long after `bootout <domain>/<label>` has returned. The control
-runs the steps of afb9da44, without the wait line, and must fail as the Mac's re-stage of 2026-12-14 did; the steps
-of this release, in bash and in zsh (the shell of the owner's prompt on the Mac), load the new job.
+`launchctl bootout <domain>/<label>` returns before launchd has removed the job, and a `bootstrap` in that window
+fails. The root helper of O19 (and the user-mode installs) wait until `launchctl print` no longer finds the job; the
+printed root steps of O18 that first carried this wait are retired on macOS, so the steps below are this test's own,
+in the user domain without `sudo`. The job takes `SLOW_STOP` seconds to end after SIGTERM, as the web service's wrapper
+does while it stops its child. The control, without the wait line, must fail as the Mac's re-stage of 2026-12-14 did;
+with the wait line, in bash and in zsh, the new job loads.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -23,12 +25,22 @@ from pathlib import Path
 import pytest
 
 from lakehouse.schedule.base import resolve_tool
-from lakehouse.schedule.launchctl import reload_commands
+from lakehouse.schedule.launchctl import UNLOAD_MARGIN_SECONDS
 
 pytestmark = pytest.mark.macos
 
 SLOW_STOP = 2  # seconds from SIGTERM to the job's end
 _PID = re.compile(r"^\s*pid = (\d+)", re.MULTILINE)
+
+
+def reload_commands(label: str, plist: Path, *, stop_seconds: int, domain: str) -> tuple[str, str, str]:
+    """The stop, the wait and the load, as the retired printed root steps of O18 had them, without `sudo`."""
+    seconds = stop_seconds + UNLOAD_MARGIN_SECONDS
+    return (
+        f"launchctl bootout {domain}/{label} || true",
+        f"for i in $(seq 1 {seconds}); do launchctl print {domain}/{label} >/dev/null 2>&1 || break; sleep 1; done",
+        f"launchctl bootstrap {domain} {shlex.quote(str(plist))}",
+    )
 
 
 def _pid(target: str) -> int | None:
@@ -94,7 +106,7 @@ def test_the_steps_without_the_wait_fail_on_a_job_that_is_still_stopping(agent: 
     """The control: the stop and the load of afb9da44, at once. A test that cannot see this failure cannot prove the
     wait (the review of Task 26, LR-1)."""
     label, plist, domain = agent
-    stop, _wait, load = reload_commands(label, plist, stop_seconds=SLOW_STOP, domain=domain, sudo="")
+    stop, _wait, load = reload_commands(label, plist, stop_seconds=SLOW_STOP, domain=domain)
     done = _run("/bin/bash", (stop, load))
     assert done.returncode != 0 and "Bootstrap failed: 5" in done.stderr, (done.returncode, done.stderr)
 
@@ -105,6 +117,6 @@ def test_the_steps_load_the_new_job_after_launchd_removed_the_old_one(agent: tup
     if shutil.which(shell) is None:
         pytest.skip(f"no {shell}")
     old = _running(f"{domain}/{label}")
-    done = _run(shell, reload_commands(label, plist, stop_seconds=SLOW_STOP, domain=domain, sudo=""))
+    done = _run(shell, reload_commands(label, plist, stop_seconds=SLOW_STOP, domain=domain))
     assert done.returncode == 0, done.stderr
     assert _running(f"{domain}/{label}") != old
