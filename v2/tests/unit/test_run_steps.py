@@ -5,28 +5,40 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import signal
 import sys
-from collections.abc import Mapping
-from types import FrameType
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import FrameType, SimpleNamespace
 from typing import Any
 
 import pytest
+from driverkit import collected_lines
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
+from workflowkit import LOCAL_RESOURCE, create_views
 
+import lakehouse.runs.dbt as dbt_module
+from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.publish import listed_sequences
 from lakehouse.catalog.reader import CatalogReader
-from lakehouse.config.model import CheckpointConfig, ModuleConfig
+from lakehouse.config.model import CheckpointConfig, ModuleConfig, ResourceCaps
 from lakehouse.config.store import ConfigStore
 from lakehouse.ids.keys import match_key
 from lakehouse.lineage.model import read_lineage
+from lakehouse.logging import install_secret_masking, remove_secret_masking
+from lakehouse.observability import InMemorySink
 from lakehouse.resolve.decisions import AcceptRequest, DecisionStore, applied_requests
-from lakehouse.runs.dbt import DbtNodeResult, DbtResult
+from lakehouse.runs.dbt import DbtNodeResult, DbtResult, run_dbt, run_results_key
 from lakehouse.runs.history import read_table
 from lakehouse.runs.progress import read_progress
 from lakehouse.runs.run import RunResult, exit_code, run_ingestion
+from lakehouse.services.workflows import WorkflowService
 from lakehouse.storage.lease import Lease, write_skip_record
+from lakehouse.telemetry import install_providers
+from lakehouse.telemetry_export import LakeSpanExporter
 
 
 def _idsse(entries: list[Any], files: Mapping[tuple[str, str], bytes]) -> FakeAdapter:
@@ -237,9 +249,287 @@ def test_dbt_runs_after_resolution_and_a_failure_fails_the_run(kit: LakeKit) -> 
     assert calls == [(result.run_id, True)]  # resolution's records exist when dbt starts
     assert (result.status, exit_code(result)) == ("failed", 1)
     [error] = [e for e in result.errors if e.kind == "dbt_failed"]
-    assert "model.lakehouse.dim_players" in error.message and "boom" not in error.message
+    # the text of the failed node first: it is the cause (local-install spec §6.4)
+    assert error.message == "dbt build failed: boom (failed: model.lakehouse.dim_players; see runs/dbt/x.json)"
     [run] = [r for r in _rows(kit, "ops_runs") if r["run_id"] == result.run_id]
     assert run["status"] == "failed"
+
+
+# --- a dbt build that an interrupted file open failed runs once more (local-install spec §6.4, §6.5; O20) ------------
+
+INTERRUPTED = "Interrupted system call"
+DBT_KEY = "runs/dbt/x/run_results.json"
+_BUILD_START = datetime(2026, 12, 22, 11, 40, tzinfo=UTC)
+_LAKE_FILE = "/Volumes/Development/lakehouse/lake/data/main/idsse_matches/ducklake-00000000.parquet"
+
+
+def _file_error(model: str, path: str = _LAKE_FILE) -> str:
+    """dbt's form of a DuckDB file error: dbt's own line, then DuckDB's text with the path and, last, the cause."""
+    dbt_line = f"Runtime Error in model {model} (models/gold/{model}.sql)"
+    return f'{dbt_line}\n  IO Error: Cannot open file "{path}": {INTERRUPTED}'
+
+
+def _node(model: str, status: str, message: str | None = None, *, seconds: int | None = None) -> DbtNodeResult:
+    end = None if seconds is None else _BUILD_START + timedelta(seconds=seconds)
+    return DbtNodeResult(f"model.lakehouse.{model}", status, message, None if seconds is None else _BUILD_START, end)
+
+
+def _interrupted_build() -> DbtResult:
+    """A build with two failed nodes, each from an interrupted open, and a node that dbt skipped after them."""
+    nodes = [
+        _node("dim_matches", "success"),
+        _node("fct_actions", "error", _file_error("fct_actions")),
+        _node("dim_players", "error", _file_error("dim_players")),
+        _node("fct_tracking_metrics", "skipped", "Skipping due to fail_fast"),
+    ]
+    return DbtResult(False, nodes, DBT_KEY)
+
+
+def _good_build() -> DbtResult:
+    return DbtResult(
+        True, [_node(model, "success") for model in ("dim_matches", "fct_actions", "dim_players")], DBT_KEY
+    )
+
+
+def _no_wait(seconds: float) -> None:
+    """The clock of a test that does not look at the wait."""
+
+
+class _Builds:
+    """A dbt step that gives one prepared result for each build, in order."""
+
+    def __init__(self, *results: DbtResult, events: list[str] | None = None) -> None:
+        self._results = list(results)
+        self.calls = 0
+        self._events = events
+
+    def __call__(self, cat: Any, *, run_id: str, caps: Any, select: str | None = None) -> DbtResult:
+        self.calls += 1
+        if self._events is not None:
+            self._events.append("build")
+        return self._results.pop(0)
+
+
+def _of(kit: LakeKit, result: RunResult, kind: str) -> list[dict[str, Any]]:
+    return [row for row in _rows(kit, "ops_errors") if row["run_id"] == result.run_id and row["kind"] == kind]
+
+
+def test_a_dbt_build_whose_failed_nodes_were_all_interrupted_runs_once_more(kit: LakeKit) -> None:
+    dbt, sleeps = _Builds(_interrupted_build(), _good_build()), list[float]()
+    adapter = _two(kit)
+    with collected_lines() as lines:
+        result = _run(kit, adapter, dbt=dbt, sleep=sleeps.append)
+    assert dbt.calls == 2 and sleeps == [5.0]
+    assert (result.status, result.errors) == ("ok", [])
+    # one line at WARNING, with a fixed message: the Logs table of the Runs page shows the message of each line
+    [line] = [record for record in lines if record.levelno == logging.WARNING and "tries" in record.__dict__]
+    assert "/" not in line.getMessage() and INTERRUPTED not in line.getMessage()
+    assert (line.__dict__["tries"], line.__dict__["error"]) == (2, _file_error("fct_actions"))
+    [warning] = _of(kit, result, "interrupted_open")  # the repeat is visible, and it does not fail the run
+    assert warning["severity"] == "warning"
+    assert warning["message"] == f"dbt build: 2 tries: {_file_error('fct_actions')}"
+    assert _of(kit, result, "dbt_failed") == []
+
+
+def test_a_dbt_build_never_runs_a_third_time(kit: LakeKit) -> None:
+    dbt, sleeps = _Builds(_interrupted_build(), _interrupted_build()), list[float]()
+    result = _run(kit, _two(kit), dbt=dbt, sleep=sleeps.append)
+    assert dbt.calls == 2 and sleeps == [5.0]
+    assert result.status == "failed"
+    [error] = [e for e in result.errors if e.kind == "dbt_failed"]
+    assert error.message == (
+        f"dbt build failed: {_file_error('fct_actions')} "
+        f"(failed: model.lakehouse.fct_actions, model.lakehouse.dim_players; see {DBT_KEY})"
+    )
+    [warning] = _of(kit, result, "interrupted_open")
+    assert warning["message"] == f"dbt build: 2 tries: {_file_error('fct_actions')}"
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _node("dim_players", "error", "Runtime Error in model dim_players\n  Binder Error: no column named x"),
+        _node("not_null_dim_players_key", "fail", "Got 3 results, configured to fail if != 0"),
+        _node("dim_players", "error", None),  # a failed node with no text is not known to be an interrupted open
+        DbtNodeResult("dbt", "error", "dbt could not read its project"),  # dbt itself raised
+    ],
+    ids=["another_error", "a_failed_test", "no_text", "dbt_raised"],
+)
+def test_a_dbt_build_with_one_other_failure_runs_once(kit: LakeKit, other: DbtNodeResult) -> None:
+    nodes = [_node("fct_actions", "error", _file_error("fct_actions")), other]
+    dbt, sleeps = _Builds(DbtResult(False, nodes, DBT_KEY)), list[float]()
+    result = _run(kit, _two(kit), dbt=dbt, sleep=sleeps.append)
+    assert dbt.calls == 1 and sleeps == []
+    assert result.status == "failed" and [e.kind for e in result.errors] == ["dbt_failed"]
+    assert _of(kit, result, "interrupted_open") == []
+
+
+def test_the_second_build_comes_after_the_wait_a_stop_check_and_a_lease_check(
+    kit: LakeKit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dbt writes, so the run confirms its lease before each build (T3 spec D5). The wait is 5 s: a stop request or a
+    lost lease during it must count, so both are asked after the wait."""
+    events: list[str] = []
+    confirm = Lease.confirm
+
+    def confirming(lease: Lease) -> None:
+        events.append("confirm")
+        confirm(lease)
+
+    def stop() -> bool:
+        events.append("stop")
+        return False
+
+    monkeypatch.setattr(Lease, "confirm", confirming)
+    dbt = _Builds(_interrupted_build(), _good_build(), events=events)
+
+    def sleep(seconds: float) -> None:
+        events.append("sleep")
+
+    result = _run(kit, _two(kit), dbt=dbt, sleep=sleep, stop=stop)
+    assert result.status == "ok", result.errors
+    waited = events.index("sleep")
+    assert events[waited - 1] == "build" and events[waited : waited + 4] == ["sleep", "stop", "confirm", "build"]
+
+
+def test_a_stop_request_during_the_wait_prevents_the_second_build(kit: LakeKit) -> None:
+    dbt, sleeps = _Builds(_interrupted_build(), _good_build()), list[float]()
+    result = _run(kit, _two(kit), dbt=dbt, sleep=sleeps.append, stop=lambda: bool(sleeps))
+    assert dbt.calls == 1 and sleeps == [5.0]
+    assert result.status == "failed"
+    assert sorted(e.kind for e in result.errors) == [
+        "dbt_failed",
+        "terminated",
+    ]  # the build failed, and the run stopped
+    [run] = [r for r in _rows(kit, "ops_runs") if r["run_id"] == result.run_id]
+    assert (run["status"], run["reason"]) == ("failed", "terminated")
+    [warning] = _of(kit, result, "interrupted_open")
+    assert warning["message"].startswith("dbt build: 1 tries: ")
+
+
+def test_only_the_last_build_gives_model_spans_so_the_page_shows_the_repeated_model_ok(kit: LakeKit) -> None:
+    """With the model spans of both builds, a model that the second build made would have a failed unit in the run,
+    and the Workflows page would show it as failed."""
+    first = DbtResult(False, [_node("fct_actions", "error", _file_error("fct_actions"), seconds=1)], DBT_KEY)
+    second = DbtResult(True, [_node("fct_actions", "success", seconds=2)], DBT_KEY)
+    buffer = CardRowBuffer(rate_usd_per_hour=None, rate_table_date="2026-10-26")
+    adapter = _two(kit)
+    install_providers("export", exporter=LakeSpanExporter(InMemorySink(), cards=buffer), resource=LOCAL_RESOURCE)
+    try:
+        result = _run(kit, adapter, dbt=_Builds(first, second), sleep=_no_wait, card_rows=buffer)
+    finally:
+        install_providers("off")
+    assert result.status == "ok", result.errors
+    cat = kit.catalog(run_id="views")
+    try:
+        create_views(cat.conn)  # the dbt step of this test builds no model; a real build makes these two views
+        kit.commit(cat)
+    finally:
+        cat.close()
+    [record] = [r for r in WorkflowService(kit.storage, catalog=kit.reads).records() if r.card.id == "fct_actions"]
+    assert record.last_run is not None and (record.last_run.state, record.last_run.builds) == ("ok", 1)
+    with CatalogReader(kit.storage).session() as conn:
+        stored = conn.execute("SELECT card, unit, state, duration_ms FROM lake.main.ops_card_runs").fetchall()
+    assert stored == [("fct_actions", "dbt_model", "ok", 2000)]
+
+
+@pytest.mark.parametrize(
+    ("nodes", "message"),
+    [
+        ([], f"dbt build failed: no node result (see {DBT_KEY})"),
+        (
+            [_node("dim_players", "error", None)],
+            f"dbt build failed: no node result (failed: model.lakehouse.dim_players; see {DBT_KEY})",
+        ),
+        (
+            [_node("dim_players", "error", None), _node("dim_teams", "runtime error", "the second node has a text")],
+            "dbt build failed: the second node has a text "
+            f"(failed: model.lakehouse.dim_players, model.lakehouse.dim_teams; see {DBT_KEY})",
+        ),
+        (
+            [_node("dim_players", "error", "a model failed"), DbtNodeResult("dbt", "error", "dbt itself raised")],
+            f"dbt build failed: dbt itself raised (failed: model.lakehouse.dim_players, dbt; see {DBT_KEY})",
+        ),
+    ],
+    ids=["no_failed_node", "a_node_with_no_text", "the_first_node_with_a_text", "dbt_raised"],
+)
+def test_a_dbt_failure_names_its_cause_first(kit: LakeKit, nodes: Sequence[DbtNodeResult], message: str) -> None:
+    result = _run(kit, _two(kit), dbt=_Builds(DbtResult(False, list(nodes), DBT_KEY)), sleep=_no_wait)
+    [error] = [e for e in result.errors if e.kind == "dbt_failed"]
+    assert error.message == message
+    [row] = _of(kit, result, "dbt_failed")
+    assert row["message"] == message
+
+
+@pytest.mark.parametrize(
+    ("nodes", "message"),
+    [
+        ([DbtNodeResult("dbt", "error", "dbt itself raised")], "dbt build failed: dbt itself raised (failed: dbt)"),
+        ([], "dbt build failed: no node result"),
+    ],
+    ids=["dbt_raised", "no_failed_node"],
+)
+def test_a_build_that_wrote_no_results_names_no_key(kit: LakeKit, nodes: Sequence[DbtNodeResult], message: str) -> None:
+    """Every build of a run has the same key for its `run_results.json`. A build that wrote no results has no object
+    of its own there, so its message names no key: the key would lead to the results of the build before it."""
+    result = _run(kit, _two(kit), dbt=_Builds(DbtResult(False, list(nodes), None)), sleep=_no_wait)
+    [error] = [e for e in result.errors if e.kind == "dbt_failed"]
+    assert error.message == message
+    [row] = _of(kit, result, "dbt_failed")
+    assert row["message"] == message
+
+
+def test_a_secret_in_an_error_message_is_masked_before_it_is_stored(kit: LakeKit) -> None:
+    """The failure record masks its text (spec §6.2). An error row did not: the text of a dbt node, of DuckDB or of an
+    adapter can hold a value that the process got from its credentials."""
+    secret = "fake-value-0123456789abcdef"  # noqa: S105 - an invented value
+    build = DbtResult(False, [_node("dim_players", "error", f"HTTP 401 for the token {secret}")], DBT_KEY)
+    install_secret_masking({"HF_TOKEN": secret})
+    try:
+        result = _run(kit, _two(kit), dbt=_Builds(build), sleep=_no_wait)
+    finally:
+        remove_secret_masking()
+    [error] = [e for e in result.errors if e.kind == "dbt_failed"]
+    [row] = _of(kit, result, "dbt_failed")
+    assert error.message == row["message"]
+    assert secret not in row["message"] and "HTTP 401 for the token ***" in row["message"]
+
+
+def test_a_build_that_writes_no_results_does_not_show_those_of_the_build_before(
+    kit: LakeKit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every build of a run has the same target folder. A build that raised before it wrote `run_results.json` found
+    the file of the build before it there, so the run showed the older error as the error of this build."""
+    targets: list[Path] = []
+
+    def invoke(args: Sequence[str]) -> Any:
+        target = Path(args[args.index("--target-path") + 1])
+        targets.append(target)
+        if len(targets) == 1:
+            target.mkdir(parents=True, exist_ok=True)
+            node = {"unique_id": "model.lakehouse.dim_players", "status": "error", "message": "the first build failed"}
+            (target / "run_results.json").write_text(json.dumps({"results": [node]}), encoding="utf-8")
+            return SimpleNamespace(success=False, exception=None)
+        return SimpleNamespace(success=False, exception=RuntimeError("the second build could not start"))
+
+    monkeypatch.setattr(dbt_module, "_invoke", invoke)
+    cat = kit.catalog(run_id="dbt-stale")
+    try:
+        first = run_dbt(cat, run_id="dbt-stale", caps=ResourceCaps())
+        second = run_dbt(cat, run_id="dbt-stale", caps=ResourceCaps())
+    finally:
+        cat.close()
+    assert targets[0] == targets[1]
+    assert [(node.unique_id, node.message) for node in first.results] == [
+        ("model.lakehouse.dim_players", "the first build failed")
+    ]
+    assert [(node.unique_id, node.message) for node in second.results] == [("dbt", "the second build could not start")]
+    # The object in the lake is still that of the first build, because the second build wrote no results. So the
+    # second build has no key: a message with the key would lead to the older error.
+    key = run_results_key("dbt-stale")
+    assert (first.run_results_key, second.run_results_key) == (key, None)
+    stored = json.loads(kit.storage.get("lake", key))
+    assert [node["message"] for node in stored["results"]] == ["the first build failed"]
 
 
 def test_held_lease_skips_the_run(kit: LakeKit) -> None:

@@ -8,11 +8,17 @@ returns at once; the page never runs the ingestion itself.
 
 The titles of the run detail are `Section`s of the template, and its texts hold no heading (telemetry spec C9.7). A
 time and a duration have the one form of `lakehouse.formats` (spec O9).
+
+The Reason of a run that an error failed is the kind of its first error in words (`KIND_WORDS`), never the text of the
+error (local-install spec §6.4). The text can hold a match key, a native id, a file path or a value of a private match,
+and every signed-in user opens this page. `lakehouse status` and `lakehouse doctor` show the text on the machine that
+holds the lake.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
 
 from taipy.gui import Markdown  # pyright: ignore[reportMissingTypeStubs]
 
@@ -51,6 +57,7 @@ __all__ = [
     "CONFIG",
     "DEFAULT_N",
     "ICON",
+    "KIND_WORDS",
     "ROUTE",
     "TITLE",
     "on_log_filter",
@@ -75,8 +82,10 @@ CONFIG = PageConfig(
         Prose(
             "The run history. Pick a run in the sidebar to see its steps, spend, dependencies and logs. Written is the "
             "rows added or changed; any errors is worse than none; Status is ok, running, failed, skipped or "
-            "interrupted. Reason says why a run failed or was skipped. An interrupted run stopped before it ended "
-            "(its job was killed, or it crashed); the next run does again what it did not publish."
+            "interrupted. Reason says why a run failed or was skipped. For a run that an error failed, Reason names "
+            "the kind of its first error and the count of its other errors; `lakehouse status` and `lakehouse doctor` "
+            "show the full text of the error on the machine that holds the lake. An interrupted run stopped before it "
+            "ended (its job was killed, or it crashed); the next run does again what it did not publish."
         ),
         Text("runs_failed_note"),
         Table("runs_rows", cell_kinds=(("Status", "state"),)),
@@ -154,6 +163,23 @@ runs_has_detail: bool = False  # gates the two detail sections and the log table
 
 _RUN_HEADERS = ("Started", "Trigger", "Status", "Reason", "Written", "Errors", "Duration")
 
+#: The kind of an error of a run, in words (local-install spec §6.4). It has each kind that the source writes as a
+#: constant with severity `error` (`tests/unit/test_pages_runs.py` holds that). It cannot have every kind: a match that
+#: fails in the ingest has the class name of its exception as its kind. Such a kind shows as `_ANY_KIND`.
+KIND_WORDS: Final[Mapping[str, str]] = {
+    "compute_failed": "a match or a compute step could not be computed",
+    "dbt_failed": "a dbt build failed",
+    "list_failed": "a module could not list its matches",
+    "listing_failed": "a listing of a module could not be stored",
+    "maintenance_guard": "the file merge was stopped by its safety check",
+    "module_unavailable": "a module has no adapter or no parser",
+    "reparse_target": "a match could not be parsed again",
+    "terminated": "the run was asked to stop",
+    "unmapped_field": "a match has a field that is not mapped",
+}
+_ANY_KIND: Final = "an error"
+_FULL_TEXT: Final = "Full text: lakehouse status or lakehouse doctor, on the machine that holds the lake."
+
 
 def run_now(services: Services) -> TriggerResult:
     """The "Run now" action: start a run and return immediately (never blocks the page on the ingestion)."""
@@ -171,6 +197,20 @@ def _run_duration(run: RunSummary) -> str:
     return duration_text(max(0.0, (run.ended_at - run.started_at).total_seconds()))
 
 
+def _reason(run: RunSummary) -> str:
+    """The Reason cell of one run. A reason that the run service made from an error row (`reason_kind` is set) shows
+    as the kind in words, the count of the run's other errors, and where the full text is: no text of the error
+    reaches the page. Every other reason shows as it is: the reason of a history row (`terminated`, a skip) or of a
+    failure record, which is the masked message of the exception that ended the run (spec §6.2)."""
+    if run.reason_kind is None:
+        return run.reason or ""
+    words = KIND_WORDS.get(run.reason_kind, _ANY_KIND)
+    others = run.error_count - 1
+    if others > 0:
+        words = f"{words}, and {others} other error{'s' if others > 1 else ''}"
+    return f"{words}. {_FULL_TEXT}"
+
+
 def _run_dict(run: RunSummary) -> dict[str, str]:
     """One run as a native-table row dict."""
     written = run.counts.added + run.counts.changed
@@ -178,7 +218,7 @@ def _run_dict(run: RunSummary) -> dict[str, str]:
         "Started": utc_text(run.started_at),
         "Trigger": run.trigger,
         "Status": run.status,
-        "Reason": run.reason or "",
+        "Reason": _reason(run),
         "Written": f"{written} written",
         "Errors": f"{run.error_count} errors" if run.error_count else "no errors",
         "Duration": _run_duration(run),

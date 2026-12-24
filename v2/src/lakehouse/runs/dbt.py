@@ -5,6 +5,9 @@ only attacher (`dbt build` on the project in `v2/dbt`), closes dbt-duckdb's Duck
 keep the file attached in this process — and attaches the working copy again. The run's `run_results.json` is kept
 at `runs/dbt/<run_id>/run_results.json` in the lake root (spec §21, guess 38). dbt never hashes: every key comes from
 bronze or from resolution (ADR-003).
+
+A failed build names its cause (`DbtResult.cause`), and a build that only interrupted file opens failed says so
+(`DbtResult.interrupted`): the run then builds once more (local-install spec §6.4, §6.5).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import jinja2
 from lakehouse.bronze.writer import BRONZE_COMMENT
 from lakehouse.cards import SLICE_CARDS
 from lakehouse.catalog.duck import EXTENSION_DIR_ENV, writer_data_path
+from lakehouse.catalog.interrupted import INTERRUPTED
 from lakehouse.catalog.working import WorkingCatalog, catalog_extensions
 from lakehouse.config.model import ResourceCaps
 from lakehouse.logging import get_logger
@@ -33,7 +37,9 @@ from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_
 from lakehouse.telemetry import AttributeName, AttributeValue, record_span
 
 __all__ = [
+    "FAILED_STATUSES",
     "NATIVE_TABLE_ALLOWLIST",
+    "RAISED_ID",
     "DbtNodeResult",
     "DbtResult",
     "allowed_native_table",
@@ -69,6 +75,12 @@ _LOG_ARGS: Final = ("--log-format", "json", "--log-level", "warn")
 # global flag of each dbt command, so `_invoke` gives it to every invocation.
 _NO_TRACKING: Final = "--no-send-anonymous-usage-stats"
 
+#: The statuses of a node that failed.
+FAILED_STATUSES: Final = frozenset({"error", "fail", "runtime error"})
+#: The id of the node that `run_dbt` adds when dbt itself raised. Its status is `error` and its text is dbt's
+#: exception text.
+RAISED_ID: Final = "dbt"
+
 _log = get_logger(__name__)
 
 
@@ -88,7 +100,33 @@ class DbtNodeResult:
 class DbtResult:
     success: bool
     results: list[DbtNodeResult]
-    run_results_key: str
+    #: The key of this build's `run_results.json` in the lake. None for a build that wrote no results: every build of
+    #: a run has the same key, so the object under it is then that of an earlier build, or is not there.
+    run_results_key: str | None
+
+    def failed(self) -> list[DbtNodeResult]:
+        """The nodes that failed, in dbt's order. The node `RAISED_ID` is one of them."""
+        return [node for node in self.results if node.status in FAILED_STATUSES]
+
+    def cause(self) -> str | None:
+        """The text that names the cause of a failed build (local-install spec §6.4): dbt's own exception text when
+        dbt raised, else the text of the first failed node that has one. None when no failed node has a text."""
+        failed = self.failed()
+        raised = [node.message for node in failed if node.unique_id == RAISED_ID and node.message]
+        texts = raised or [node.message for node in failed if node.message]
+        return texts[0] if texts else None
+
+    def interrupted(self) -> str | None:
+        """The text of the first failed node, when the build failed and the text of EVERY failed node says that the
+        operating system interrupted a file open (local-install spec §6.5). Else None.
+
+        Such a build made nothing wrong: a second build can succeed. A build with one other failure, or with a failed
+        node that has no text, is not known to be of this kind."""
+        failed = self.failed()
+        if self.success or not failed:
+            return None
+        texts = [node.message for node in failed if node.message is not None and INTERRUPTED in node.message]
+        return texts[0] if len(texts) == len(failed) else None
 
 
 def project_dir() -> Path:
@@ -307,19 +345,23 @@ def run_dbt(
         ]
         if select is not None:
             args += ["--select", select]
+        # Every build of a run has this target folder. A build that raises before it writes its results must not find
+        # the results of the build before it there: the run would show the older error as the error of this build.
+        (target / "run_results.json").unlink(missing_ok=True)
         outcome = _invoke(args)
     finally:
         cat.attach()
     results, raw = _results(target)
-    key = run_results_key(run_id)
+    key: str | None = None
     if raw:
+        key = run_results_key(run_id)
         cat.storage.put("lake", key, raw)
     manifest_path = target / "manifest.json"
     if manifest_path.is_file():  # retained beside run_results.json for the dependency view (plan Task 4)
         cat.storage.put("lake", dbt_manifest_key(run_id), manifest_path.read_bytes())
     success = bool(outcome.success) and outcome.exception is None
     if outcome.exception is not None:
-        results = [*results, DbtNodeResult("dbt", "error", str(outcome.exception))]
+        results = [*results, DbtNodeResult(RAISED_ID, "error", str(outcome.exception))]
     _log.info(
         "dbt build",
         extra={

@@ -64,7 +64,9 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    removed (owner decision O12). Run them in a shell on the install machine: from a workstation, log in with `ssh
    <user>@<host>` and paste them at its prompt. A one-line `ssh <host> '<commands>'` from Windows PowerShell 5.1
    loses the commands' inner double quotes, and cmd splits it at `&&`. On Windows the commands are for an elevated
-   PowerShell. Proves: `schedule.task`, `schedule.preflight`.
+   PowerShell. On macOS the schedule's job has launchd's `ProcessType` `Standard`, as the web service has (owner
+   decision O20): with `Background` macOS gave a run scheduling priority 4, and its compute took 4.7 times as long.
+   Proves: `schedule.task`, `schedule.preflight`.
 5. **The web service.** `lakehouse service install`: on macOS in system mode through the root helper, as in step 4;
    on Linux and Windows in system mode the same **(owner)** step. Proves: `service.web`,
    `service.hold`, `service.secrets_age`. On Windows a watchdog trigger starts the task every minute and does nothing
@@ -78,6 +80,15 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    fails). `lakehouse status` shows the last runs with their reasons, the compute completeness per step and provider,
    the lease, the next scheduled run and the deployed build. `lakehouse run --preflight` checks every step of a run up
    to the lease and writes nothing.
+   - **The reason of a failed run** is the reason of its history row, else its first error as `<kind>: <message>`,
+     with `(and <n> more)` when the run has more errors (owner decision O20). `status` gives it for each run, and
+     `doctor` check `runs.last` for the last scheduled and the last button run. Both show the stored text, with the
+     match key and the file path, on the machine that holds the lake. The Runs page shows the kind of the error in
+     words and no text of it.
+   - **The completeness** counts each match of a provider once for a compute step: `done`, `outdated`, `failed`,
+     `deferred` or `not computed`. An `outdated` match has a good result from other code, other library versions or
+     another backend than the step's newest run, so the next run computes it again. After a deploy the count shows
+     from the first finished run of the new release, and new or changed input data shows when a run finds it.
 
 After a change of the credentials file, run `lakehouse service restart`: the web process reads the file when it
 starts (`doctor` check `service.secrets_age` warns until then). The scheduled run reads it at each start.
@@ -118,11 +129,12 @@ executable in it). No install-side step relies on the SSH session's PATH: each
 tool runs by the absolute path of the manifest.
 
 A release that changes a task or service definition (0.3.2: `-P` on each Python command and the install root as the
-working folder, owner decision O16) leaves the installed definitions `stale` until they are installed again: `doctor`
-fails `schedule.task` and `service.web` with the commands. Run `lakehouse schedule install` and `lakehouse service
-install` on the install. On macOS in system mode the root helper applies them. On Linux and Windows in system mode
-**(owner)** run the printed `sudo` commands (step 4 and step 5 of "An install that runs unattended": log in with
-`ssh`, then paste them at the prompt).
+working folder, owner decision O16; 0.4.1: `ProcessType` `Standard` in the schedule's job on macOS, owner decision
+O20, which changes the schedule only) leaves the installed definitions `stale` until they are installed again:
+`doctor` fails `schedule.task` and `service.web` with the commands. Run `lakehouse schedule install` and
+`lakehouse service install` on the install. On macOS in system mode the root helper applies them. On Linux and
+Windows in system mode **(owner)** run the printed `sudo` commands (step 4 and step 5 of "An install that runs
+unattended": log in with `ssh`, then paste them at the prompt).
 
 ### The root helper (macOS)
 

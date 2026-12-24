@@ -758,6 +758,7 @@ def _status(ctx: _Context) -> int:
             clock=utc_now,
             schedule=lambda: _schedule_line(ctx),
             manifest=read_manifest(manifest_path(ctx.env)),
+            env=ctx.env,
         )
     if ctx.args.json:
         ctx.emit({"command": "status", "status": "ok", **status_json(report)})

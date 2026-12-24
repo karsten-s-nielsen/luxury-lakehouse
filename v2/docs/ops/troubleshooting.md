@@ -35,6 +35,31 @@ scopes, see `deploy.md`.
 | A command stops with a missing-root error and writes nothing | The lake folder is unreachable (a disconnected drive), or no source named a root | Reconnect the drive, or pass `--lake` / set `LAKEHOUSE_LAKE_ROOT` (see `README.md`, "Where the lake lives") |
 | After moving a lake, paths are wrong | The catalog still holds the old file paths | `uv run lakehouse relocate --from <old root> --to <new root>`; on an install, all the steps of deploy.md, "Move a lake" |
 | macOS: a scheduled run stays `running` for hours, its log stops after one step, and its process uses no CPU | A macOS privacy dialog holds the run: something read a folder that macOS protects (a network volume, `/home`, `Desktop`, `Documents`). A release before 0.3.2 started its tasks in `/` without `-P`, so dbt's plugin scan listed `/home` (owner decision O16) | Confirm: `/usr/bin/log show --style compact --last 1d --predicate 'process == "tccd"' \| grep -E "AUTHREQ_PROMPTING\|AUTHREQ_RESULT"` shows `AUTHREQ_PROMPTING` for the run's `python3.12` and no result. Deploy 0.3.2 or later and re-stage the task (deploy.md); to end the held run now, answer the dialog on the Mac's screen ("Don't Allow": the lake needs no such folder) |
+| `lakehouse status` shows matches of a compute step as `outdated` | The stored result of each such match is from other code, other library versions or another backend than the step's newest run. A deploy that changes the code of a compute step has this effect | None: the next runs compute these matches again, and the count goes down. After a deploy the count shows from the first finished run of the new release |
+
+## A file open that the operating system interrupted
+
+On macOS the open of a file on an external volume can fail with "Interrupted system call" (`EINTR`), although the file
+is whole and allowed. This happens when the privacy check of the volume gets no answer in time. DuckDB does not repeat
+such an open, so a run does (local-install spec §6.5, owner decision O20):
+
+- A compute step tries three operations again, after 1 s and after 5 s: the visit of a match, the visibility lookup of
+  a match, and the query that finds its matches.
+- The attach of the working copy is tried again with the same waits.
+- A dbt build runs once more after 5 s, when each of its failed models failed with this error.
+
+A repeat does not fail the run. Each operation that an interrupted open made wait leaves one warning of kind
+`interrupted_open` in `ops_errors` and one line at WARNING in the run's log (`<log folder>/schedule.log` or
+`button-runs.log`). The line says that a file open was interrupted. Its `error` field holds the text of the first such
+error with the path of the file, and its `tries` field holds the number of tries. When the last try is interrupted too,
+the operation fails with its own error, and the warning is there as well. The attach is the exception: it leaves the log
+line only, because a warning needs the attached working copy.
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `lakehouse doctor`: `runs.last` warns that operations of the last run met an interrupted file open, and that run ended ok | The operating system interrupted an open. A later try was good, or the compute deadline of the run came first and the match is `deferred` to the next run | None for a few: the run lost nothing. The check is `ok` again after a run with no such warning |
+| The count that `runs.last` gives grows from run to run | The volume of the lake or the operating system gets worse | Read the `error` field of the WARNING lines for the paths. When they are on one volume, check that volume and its connection before a run fails |
+| A run ends `failed`, and its reason in `lakehouse status` holds "Interrupted system call" | Every try was interrupted (three tries for the visit of a match, for a visibility lookup, for the query of a step and for the attach of the working copy; two builds for dbt), or the open was in a part that a run does not try again (a bronze write, a commit, and the phases listing, ingest, resolution and maintenance) | None for one run: the next run does that work again. `runs.last` fails with the reason. It gives a count only for the operations that leave a warning: the attach and a part that a run does not try again leave none. When each run fails so, use the row above |
 
 ## `lakehouse doctor` checks
 
@@ -54,7 +79,7 @@ check; the exit code is 1 when a check fails.
 | `service.web` | The web service is current, runs, answers `GET /signin`, and does not loop | `lakehouse service install`; `lakehouse service status`; read `<log folder>/web.log` and the native log, on macOS `~/Library/Logs/lakehouse/lakehouse-v2-web.native.log` of the run-as account. A last exit code 78 (`EX_CONFIG`): launchd could not start the service; the same `log show` command with `lakehouse-v2-web` shows launchd's reason. On macOS, `lakehouse service install` applies the service through the root helper; a `"root": "stale"` result reads as for `schedule.task`, and until an install applies it, no web service is loaded |
 | `schedule.preflight` | A run with the task's environment gets as far as the lease | `lakehouse run --preflight` with the task's environment names the step that fails |
 | `lake.lease` | No lease is live, or a known run or deploy holds it | An unreadable newest generation frees itself after the lease time and its grace (12 minutes); if it stays, look at `runs/lease/` in the lake |
-| `runs.last` | The last scheduled and the last button run ended ok | Read `<log folder>/schedule.log` or `button-runs.log`; `lakehouse run --preflight` names a step that fails |
+| `runs.last` | The last scheduled and the last button run ended ok, with no warning of an interrupted file open | The detail gives the reason of a failed run: its first error (`lakehouse status` gives it for each run). Read `<log folder>/schedule.log` or `button-runs.log`; `lakehouse run --preflight` names a step that fails. For the warning of an interrupted file open, see troubleshooting.md, "A file open that the operating system interrupted" |
 | `runs.failures` | No failure record older than the last good run waits | `lakehouse run` folds the records into the history; if they stay, look at `runs/failed/` in the lake |
 | `host.limits` | The open-file limit, the DuckDB extension folder and the free space on the lake's volume | Raise the open-file limit to 4,096 or more (deploy.md); create the extension folder; free space |
 | `account.operator` | The operator account exists | **(owner)** `lakehouse account create <name>` |

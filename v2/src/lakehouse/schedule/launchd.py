@@ -121,7 +121,9 @@ def render_plist(
         "Label": label,
         "ProgramArguments": list(command),
         "StartCalendarInterval": _intervals(spec),
-        "ProcessType": "Background",
+        # Normal priority, as the web service has (owner decision O20). With `Background` macOS gives the run
+        # scheduling priority 4, and its compute takes about 4.7 times as long (measured: local-install spec §15 O20).
+        "ProcessType": "Standard",
         "ExitTimeOut": STOP_GRACE_SECONDS,  # SIGTERM to SIGKILL: a stopped run publishes its pending work (T3 D1)
         # launchd's soft open-file limit is 256; the hard limit stays launchd's unlimited (T12 spec D2)
         "SoftResourceLimits": {"NumberOfFiles": OPEN_FILES_TARGET},

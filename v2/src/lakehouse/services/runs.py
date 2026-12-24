@@ -3,6 +3,9 @@
 History merges three sources, newest first: the run-history rows of the published catalog, the skip records that no
 run has folded yet, and the progress objects of runs still running (not yet in history). "Run now" starts a detached
 CLI run locally, or triggers the owner's HF scheduled job; a trigger that HF refuses is shown, never lost silently.
+
+A history row with no reason gets its reason here from the run's error rows (local-install spec §6.4). This is the one
+place of that rule: `lakehouse status`, `lakehouse doctor` and the Runs page read the reason from this service.
 """
 
 from __future__ import annotations
@@ -10,13 +13,14 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, Protocol
 
 import duckdb
 
+from lakehouse.catalog.interrupted import INTERRUPTED_OPEN_KIND
 from lakehouse.errors import HttpStatusError
 from lakehouse.install.taskenv import button_command, default_button_command, without_secrets
 from lakehouse.logging import get_logger
@@ -34,6 +38,7 @@ from lakehouse.wrapper.child import CREATE_NO_WINDOW
 from lakehouse.wrapper.winjob import CREATE_BREAKAWAY_FROM_JOB
 
 __all__ = [
+    "REASON_LIMIT",
     "HfRunTrigger",
     "HistoryTotals",
     "LocalRunTrigger",
@@ -46,6 +51,9 @@ __all__ = [
 ]
 
 _REFUSED: Final = "not started: a run is already active"
+#: The most characters of an error message in a reason (local-install spec §6.4). A file error names its cause last,
+#: after a path of up to a few hundred characters, so a short limit would hide the cause.
+REASON_LIMIT: Final = 1000
 
 
 @dataclass(frozen=True)
@@ -73,8 +81,17 @@ class RunSummary:
     counts: RunCounts
     error_count: int
     #: Why the run failed or was skipped: the history row's reason, or the reason of a skip or failure record that no
-    #: run has folded yet (local-install spec §6.2). None for a run that needs none.
+    #: run has folded yet (local-install spec §6.2). A history row with no reason has the run's first error here, as
+    #: `<kind>: <message>`, and `(and <n> more)` when the run has more errors (spec §6.4). None for a run that needs
+    #: none, and for a failed run with no error row.
     reason: str | None = None
+    #: The kind of the error that `reason` comes from, when `reason` comes from the run's error rows. Else None. A
+    #: page shows this kind in words and never the text of the error, which can hold a match key or a file path.
+    reason_kind: str | None = None
+    #: How many operations of the run met a file open that the operating system interrupted, and waited for another
+    #: try (spec §6.5). The count is no failure: an operation whose every try was interrupted has its own error row.
+    #: `doctor` warns on the count.
+    interrupted: int = 0
 
 
 @dataclass(frozen=True)
@@ -169,6 +186,55 @@ class HfRunTrigger:
         return TriggerResult(True, None, "started: the HF job runs now and shows here when it takes the lease")
 
 
+@dataclass(frozen=True)
+class _RunErrors:
+    """What `ops_errors` holds for one run."""
+
+    count: int = 0  # the rows of severity `error`
+    kind: str | None = None  # the kind of the first of them
+    reason: str | None = None  # the first of them as a reason
+    interrupted: int = 0  # the warnings of an interrupted file open
+
+
+_NO_ERRORS: Final = _RunErrors()
+
+
+def _error_number(error_id: str) -> int:
+    """The number at the end of an error id `<run id>.e<n>`. An id of another form gives 0."""
+    digits = error_id.rpartition(".e")[2]
+    return int(digits) if digits.isascii() and digits.isdigit() else 0
+
+
+def _first_error(errors: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """The kind of a run's first error, and the reason that the error gives (local-install spec §6.4).
+
+    "First" is the order of `recorded_at`, then of the number at the end of the id: the rows of one write have one
+    time, and the id sorts as text, so `e10` comes before `e2`. All white space of the message becomes one space (dbt
+    writes a file error on two lines). The message is cut at `REASON_LIMIT`; the count of the other errors comes after
+    the cut, so it always shows."""
+    first = min(errors, key=lambda row: (row["recorded_at"], _error_number(row["error_id"])))
+    message = " ".join(str(first["message"]).split())[:REASON_LIMIT]
+    more = f" (and {len(errors) - 1} more)" if len(errors) > 1 else ""
+    return first["kind"], f"{first['kind']}: {message}{more}"
+
+
+def _run_errors(rows: Iterable[Mapping[str, Any]]) -> dict[str, _RunErrors]:
+    """The error rows of the history, for each run that has an error or a warning of an interrupted file open."""
+    errors: dict[str, list[Mapping[str, Any]]] = {}
+    interrupted: dict[str, int] = {}
+    for row in rows:
+        if row["severity"] == "error":
+            errors.setdefault(row["run_id"], []).append(row)
+        elif row["kind"] == INTERRUPTED_OPEN_KIND:
+            interrupted[row["run_id"]] = interrupted.get(row["run_id"], 0) + 1
+    found: dict[str, _RunErrors] = {}
+    for run_id in errors.keys() | interrupted.keys():
+        of_run = errors.get(run_id, [])
+        kind, reason = _first_error(of_run) if of_run else (None, None)
+        found[run_id] = _RunErrors(len(of_run), kind, reason, interrupted.get(run_id, 0))
+    return found
+
+
 def _trigger(value: str) -> Trigger:
     """A trigger read from a lake object; an unknown one reads as `schedule`."""
     match value:
@@ -196,13 +262,9 @@ class RunService:
         self._reads = catalog
         self._trigger = trigger
 
-    def _history_rows(self) -> tuple[list[dict[str, Any]], dict[str, int]]:
-        def read(conn: duckdb.DuckDBPyConnection) -> tuple[list[dict[str, Any]], dict[str, int]]:
-            errors: dict[str, int] = {}
-            for row in read_table(conn, "ops_errors"):
-                if row["severity"] == "error":
-                    errors[row["run_id"]] = errors.get(row["run_id"], 0) + 1
-            return read_table(conn, "ops_runs"), errors
+    def _history_rows(self) -> tuple[list[dict[str, Any]], dict[str, _RunErrors]]:
+        def read(conn: duckdb.DuckDBPyConnection) -> tuple[list[dict[str, Any]], dict[str, _RunErrors]]:
+            return read_table(conn, "ops_runs"), _run_errors(read_table(conn, "ops_errors"))
 
         return self._reads.read(read, empty=([], {}))
 
@@ -217,19 +279,24 @@ class RunService:
         if not 1 <= limit <= TIMELINE_LIMIT:
             raise ValueError(f"limit must be 1 to {TIMELINE_LIMIT}")
         rows, errors = self._history_rows()
-        summaries = [
-            RunSummary(
-                run_id=row["run_id"],
-                trigger=row["trigger"] or "schedule",
-                status=row["status"],
-                started_at=row["started_at"],
-                ended_at=row["ended_at"],
-                counts=run_counts(row),
-                error_count=errors.get(row["run_id"], 0),
-                reason=row["reason"],
+        summaries: list[RunSummary] = []
+        for row in rows:
+            found = errors.get(row["run_id"], _NO_ERRORS)
+            own: str | None = row["reason"]  # the row's own reason stays (a stop request, a skip, a folded record)
+            summaries.append(
+                RunSummary(
+                    run_id=row["run_id"],
+                    trigger=row["trigger"] or "schedule",
+                    status=row["status"],
+                    started_at=row["started_at"],
+                    ended_at=row["ended_at"],
+                    counts=run_counts(row),
+                    error_count=found.count,
+                    reason=own if own is not None else found.reason,
+                    reason_kind=None if own is not None else found.kind,
+                    interrupted=found.interrupted,
+                )
             )
-            for row in rows
-        ]
         known = {summary.run_id for summary in summaries}
         skips = 0
         for info in self._storage.list("lake", SKIP_PREFIX):

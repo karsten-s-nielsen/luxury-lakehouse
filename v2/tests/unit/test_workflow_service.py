@@ -24,7 +24,16 @@ from workflowkit import HF, LOCAL, T0, count, create_views, seed, seed_many, uni
 
 from lakehouse.cards import SLICE_CARDS, CardLimits, WorkflowCard
 from lakehouse.observability import InMemorySink, TaskRow, log_object_key, write_task_rows
-from lakehouse.runs.history import CARD_TABLES, ModuleRun, RunRow, read_table, write_module_run, write_run
+from lakehouse.runs.history import (
+    CARD_TABLES,
+    MatchRow,
+    ModuleRun,
+    RunRow,
+    read_table,
+    replace_match,
+    write_module_run,
+    write_run,
+)
 from lakehouse.runs.limits import LimitBreach, LimitReport, check_limits
 from lakehouse.services import workflows as service_module
 from lakehouse.services.workflows import (
@@ -32,6 +41,7 @@ from lakehouse.services.workflows import (
     RUN_LIST_CAP,
     WINDOW_DAYS,
     CardRecord,
+    StepCompleteness,
     WorkflowService,
 )
 from lakehouse.storage.lease import Lease
@@ -1265,3 +1275,141 @@ def test_the_provider_of_a_module_and_of_a_table_come_from_one_function(
     assert last_run is not None and last_run.run_id == "r1"
     assert _record(moved, "idsse_events").last_run is None
     assert [run.run_id for run in moved.detail("statsbomb_events").runs] == ["r1"]  # and the detail lists them
+
+
+# --- the completeness of a card: done, outdated, failed, deferred, not computed (local-install spec §11, O20) --------
+
+
+def _idsse_matches(conn: duckdb.DuckDBPyConnection, count: int) -> None:
+    """The matches 1 to `count` of the provider `idsse` in `ops_matches`."""
+    for key in range(1, count + 1):
+        row = MatchRow(
+            key,
+            "idsse",
+            f"m{key}",
+            "public",
+            "idsse_public",
+            "the only channel",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "seed",
+            T0,
+        )
+        replace_match(conn, row, [], [])
+
+
+def _pitch_control(kit: LakeKit) -> StepCompleteness:
+    [row] = [row for row in _service(kit).completeness() if row.card == "pitch_control"]
+    assert row.provider == "idsse"
+    # the five counts never overlap: they add up to the provider's matches
+    assert row.done + row.outdated + row.failed + row.deferred + row.not_computed == row.total
+    return row
+
+
+@pytest.mark.parametrize(
+    ("newer_run", "done", "outdated"),
+    [
+        ({"code_digest": "digest-2"}, 1, 2),
+        ({"library_versions": "silly-kicks=4.146.0"}, 1, 2),
+        ({"backend": "numpy"}, 1, 2),
+        ({}, 3, 0),  # the same code, libraries and backend: the older results are current
+    ],
+    ids=["other_code", "other_libraries", "other_backend", "the_same"],
+)
+def test_a_good_result_from_other_code_than_the_newest_run_is_outdated(
+    kit: LakeKit, newer_run: dict[str, Any], done: int, outdated: int
+) -> None:
+    """Before O20 `status` showed "64 of 64 done" while 45 matches waited for a new result: a match counted by the
+    outcome of its newest visit alone. A next run computes a match again when the step's code digest, its library
+    versions or its backend differ from those of the match's stored result."""
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        _idsse_matches(conn, 4)
+        seed(
+            conn,
+            visits=[
+                visit("r1", "pitch_control", 1, "written"),
+                visit("r1", "pitch_control", 2, "written"),
+                visit("r1", "pitch_control", 3, "done"),
+                visit("r2", "pitch_control", 1, "written", at=1_000.0),  # the newest run visited match 1 only
+            ],
+            units=[unit("r1", "pitch_control"), unit("r2", "pitch_control", at=900.0, **newer_run)],
+        )
+
+    _publish(kit, fill)
+    row = _pitch_control(kit)
+    assert (row.total, row.done, row.outdated, row.failed, row.deferred, row.not_computed) == (
+        4,
+        done,
+        outdated,
+        0,
+        0,
+        1,
+    )
+
+
+def test_a_step_run_without_a_digest_does_not_make_every_match_outdated(kit: LakeKit) -> None:
+    """A step that fails before its digest was made leaves a step row with no digest. The comparison is with the
+    step's newest run that has one."""
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        _idsse_matches(conn, 3)
+        seed(
+            conn,
+            visits=[visit("r1", "pitch_control", key, "written") for key in (1, 2, 3)],
+            units=[
+                unit("r1", "pitch_control"),
+                unit("r2", "pitch_control", at=900.0, state="failed", code_digest=None),
+            ],
+        )
+
+    _publish(kit, fill)
+    row = _pitch_control(kit)
+    assert (row.done, row.outdated) == (3, 0)
+
+
+def test_a_visit_of_a_run_with_no_step_row_counts_by_its_time(kit: LakeKit) -> None:
+    """A run writes its match rows during the step and its step row at the end, so a visit of a live or killed run has
+    no digest. It is `done` when it is newer than the step's newest run with a digest, else `outdated`: a match that
+    only a killed run computed is on the safe side."""
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        _idsse_matches(conn, 3)
+        seed(
+            conn,
+            visits=[
+                visit("r0", "pitch_control", 1, "written"),  # a killed run, before the newest finished one
+                visit("r1", "pitch_control", 2, "written", at=600.0),
+                visit("r2", "pitch_control", 3, "written", at=2_000.0),  # a live run, after it
+            ],
+            units=[unit("r1", "pitch_control", at=500.0)],
+        )
+
+    _publish(kit, fill)
+    row = _pitch_control(kit)
+    assert (row.done, row.outdated, row.not_computed) == (2, 1, 0)
+
+
+def test_only_a_good_newest_visit_is_done_or_outdated(kit: LakeKit) -> None:
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        _idsse_matches(conn, 8)
+        seed(
+            conn,
+            visits=[
+                *(visit("r1", "pitch_control", key, "written") for key in (1, 2, 3, 4, 5)),
+                visit("r1", "pitch_control", 7, "failed"),  # an old failure is a failure, not an outdated result
+                visit("r2", "pitch_control", 1, "written", at=1_000.0),
+                visit("r2", "pitch_control", 2, "failed", at=1_000.0),
+                visit("r2", "pitch_control", 3, "abandoned", at=1_000.0),
+                visit("r2", "pitch_control", 6, "empty", at=1_000.0),
+            ],
+            units=[unit("r1", "pitch_control"), unit("r2", "pitch_control", at=900.0, code_digest="digest-2")],
+        )
+
+    _publish(kit, fill)
+    row = _pitch_control(kit)
+    # 1 and 6: done; 4 and 5: outdated; 2 and 7: failed; 3: deferred; 8: not computed
+    assert (row.total, row.done, row.outdated, row.failed, row.deferred, row.not_computed) == (8, 2, 2, 2, 1, 1)

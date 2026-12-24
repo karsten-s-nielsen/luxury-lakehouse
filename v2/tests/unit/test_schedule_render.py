@@ -197,6 +197,19 @@ def test_stop_grace_is_explicit() -> None:
         assert f"TimeoutStopSec={STOP_GRACE_SECONDS}" in service.splitlines()
 
 
+def test_the_schedule_plist_has_normal_priority() -> None:
+    """Owner decision O20 (local-install spec §7): launchd gives a `Background` job scheduling priority 4, and the
+    nightly's compute then takes about 4.7 times as long as with `Standard` (priority 20, measured on the Mac on
+    2026-12-22). The run is one heavy process on a machine with no other work at that hour, so the LaunchDaemon and
+    the LaunchAgent have `Standard`, as the web service has."""
+    for system in (False, True):
+        run_as = "karsten" if system else None
+        plist = plistlib.loads(
+            render_plist("0 3 * * *", label=TASK_NAME, command=COMMAND, env={}, system=system, run_as=run_as)
+        )
+        assert plist["ProcessType"] == "Standard", f"system={system}"
+
+
 def test_plist_raises_the_soft_open_file_limit_only() -> None:
     """launchd gives a task a soft open-file limit of 256 (T12 spec D2). The plist raises the soft limit to the target
     and leaves launchd's unlimited hard limit alone (Reviewer B T12-SPEC-04)."""

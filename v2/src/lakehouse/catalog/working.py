@@ -16,6 +16,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -33,6 +34,7 @@ from lakehouse.catalog.duck import (
     sql_text,
     writer_data_path,
 )
+from lakehouse.catalog.interrupted import repeat_interrupted
 from lakehouse.catalog.manifest import VersionKind, build_manifest, new_manifest, read_manifest
 from lakehouse.catalog.publish import (
     CurrentPointer,
@@ -86,6 +88,13 @@ class VersionInfo:
 def catalog_extensions(storage: Storage) -> tuple[str, ...]:
     """The DuckDB extensions a catalog connection needs: `httpfs` too when the lake is on HF."""
     return ("ducklake", "httpfs") if storage.roots.lake.hf_bucket is not None else ("ducklake",)
+
+
+def _tell_repeated_attach(tries: int, text: str) -> None:
+    """The log line of an `ATTACH` that was tried again. The message is a fixed text: the Logs table of the Runs page
+    shows the message of each line, and DuckDB's text holds the path of the catalog file."""
+    extra = {"tries": tries, "error": text}
+    _log.warning("the attach of the working copy was interrupted and tried again", extra=extra)
 
 
 def _sha256(data: bytes) -> str:
@@ -218,7 +227,12 @@ class WorkingCatalog:
     def next_seq(self) -> int:
         return self._next_seq
 
-    def attach(self) -> None:
+    def attach(self, *, sleep: Callable[[float], None] = time.sleep) -> None:
+        """Attach the working copy as `lake`. A run attaches again after each commit and after each dbt build.
+
+        An `ATTACH` that the operating system interrupted is tried again (local-install spec §6.5): it changed
+        nothing. An `ATTACH` that was repeated leaves one log line at WARNING and no row, because a row needs the
+        attached catalog."""
         if self._attached:
             raise RuntimeError("the working catalog is already attached")
         opts: list[str] = []
@@ -228,10 +242,11 @@ class WorkingCatalog:
             opts.append("DATA_INLINING_ROW_LIMIT 0")  # per-attach (not persisted); keep every bronze write a file
         opts.extend(encryption_options(self._encryption_key))
         suffix = f" ({', '.join(opts)})" if opts else ""
-        attach_or_config_error(
-            self._conn,
-            f"ATTACH {sql_text('ducklake:' + self._path.as_posix())} AS lake{suffix}",
-            key_present=self._encryption_key is not None,
+        attach_sql = f"ATTACH {sql_text('ducklake:' + self._path.as_posix())} AS lake{suffix}"
+        repeat_interrupted(
+            lambda: attach_or_config_error(self._conn, attach_sql, key_present=self._encryption_key is not None),
+            told=_tell_repeated_attach,
+            sleep=sleep,
         )
         ensure_parquet_options(self._conn)  # the §10.2 file format for files DuckLake writes itself (T3 spec D6)
         if self._encryption_key is not None and not self._temp_configured:

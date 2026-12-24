@@ -3,13 +3,17 @@
 `run_group` runs `run_compute` on one fake group whose members give a chosen result for every match, with a fake
 catalog and a fake bronze writer. It returns the spans that the run finished and the log lines of the run's logger.
 The spans go to an exporter that this module holds, so a test can also see the order in which they end.
+
+`collected_spans` and `collected_lines` give the same two records to a test that drives the loop itself, and
+`tracking_lake` is the in-memory lake of the real tracking step drivers.
 """
 
 from __future__ import annotations
 
 import logging
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -39,10 +43,13 @@ __all__ = [
     "Row",
     "StoringWriter",
     "Writer",
+    "collected_lines",
+    "collected_spans",
     "fake_catalog",
     "points",
     "run_group",
     "run_group_with_reader",
+    "tracking_lake",
 ]
 
 CLOCK = datetime(2026, 11, 25, tzinfo=UTC)
@@ -149,6 +156,64 @@ class _Lines(logging.Handler):
         self.records.append(record)
 
 
+@contextmanager
+def collected_spans() -> Generator[list[ReadableSpan], None, None]:
+    """The spans that finish inside the block, in the order in which they end. The block has the telemetry providers
+    of a run; they are off again after it."""
+    exporter = _Spans(None)
+    install_providers("export", exporter=exporter)
+    try:
+        yield exporter.finished
+    finally:
+        install_providers("off")
+
+
+@contextmanager
+def collected_lines(logger_name: str = RUN_LOGGER) -> Generator[list[logging.LogRecord], None, None]:
+    """The records that the logger `logger_name` gets inside the block, from the level INFO."""
+    lines = _Lines()
+    logger = logging.getLogger(logger_name)
+    level = logger.level
+    logger.addHandler(lines)
+    logger.setLevel(logging.INFO)
+    try:
+        yield lines.records
+    finally:
+        logger.removeHandler(lines)
+        logger.setLevel(level)
+
+
+def tracking_lake() -> duckdb.DuckDBPyConnection:
+    """An in-memory DuckDB with `lake` attached, for the real tracking step drivers: plain tables stand in for the
+    gold views, with one public IDSSE match (key 7, home team 100). The caller closes it."""
+    c = duckdb.connect()
+    c.execute("ATTACH ':memory:' AS lake")
+    c.execute(
+        "CREATE TABLE lake.main.fct_tracking_frames "
+        "(canonical_match_key BIGINT, match_key BIGINT, provider VARCHAR, x DOUBLE)"
+    )
+    c.execute("INSERT INTO lake.main.fct_tracking_frames VALUES (7, 7, 'idsse', 1.0), (7, 7, 'idsse', 2.0)")
+    c.execute(
+        "CREATE TABLE lake.main.fct_tracking_ball (canonical_match_key BIGINT, match_key BIGINT, time_seconds DOUBLE)"
+    )
+    c.execute("INSERT INTO lake.main.fct_tracking_ball VALUES (7, 7, 0.0), (7, 7, 0.04)")
+    c.execute(
+        "CREATE TABLE lake.main.fct_match_params (canonical_match_key BIGINT, provider VARCHAR, home_team_key BIGINT)"
+    )
+    c.execute("INSERT INTO lake.main.fct_match_params VALUES (7, 'idsse', 100)")
+    c.execute(
+        "CREATE TABLE lake.main.fct_roster_gk "
+        "(canonical_match_key BIGINT, canonical_team_key BIGINT, canonical_player_key BIGINT)"
+    )
+    c.execute("INSERT INTO lake.main.fct_roster_gk VALUES (7, 100, 1), (7, 200, 11)")
+    c.execute("CREATE TABLE lake.main.fct_actions (canonical_match_key BIGINT, action_id INTEGER, time_seconds DOUBLE)")
+    c.execute("INSERT INTO lake.main.fct_actions VALUES (7, 1, 0.5)")
+    c.execute("CREATE TABLE lake.main.ops_matches (match_key BIGINT, visibility VARCHAR)")
+    c.execute("INSERT INTO lake.main.ops_matches VALUES (7, 'public')")
+    c.execute("CREATE TABLE lake.main.ops_canonical_pointers (entity VARCHAR, record_key BIGINT, canonical_key BIGINT)")
+    return c
+
+
 def _bronze(rows: int) -> MatchBronze:
     return MatchBronze(data=pa.table({"canonical_match_key": pa.array([0] * rows, pa.int64())}), source_hash="h" * 16)
 
@@ -211,26 +276,23 @@ class _Group:
         )
 
 
-def _control(may_start: Sequence[bool] | None, on_written: Callable[[], None] | None) -> Any:
+def _control(may_start: Sequence[bool] | None, on_written: Callable[[], None] | None) -> ComputeControl:
     """A control with no deadline. `may_start` gives the answers of `may_start_match` in order; its last answer
-    stands for every later call."""
+    stands for every later call. It is a `ComputeControl`, so the driver can make its own copy of it
+    (`dataclasses.replace`), and the copy gives the same answers."""
     answers = list(may_start) if may_start is not None else [True]
-    real = ComputeControl(
+
+    class _Answering(ComputeControl):
+        def may_start_match(self) -> bool:
+            return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    return _Answering(
         soft_deadline=None,
         hard_deadline=None,
         now=lambda: CLOCK,
         stop=lambda: False,
         on_written=on_written if on_written is not None else (lambda: None),
     )
-
-    class _Answering:
-        def __getattr__(self, name: str) -> Any:
-            return getattr(real, name)
-
-        def may_start_match(self) -> bool:
-            return answers.pop(0) if len(answers) > 1 else answers[0]
-
-    return _Answering()
 
 
 def run_group(

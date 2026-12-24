@@ -240,13 +240,16 @@ class WorkflowPage:
 @dataclass(frozen=True)
 class StepCompleteness:
     """How far one compute card got with the matches of one provider (local-install spec §11). Each match counts by
-    its newest visit of the card."""
+    its newest visit of the card, in one of the five counts: they add up to `total`."""
 
     card: str  # the card id
     name: str  # the card's name, for a reader
     provider: str
     total: int  # the provider's matches in the lake
     done: int  # the newest visit left a current result: written, done (current already) or empty (no rows)
+    #: The newest visit left a good result, but from other code, other library versions or another backend than the
+    #: card's newest run, so the next run computes the match again (owner decision O20).
+    outdated: int
     failed: int  # the newest visit failed
     deferred: int  # the newest visit was stopped (a deadline or a stop ended it); the next run continues
     not_computed: int  # never visited: not reached in time, or new since the card's newest run
@@ -298,16 +301,46 @@ _IN_RUN_SQL: Final = "SELECT * FROM workflow_runs WHERE run_id = ?"
 # The completeness of each compute card for each provider (local-install spec §11). Each match counts by its newest
 # visit of the card. A provider counts for a card once the card visited one of its matches: a tracking card never
 # visits an events-only provider, which then is not "not computed" for it.
+#
+# A good newest visit is `done` only when the next run does not compute the match again (owner decision O20). A run
+# computes a match again when the step's code digest, its library versions or its backend differ from those of the
+# match's stored result. `step_runs` holds those three for each step run that has a digest, and `current` is the
+# newest of them for the card. A run writes its match rows during the step and its step row at the end, so a visit of
+# a live or killed run has no step row: it is `done` when it is newer than `current`, else `outdated` (the safe
+# side). A card with no step run that has a digest has no outdated match.
 _COMPLETENESS_SQL: Final = """
-WITH newest AS (
-    SELECT card, match_key, outcome,
-        row_number() OVER (PARTITION BY card, match_key ORDER BY started_at DESC, run_id DESC) AS n
+WITH step_runs AS (
+    SELECT run_id, card, started_at, code_digest, library_versions, backend
+    FROM lake.main.ops_card_runs
+    WHERE unit = 'step' AND code_digest IS NOT NULL
+    QUALIFY row_number() OVER (PARTITION BY run_id, card ORDER BY started_at DESC) = 1
+),
+current AS (
+    SELECT * FROM step_runs
+    QUALIFY row_number() OVER (PARTITION BY card ORDER BY started_at DESC, run_id DESC) = 1
+),
+newest AS (
+    SELECT run_id, card, match_key, outcome, started_at
     FROM lake.main.ops_card_matches
+    QUALIFY row_number() OVER (PARTITION BY card, match_key ORDER BY started_at DESC, run_id DESC) = 1
 ),
 visited AS (
-    SELECT newest.card, m.provider, newest.outcome
-    FROM newest JOIN lake.main.ops_matches AS m USING (match_key)
-    WHERE newest.n = 1
+    SELECT
+        n.card,
+        m.provider,
+        n.outcome,
+        coalesce(
+            CASE
+                WHEN r.run_id IS NULL THEN n.started_at < c.started_at
+                ELSE (r.code_digest, r.library_versions, r.backend)
+                    IS DISTINCT FROM (c.code_digest, c.library_versions, c.backend)
+            END,
+            false
+        ) AS old
+    FROM newest AS n
+    JOIN lake.main.ops_matches AS m USING (match_key)
+    LEFT JOIN step_runs AS r ON r.run_id = n.run_id AND r.card = n.card
+    LEFT JOIN current AS c ON c.card = n.card
 ),
 totals AS (
     SELECT provider, count(DISTINCT match_key) AS total FROM lake.main.ops_matches GROUP BY provider
@@ -317,7 +350,8 @@ SELECT
     v.provider,
     any_value(t.total) AS total,
     count(*) AS visited,
-    count(*) FILTER (WHERE v.outcome IN ('written', 'done', 'empty')) AS done,
+    count(*) FILTER (WHERE v.outcome IN ('written', 'done', 'empty') AND NOT v.old) AS done,
+    count(*) FILTER (WHERE v.outcome IN ('written', 'done', 'empty') AND v.old) AS outdated,
     count(*) FILTER (WHERE v.outcome = 'failed') AS failed,
     count(*) FILTER (WHERE v.outcome = 'abandoned') AS deferred
 FROM visited AS v JOIN totals AS t USING (provider)
@@ -593,6 +627,7 @@ class WorkflowService:
                 provider=str(row["provider"]),
                 total=int(row["total"]),
                 done=int(row["done"]),
+                outdated=int(row["outdated"]),
                 failed=int(row["failed"]),
                 deferred=int(row["deferred"]),
                 not_computed=int(row["total"]) - int(row["visited"]),

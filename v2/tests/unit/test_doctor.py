@@ -12,7 +12,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +44,7 @@ from lakehouse.ops.doctor import (
     run_local_checks,
 )
 from lakehouse.runs.failures import FailureRecord, write_failure_record
+from lakehouse.runs.history import ErrorRow, RunRow, write_errors, write_run
 from lakehouse.runs.run import new_run_id, run_ingestion
 from lakehouse.schedule.base import Backend, Drift, ScheduleStatus
 from lakehouse.schedule.roothelper import STATE_TEXT, HelperState, setup_hint
@@ -575,6 +576,138 @@ def test_runs_last_fails_with_its_fix(install: _Install) -> None:
     result = install.check("runs.last")
     _bad(result, "schedule.log", "button-runs.log")
     assert "LAKEHOUSE_ENCRYPTION_KEY" in result.detail
+
+
+_LATER_ID = "20261027T123000Z-0000cccc"
+#: The form of the error row of the nightly of 2026-12-22, for which `doctor` said "no reason kept". The match key
+#: and the file name are not the real ones.
+_MATCH_ERROR = (
+    "line_breaking: match_key=1111111111111111111 failed: IOException: IO Error: Cannot open file "
+    '"/Volumes/Development/lakehouse/lake/data/main/gradientsports_matches/'
+    'ducklake-00000000-0000-7000-8000-000000000001.parquet": Interrupted system call'
+)
+_REPEATED = ("interrupted_open", "warning", "line_breaking: match_key=7: 2 tries: IO Error: Interrupted system call")
+#: The warning of a match whose three tries were all interrupted: the match failed, and its error row is there too.
+_ALL_TRIES = ("interrupted_open", "warning", "line_breaking: match_key=7: 3 tries: IO Error: Interrupted system call")
+#: The warning of a match whose repeat a stop request prevented: one try, and the run ended `failed`.
+_ONE_TRY = ("interrupted_open", "warning", "line_breaking: match_key=7: 1 tries: IO Error: Interrupted system call")
+#: What no text of `runs.last` may say about a run that ended badly: that run can have lost the operation.
+_PROMISES = ("lost nothing", "no action", "tried again", "was good on a later try")
+
+
+def _history_row(
+    install: _Install,
+    run_id: str,
+    status: str,
+    *errors: tuple[str, str, str],
+    trigger: str = "schedule",
+    minutes: int = 30,
+    reason: str | None = None,
+) -> None:
+    """One ended run in the history, `minutes` after the run of the fixture, with its error rows as (kind, severity,
+    message). `reason` is the reason of the history row itself: a run that was asked to stop has `terminated`."""
+    started = NOW + timedelta(minutes=minutes)
+    cat = install.kit.catalog(run_id=f"seed-{run_id}")
+    try:
+        write_run(
+            cat.conn,
+            RunRow(run_id, trigger, status, reason, started, started + timedelta(minutes=5), 0, 0, 0, 0, 0, 0),
+        )
+        rows = [
+            ErrorRow(None, None, None, kind, severity, message, started)  # type: ignore[arg-type]
+            for kind, severity, message in errors
+        ]
+        write_errors(cat.conn, run_id, rows)
+        install.kit.commit(cat)
+    finally:
+        cat.close()
+
+
+def test_runs_last_shows_the_reason_from_the_error_rows(install: _Install) -> None:
+    """A run that records an error and goes on has a history row with no reason. The error row holds it. `doctor`
+    runs on the machine that holds the lake, so it shows the stored text with the match key and the path."""
+    deferred = ("compute_deferred", "warning", "pitch_control: 133 matches not reached this run")
+    _history_row(install, _LATER_ID, "failed", deferred, ("compute_failed", "error", _MATCH_ERROR))
+    result = install.check("runs.last")
+    _bad(result, "schedule.log")
+    assert f"the last schedule run {_LATER_ID} failed: compute_failed: {_MATCH_ERROR}" in result.detail
+    assert "no reason kept" not in result.detail
+
+
+def test_runs_last_shows_the_cause_of_a_dbt_build_with_long_paths(install: _Install) -> None:
+    path = "/Volumes/Development/lakehouse/lake/data/main/" + "d" * 204  # 250 characters
+    text = f'Runtime Error in model dim_matches (models/gold/dim_matches.sql)\n  IO Error: Cannot open file "{path}": '
+    names = "model.lakehouse.dim_matches, model.lakehouse.dim_players, model.lakehouse.fct_actions"
+    message = f"dbt build failed: {text}Interrupted system call (failed: {names}; see runs/dbt/x/run_results.json)"
+    _history_row(install, _LATER_ID, "failed", ("dbt_failed", "error", message))
+    result = install.check("runs.last")
+    assert result.result == "fail" and "Interrupted system call" in result.detail
+    assert "\n" not in result.detail  # one line
+
+
+def test_runs_last_says_no_reason_kept_for_a_failed_run_with_no_error_row(install: _Install) -> None:
+    _history_row(install, _LATER_ID, "failed")
+    result = install.check("runs.last")
+    assert result.result == "fail" and f"{_LATER_ID} failed: no reason kept" in result.detail
+
+
+@pytest.mark.parametrize("trigger", ["schedule", "button"])
+def test_runs_last_warns_when_the_last_run_met_an_interrupted_open(install: _Install, trigger: str) -> None:
+    """A run that ended ok lost nothing: each of these operations was good on a later try, or waits for the next run.
+    The count is a sign of a disk or an operating system that gets worse, so it must show before it fails a run."""
+    _history_row(install, _LATER_ID, "ok", _REPEATED, _REPEATED, trigger=trigger)
+    result = install.check("runs.last")
+    assert result.result == "warn", result
+    assert result.detail == f"2 operations of the last {trigger} run {_LATER_ID} met an interrupted file open"
+    _bad(result, "a run that ended ok needs no action for a few", "gets worse", "troubleshooting.md")
+    assert result.fix is not None and "unfinished" not in result.fix
+
+
+@pytest.mark.parametrize(
+    ("reason", "errors", "shown"),
+    [
+        (None, [_ALL_TRIES, ("compute_failed", "error", _MATCH_ERROR)], f"compute_failed: {_MATCH_ERROR}"),
+        ("terminated", [_ONE_TRY, ("terminated", "error", "the run was asked to stop (SIGTERM)")], "terminated"),
+    ],
+    ids=["every_try_was_interrupted", "a_stop_during_the_wait"],
+)
+def test_runs_last_promises_nothing_for_a_run_that_ended_badly_and_met_an_interrupted_open(
+    install: _Install, reason: str | None, errors: Sequence[tuple[str, str, str]], shown: str
+) -> None:
+    """The warning is there for each operation that an interrupted open made wait. When every try was interrupted, the
+    operation failed. When a stop request came during the wait, there was no second try. So for a run that ended
+    badly no text may say that the run tried again, lost nothing or needs no action."""
+    _history_row(install, _LATER_ID, "failed", *errors, reason=reason)
+    result = install.check("runs.last")
+    assert result.result == "fail", result
+    assert result.detail == (
+        f"the last schedule run {_LATER_ID} failed: {shown}; "
+        f"1 operation of the last schedule run {_LATER_ID} met an interrupted file open"
+    )
+    _bad(result, "schedule.log", "a run that ended badly can have left such an operation unfinished", "gets worse")
+    _bad(result, "troubleshooting.md")
+    told = f"{result.detail} {result.fix}"
+    assert [promise for promise in _PROMISES if promise in told] == []
+
+
+def test_runs_last_gives_each_run_its_own_advice(install: _Install) -> None:
+    """The last scheduled run failed and the last button run ended ok, and both met an interrupted open. The fix says
+    of each kind of run what it means, and names the document once."""
+    _history_row(install, _LATER_ID, "failed", _ALL_TRIES, ("compute_failed", "error", _MATCH_ERROR))
+    _history_row(install, "20261027T124000Z-0000dddd", "ok", _REPEATED, trigger="button", minutes=40)
+    result = install.check("runs.last")
+    assert result.result == "fail", result
+    assert f"1 operation of the last schedule run {_LATER_ID} met an interrupted file open" in result.detail
+    assert "1 operation of the last button run 20261027T124000Z-0000dddd met an interrupted file open" in result.detail
+    _bad(result, "a run that ended badly can have left such an operation unfinished")
+    _bad(result, "a run that ended ok needs no action for a few")
+    assert result.fix is not None and result.fix.count("troubleshooting.md") == 1
+
+
+def test_runs_last_is_ok_when_only_an_older_run_repeated(install: _Install) -> None:
+    _history_row(install, "20261027T121000Z-0000bbbb", "ok", _REPEATED, minutes=10)
+    _history_row(install, _LATER_ID, "ok")
+    assert install.check("runs.last").result == "ok"
 
 
 # 12. runs.failures

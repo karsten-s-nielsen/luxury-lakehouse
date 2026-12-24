@@ -19,7 +19,9 @@ install root, and dbt runs without its anonymous usage tracking (decision 3). Am
 O18: on macOS each reload of a job waits until launchd has removed the old one before `bootstrap` (decision 3).
 Amended 2026-12-18 by owner decision O19: on macOS a root-owned helper, which one sudoers line allows without a
 password, checks and loads each LaunchDaemon, so no root step needs the owner at the Mac; an install whose files are
-current runs no root step (decision 1).
+current runs no root step (decision 1). Amended 2026-12-22 by owner decision O20: the nightly runs at normal priority on
+macOS, an interrupted file open is tried again, `status` shows the matches that wait for a new result, and every failed
+run shows its reason (decisions 3, 4 and 8).
 
 ## Context
 
@@ -125,9 +127,21 @@ current runs no root step (decision 1).
    - **Why dbt runs without usage tracking (O17):** dbt-core sends anonymous events about each invocation to dbt Labs
      unless told not to. A private, encrypted lake sends none; every invocation passes
      `--no-send-anonymous-usage-stats`, on every install, HF Jobs included.
+   - **Normal priority on macOS (O20):** launchd's `ProcessType` `Background` gave the nightly scheduling priority 4.
+     The schedule has `Standard`, as the web service has, which gives priority 20. Measured on the Mac on 2026-12-22
+     with the same frames: 8.25 ms per frame with `Background`, 1.76 with `Standard` and 1.76 over SSH. Rejected: more
+     than one match at a time, which changes the memory rule of one heavy match, and a longer compute budget, which
+     hides the slow run. Windows keeps Task Scheduler's default, because its only install is a workstation that a person
+     uses.
 4. **The failure record.** A run that fails before its history row writes `runs/failed/<run id>.json` with the error
    type and the masked message; the next run folds it into the history (ADR-012 amendment 2026-12-01). A failed run is
-   never silent again.
+   never silent again. A run that ends `failed` after its history row has its reason in `ops_errors`, and the reader of
+   the history gives it (O20). An `open()` that the operating system interrupted (`EINTR`, which DuckDB does not repeat)
+   is tried at most three times in the compute and in the `ATTACH` of the working copy, and a dbt build that failed only
+   on it runs once more. After its last try, a match, a step or a dbt build that such an open made wait leaves one
+   warning, and `doctor` gives their count; a repeated `ATTACH` leaves only a log line (O20).
+   Rejected: the `retries` option of dbt-duckdb, which repeats every `IOException`, a missing file too, and only inside
+   dbt.
 5. **The install manifest.** `install.json`, beside `bootstrap.json`, says what the install should be: its kind, roots,
    mode and run-as account, its non-secret environment, its credentials file, its log folder, port and LAN origins,
    its tools by absolute path (`uv`, `git`), its installed task and service (backend, label, digest), and its deployed
@@ -150,9 +164,11 @@ current runs no root step (decision 1).
    that it replaced, and the first deploy with the command is the HF rollback floor.
 8. **The command line, and not an MCP server.** `lakehouse doctor` (17 local checks, 6 HF checks), `lakehouse status`,
    `lakehouse run --preflight` and `lakehouse deploy` are the interface for a person and for a session alike. Each
-   check names what it proves and the exact fix. A command line works over SSH, in CI and in a terminal with nothing
-   more to install or to secure; an MCP server would be a second, long-running process with its own credentials and
-   its own way to fail, and a person could not use it without an agent.
+   check names what it proves and the exact fix. `status` counts a match as done only when its newest result comes from
+   the code and the libraries of the step's newest run; the others are `outdated` and wait for a next run (O20). A
+   command line works over SSH, in CI and in a terminal with nothing more to install or to secure; an MCP server would
+   be a second, long-running process with its own credentials and its own way to fail, and a person could not use it
+   without an agent.
 9. **The HF code deploy and its token (owner decision O1).** From a workstation, `lakehouse deploy hf-space --confirm
    <id>` and `lakehouse deploy hf-job --confirm <id>` upload a Space's stage of the `v2` tree, wait for its build, and
    run `doctor --hf`. `hf-job` records the lake's catalog version as a restore point and suspends the scheduled job
