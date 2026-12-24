@@ -7,6 +7,7 @@ stale. Each backend reports `missing` before an install, `current` after it, and
 
 from __future__ import annotations
 
+import plistlib
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -105,3 +106,25 @@ def test_a_task_without_its_working_folder_is_stale(tmp_path: Path, kind: str) -
     _backend(kind, tmp_path, system).install(CRON, system=False, env=ENV)
     stale = _backend(kind, tmp_path, system, working_dir=tmp_path / "install").drift(CRON, system=False, env=ENV)
     assert stale.state == "stale" and WORKING_DIR_KEY[kind] in stale.differing
+
+
+@pytest.mark.parametrize("system", [False, True], ids=["user_mode", "system_mode"])
+def test_an_installed_background_plist_is_stale_with_its_key(tmp_path: Path, system: bool) -> None:
+    """Owner decision O20: the plist that an older release installed has `ProcessType` `Background`, which makes the
+    nightly about 4.7 times as slow. After the deploy `doctor` must say so, with the key, so that the operator runs
+    `lakehouse schedule install`. The installed file here differs from the rendered one in that key only."""
+    run_as = "ops" if system else None
+    backend = LaunchdBackend(
+        command=WRAPPED, run=_FakeSystem(), tool=tool, home=tmp_path, uid=501, system_dir=tmp_path / "daemons"
+    )
+    rendered = backend.render(CRON, system=system, env=ENV, run_as=run_as)
+    folder = (tmp_path / "daemons") if system else (tmp_path / "Library" / "LaunchAgents")
+    folder.mkdir(parents=True)
+    for name, data in rendered.items():
+        if name.endswith(".plist"):
+            older = plistlib.loads(data)
+            older["ProcessType"] = "Background"
+            data = plistlib.dumps(older, sort_keys=True)
+        (folder / name).write_bytes(data)
+    stale = backend.drift(CRON, system=system, env=ENV, run_as=run_as)
+    assert stale.state == "stale" and stale.differing == (f"{TASK_NAME}.plist:ProcessType",)

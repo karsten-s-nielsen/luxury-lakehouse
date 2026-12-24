@@ -3,16 +3,21 @@ how far each compute step got with each provider's matches, the lease, the sched
 
 It reads the lake read-only, through the catalog reader that the entry point builds (v2 AGENTS.md: one catalog
 reader): the CLI builds the run and workflow services with that reader and hands them in.
+
+A reason is a text of the lake: the message of an error, with a match key and a file path. The command shows it as it
+is stored, for the operator of the machine that holds the lake (spec §6.4). It masks the secret values of its
+environment in each reason, as `doctor` does: a run masks its messages, but a row of an older release is not masked.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Final
 
 from lakehouse.install.manifest import BuildRef, InstallManifest
+from lakehouse.mask import Masker, secret_values
 from lakehouse.services.runs import HistoryTotals, RunService, RunSummary
 from lakehouse.services.workflows import StepCompleteness, WorkflowService
 from lakehouse.storage.base import Storage
@@ -40,7 +45,7 @@ class RunLine:
     status: str
     started_at: datetime
     duration_seconds: float | None  # None while the run has no end
-    reason: str | None  # why the run failed or was skipped
+    reason: str | None  # why the run failed or was skipped, with the secret values of the environment masked
 
 
 @dataclass(frozen=True)
@@ -62,9 +67,10 @@ class StatusReport:
     build_note: str  # the build in words, or why there is none
 
 
-def _line(run: RunSummary) -> RunLine:
+def _line(run: RunSummary, masker: Masker) -> RunLine:
     seconds = None if run.ended_at is None else (run.ended_at - run.started_at).total_seconds()
-    return RunLine(run.run_id, run.trigger, run.status, run.started_at, seconds, run.reason)
+    reason = None if run.reason is None else masker.mask_text(run.reason)
+    return RunLine(run.run_id, run.trigger, run.status, run.started_at, seconds, reason)
 
 
 def _build_note(manifest: InstallManifest | None) -> str:
@@ -86,11 +92,14 @@ def status_report(
     clock: Callable[[], datetime],
     schedule: Callable[[], ScheduleLine],
     manifest: InstallManifest | None,
+    env: Mapping[str, str],
 ) -> StatusReport:
-    """The status of the lake and the install. `limit` caps the run list; the totals count every run."""
+    """The status of the lake and the install. `limit` caps the run list; the totals count every run. `env` gives
+    the secret values that each reason is masked for."""
     summaries, totals = runs.history_with_totals(limit)
+    masker = Masker(secret_values(env))
     return StatusReport(
-        runs=tuple(_line(run) for run in summaries),
+        runs=tuple(_line(run, masker) for run in summaries),
         totals=totals,
         completeness=tuple(workflows.completeness()),
         lease=lease_holder(storage, clock=clock),
@@ -157,10 +166,14 @@ def status_text(report: StatusReport) -> str:
     lines.append(f"Lease: {_lease_text(report.lease)}")
     lines.append(f"Schedule: {_schedule_text(report.schedule)}")
     lines.append(f"Build: {report.build_note}")
-    lines.append(
+    lines += [
         "Completeness: each match counts by its newest visit of the step; not computed = never visited "
-        "(not reached in time, or new since the step's newest run)"
-    )
+        "(not reached in time, or new since the step's newest run)",
+        "  outdated = the newest visit left a good result, but from other code or other library versions than the "
+        "step's newest run, so the next run computes the match again",
+        "  the outdated count has two limits: a deploy shows its recompute after the first finished run of the new "
+        "release, and new or changed input data shows when a run finds it",
+    ]
     if report.completeness:
         rows = [
             (
@@ -168,14 +181,15 @@ def status_text(report: StatusReport) -> str:
                 row.provider,
                 str(row.total),
                 str(row.done),
+                str(row.outdated),
                 str(row.failed),
                 str(row.deferred),
                 str(row.not_computed),
             )
             for row in report.completeness
         ]
-        header = ("step", "provider", "matches", "done", "failed", "deferred", "not computed")
-        lines += _table(header, rows, numbers=5)
+        header = ("step", "provider", "matches", "done", "outdated", "failed", "deferred", "not computed")
+        lines += _table(header, rows, numbers=6)
     else:
         lines.append("  no compute step has visited a match yet")
     return "\n".join(lines) + "\n"

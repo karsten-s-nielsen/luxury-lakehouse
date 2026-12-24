@@ -15,7 +15,7 @@ from typing import Any, cast
 import duckdb
 import pyarrow as pa
 import pytest
-from driverkit import StoringWriter
+from driverkit import StoringWriter, tracking_lake
 
 from lakehouse.compute import input_key as ik
 from lakehouse.compute import tracking_steps as ts
@@ -81,31 +81,7 @@ def _frame() -> Any:
 
 @pytest.fixture
 def conn() -> Iterator[duckdb.DuckDBPyConnection]:
-    c = duckdb.connect()
-    c.execute("ATTACH ':memory:' AS lake")
-    c.execute(
-        "CREATE TABLE lake.main.fct_tracking_frames "
-        "(canonical_match_key BIGINT, match_key BIGINT, provider VARCHAR, x DOUBLE)"
-    )
-    c.execute("INSERT INTO lake.main.fct_tracking_frames VALUES (7, 7, 'idsse', 1.0), (7, 7, 'idsse', 2.0)")
-    c.execute(
-        "CREATE TABLE lake.main.fct_tracking_ball (canonical_match_key BIGINT, match_key BIGINT, time_seconds DOUBLE)"
-    )
-    c.execute("INSERT INTO lake.main.fct_tracking_ball VALUES (7, 7, 0.0), (7, 7, 0.04)")
-    c.execute(
-        "CREATE TABLE lake.main.fct_match_params (canonical_match_key BIGINT, provider VARCHAR, home_team_key BIGINT)"
-    )
-    c.execute("INSERT INTO lake.main.fct_match_params VALUES (7, 'idsse', 100)")
-    c.execute(
-        "CREATE TABLE lake.main.fct_roster_gk "
-        "(canonical_match_key BIGINT, canonical_team_key BIGINT, canonical_player_key BIGINT)"
-    )
-    c.execute("INSERT INTO lake.main.fct_roster_gk VALUES (7, 100, 1), (7, 200, 11)")
-    c.execute("CREATE TABLE lake.main.fct_actions (canonical_match_key BIGINT, action_id INTEGER, time_seconds DOUBLE)")
-    c.execute("INSERT INTO lake.main.fct_actions VALUES (7, 1, 0.5)")
-    c.execute("CREATE TABLE lake.main.ops_matches (match_key BIGINT, visibility VARCHAR)")
-    c.execute("INSERT INTO lake.main.ops_matches VALUES (7, 'public')")
-    c.execute("CREATE TABLE lake.main.ops_canonical_pointers (entity VARCHAR, record_key BIGINT, canonical_key BIGINT)")
+    c = tracking_lake()
     yield c
     c.close()
 

@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import threading
+import time
 import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -33,6 +34,7 @@ from lakehouse.bronze.writers import select_listing_writer
 from lakehouse.card_rows import CardRowBuffer
 from lakehouse.cards import card_limits
 from lakehouse.catalog.cleanup import run_cleanup
+from lakehouse.catalog.interrupted import INTERRUPTED_OPEN_KIND
 from lakehouse.catalog.maintenance import MaintenanceReport, maintain_tables
 from lakehouse.catalog.manifest import read_manifest
 from lakehouse.catalog.moves import delete_moved_leftovers, prune_settled_raw_records, read_moves
@@ -125,6 +127,7 @@ from lakehouse.telemetry import (
 )
 
 __all__ = [
+    "DBT_REPEAT_WAIT",
     "EXIT_CODES",
     "RunCounts",
     "RunError",
@@ -140,6 +143,12 @@ Status = Literal["ok", "failed", "skipped"]
 #: The exit code of `lakehouse run` for each status of a run. A command that cannot run gives 2 (`cli.main`). The
 #: Settings page reads it to give the result of a scheduled start in words (`services/schedule.last_result_text`).
 EXIT_CODES: Final[dict[Status, int]] = {"ok": 0, "failed": 1, "skipped": 3}
+#: The seconds between a dbt build that only interrupted file opens failed and its one repeat (local-install spec
+#: §6.5). It is the second wait of the compute repeats (`lakehouse.catalog.interrupted.INTERRUPTED_WAITS`).
+DBT_REPEAT_WAIT: Final = 5.0
+#: The message of the log line of a dbt build that met an interrupted open. It is a fixed text: the Logs table of the
+#: Runs page shows the message of each line, and dbt's text holds a file path of the lake. The text is in a field.
+_DBT_INTERRUPTED_LINE: Final = "a file open of a dbt build was interrupted by the operating system"
 _log = get_logger(__name__)
 
 
@@ -234,10 +243,11 @@ class _Run:
         stop: Callable[[], bool],
         card_rows: CardRowBuffer | None = None,
         write_failures: Callable[[], Mapping[str, str]] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.storage, self.trigger, self.adapters, self.parsers = storage, trigger, adapters, parsers
         self.now, self.run_id, self.lease, self.settings, self.cat = now, run_id, lease, settings, cat
-        self.work_dir, self.stop = work_dir, stop
+        self.work_dir, self.stop, self.sleep = work_dir, stop, sleep
         self.archive = RawArchive(storage, enabled=settings.raw_archive, key=self.cat.encryption_key)
         self.checkpoints = CheckpointPolicy(
             self.cat,
@@ -412,6 +422,10 @@ class _Run:
         module_id: str | None = None,
         native: str | None = None,
     ) -> None:
+        """Record one error or warning of the run. The message is masked first (local-install spec §6.4): the text of
+        a dbt node, of DuckDB or of an adapter can hold a value that the process got from its credentials, and
+        `lakehouse status`, `lakehouse doctor` and the result of the run show the message."""
+        message = _unsecret(message)
         write_errors(
             self.cat.conn,
             self.run_id,
@@ -961,18 +975,43 @@ class _Run:
         return status
 
     def _dbt_build(self, dbt: DbtStep, *, select: str | None) -> None:
-        """One dbt build of `finish` (`select=None` builds the full graph). A failed build records `dbt_failed`."""
+        """One dbt build of `finish` (`select=None` builds the full graph). A failed build records `dbt_failed`, with
+        the text that names the cause first (local-install spec §6.4).
+
+        A build that only interrupted file opens failed runs once more, `DBT_REPEAT_WAIT` seconds later (spec §6.5):
+        at most two builds. A stop request or a lost lease during the wait must count, so the run asks for a stop and
+        then confirms its lease after the wait. Only the last build gives model spans: with the spans of both builds a
+        model that the second build made would have a failed unit in this run. A first build that only interrupted
+        file opens failed leaves one `interrupted_open` warning, with the number of tries, and one log line: also
+        when a stop request left it the only build. A lost lease ends the run before both."""
         self.lease.confirm()  # dbt writes (T3 spec D5)
+        tries = 1
         with step_span("lakehouse.run.dbt", {"lakehouse.layer": "dbt"}, log=_log) as step:
             built = dbt(self.cat, run_id=self.run_id, caps=self.settings.caps, select=select)
+            interrupted = built.interrupted()
+            if interrupted is not None:
+                self.sleep(DBT_REPEAT_WAIT)
+                if not self._halt_if_stopped():
+                    self.lease.confirm()
+                    built = dbt(self.cat, run_id=self.run_id, caps=self.settings.caps, select=select)
+                    tries = 2
             step.set("lakehouse.rows", len(built.results))
             record_model_spans(built.results, log=_log)  # one span for each model that dbt timed (telemetry spec B2)
+        if interrupted is not None:
+            self._error(
+                kind=INTERRUPTED_OPEN_KIND, message=f"dbt build: {tries} tries: {interrupted}", severity="warning"
+            )
+            _log.warning(_DBT_INTERRUPTED_LINE, extra={"run_id": self.run_id, "tries": tries, "error": interrupted})
         if built.success:
             return
-        failed = [r.unique_id for r in built.results if r.status in ("error", "fail", "runtime error")]
+        failed = ", ".join(node.unique_id for node in built.failed())
+        places = [f"failed: {failed}"] if failed else []
+        if built.run_results_key is not None:  # a build that wrote no results names no key (spec §6.4)
+            places.append(f"see {built.run_results_key}")
+        where = f" ({'; '.join(places)})" if places else ""
         self._error(
             kind="dbt_failed",
-            message=f"dbt build failed: {', '.join(failed) or 'no node result'} (see {built.run_results_key})",
+            message=f"dbt build failed: {built.cause() or 'no node result'}{where}",
             severity="error",
         )
 
@@ -989,6 +1028,7 @@ class _Run:
                 layer=layer,
                 error=self._error,
                 control_for=self._compute_control,
+                sleep=self.sleep,
             )
             step.set("lakehouse.rows", sum(outcome.rows for outcome in result.outcomes))
 
@@ -1191,6 +1231,7 @@ def reparse_matches(
     stop: Callable[[], bool] | None = None,
     card_rows: CardRowBuffer | None = None,
     write_failures: Callable[[], Mapping[str, str]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> RunResult:
     """The offline re-parse (§13.2): one run that re-parses, from the raw archive, every match whose parser version
     is older than its parser's (`"all"`), or the one match named, and then resolves, builds dbt and cleans up like
@@ -1222,6 +1263,7 @@ def reparse_matches(
         settings=None,
         card_rows=card_rows,
         write_failures=write_failures,
+        sleep=sleep,
     )
 
 
@@ -1274,6 +1316,7 @@ def run_ingestion(
     settings: Settings | None = None,
     card_rows: CardRowBuffer | None = None,
     write_failures: Callable[[], Mapping[str, str]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> RunResult:
     """One run (see the module docstring). A held lease gives `skipped` (exit code 3) after a skip record. `settings`
     is the saved config the caller already read (the CLI builds the adapters from it), so the run reads it once.
@@ -1303,6 +1346,7 @@ def run_ingestion(
         settings=settings,
         card_rows=card_rows,
         write_failures=write_failures,
+        sleep=sleep,
     )
 
 
@@ -1324,6 +1368,7 @@ def _one_run(
     settings: Settings | None,
     card_rows: CardRowBuffer | None,
     write_failures: Callable[[], Mapping[str, str]] | None,
+    sleep: Callable[[float], None],
 ) -> RunResult:
     """What every run does around its own work (telemetry spec O13): the key check, the lease with its heartbeat,
     the run span, the config, the working catalog, the run object with its card rows and its compute budget, the
@@ -1376,6 +1421,7 @@ def _one_run(
                             stop=lambda: flag.is_set() or (stop is not None and stop()),
                             card_rows=card_rows,
                             write_failures=write_failures,
+                            sleep=sleep,
                         )
                         run.fit_compute_budget(env)
                         run.fold_skips()
@@ -1400,10 +1446,15 @@ def _one_run(
             raise
 
 
+def _unsecret(text: str) -> str:
+    """`text` with every secret value masked by the process's masker. Without a masker the text is as it was."""
+    masker = active_masker()
+    return masker.mask_text(text) if masker is not None else text
+
+
 def _masked(text: str) -> str:
     """`text` with every secret value masked by the process's masker, cut to the record's limit (spec §6.1)."""
-    masker = active_masker()
-    return (masker.mask_text(text) if masker is not None else text)[:MAX_ERROR_CHARS]
+    return _unsecret(text)[:MAX_ERROR_CHARS]
 
 
 @contextmanager

@@ -597,20 +597,59 @@ def _lake_lease(probe: _Probe) -> Finding:
     return "ok", f"run {holder.run_id} holds the lease ({holder.holder_id}) since {since}", None
 
 
+# The fix of a last run with operations that met an interrupted file open (local-install spec §6.5). A warning is
+# there for each operation that such an open made wait. It does not say how the operation ended, so the fix says it by
+# how the run ended.
+
+#: A run that ended ok lost nothing: an operation that fails, and a stop request, each end a run `failed`.
+_INTERRUPTED_OK: Final = (
+    "a run that ended ok needs no action for a few: each of these operations was good on a later try or waits for the "
+    "next run"
+)
+#: A run that ended badly promises nothing: every try of the operation was interrupted, or the run stopped during the
+#: wait, or the run failed for another reason.
+_INTERRUPTED_BAD: Final = (
+    "a run that ended badly can have left such an operation unfinished: the next run does that work again"
+)
+#: Why the check warns for a run that ended ok: a disk or an operating system that gets worse must show before it
+#: fails a run.
+_INTERRUPTED_SIGN: Final = (
+    "a count that grows from run to run is a sign of a disk or an operating system that gets worse "
+    "(troubleshooting.md: A file open that the operating system interrupted)"
+)
+
+
 def _runs_last(probe: _Probe) -> Finding:
+    """The last scheduled and the last button run. A run that ended badly fails the check, with its reason: the
+    history row's own, or the run's first error (the run service derives it, spec §6.4). A run with operations that
+    met an interrupted file open warns, with their count (spec §6.5)."""
     ended = [run for run in probe.history if run.status != "running"]
     if not ended:
         raise _Skip("no run has ended yet")
     failed: list[str] = []
+    met: list[str] = []
+    advice: list[str] = []
     for trigger in ("schedule", "button"):
         last = next((run for run in ended if run.trigger == trigger), None)
-        if last is not None and last.status in _RUN_ENDED_BADLY:
+        if last is None:
+            continue
+        bad = last.status in _RUN_ENDED_BADLY
+        if bad:
             failed.append(f"the last {trigger} run {last.run_id} {last.status}: {last.reason or 'no reason kept'}")
+        if last.interrupted:
+            count = "1 operation" if last.interrupted == 1 else f"{last.interrupted} operations"
+            met.append(f"{count} of the last {trigger} run {last.run_id} met an interrupted file open")
+            said = _INTERRUPTED_BAD if bad else _INTERRUPTED_OK
+            if said not in advice:
+                advice.append(said)
+    findings: list[Finding] = []
     if failed:
         logs = Path(probe.manifest().log_dir) if probe.ctx.manifest is not None else Path("<log folder>")
         fix = f"see {logs / SCHEDULE_LOG} or {logs / BUTTON_LOG}; lakehouse run --preflight names a step that fails"
-        return "fail", "; ".join(failed), fix
-    return "ok", f"the newest ended run {ended[0].run_id} ({ended[0].trigger}) ended {ended[0].status}", None
+        findings.append(("fail", "; ".join(failed), fix))
+    if met:
+        findings.append(("warn", "; ".join(met), "; ".join([*advice, _INTERRUPTED_SIGN])))
+    return _combine(findings, f"the newest ended run {ended[0].run_id} ({ended[0].trigger}) ended {ended[0].status}")
 
 
 def _runs_failures(probe: _Probe) -> Finding:
@@ -740,7 +779,11 @@ CHECKS: Final[tuple[_Check, ...]] = (
     _Check("service.web", "the web service is current, runs, answers /signin, and does not loop", _service_web),
     _Check("schedule.preflight", "a run with the task's environment gets as far as the lease", _schedule_preflight),
     _Check("lake.lease", "no lease is live, or a run or a deploy holds it", _lake_lease),
-    _Check("runs.last", "the last scheduled and the last button run ended ok", _runs_last),
+    _Check(
+        "runs.last",
+        "the last scheduled and the last button run ended ok, with no warning of an interrupted file open",
+        _runs_last,
+    ),
     _Check("runs.failures", "no failure record older than the last good run waits", _runs_failures),
     _Check("host.limits", "the open-file limit, the DuckDB extension folder and the free space", _host_limits),
     _Check("account.operator", "the operator account exists", _account_operator),

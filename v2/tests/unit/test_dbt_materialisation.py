@@ -233,8 +233,9 @@ def test_run_dbt_hands_off_and_keeps_run_results(kit: LakeKit, working: WorkingC
     run_resolution(working.conn, storage=kit.storage, settings=load_defaults("laptop"), run_id="run-dbt")
     result = run_dbt(working, run_id="run-dbt", caps=CAPS)
     assert isinstance(result, DbtResult) and result.success
-    assert result.run_results_key == run_results_key("run-dbt") == "runs/dbt/run-dbt/run_results.json"
-    stored = json.loads(kit.storage.get("lake", result.run_results_key))
+    key = run_results_key("run-dbt")
+    assert result.run_results_key == key == "runs/dbt/run-dbt/run_results.json"
+    stored = json.loads(kit.storage.get("lake", key))
     assert {r["unique_id"] for r in stored["results"]} == {r.unique_id for r in result.results}
     assert any(r.unique_id == "model.lakehouse.dim_players" and r.status == "success" for r in result.results)
     # attached again: the run goes on with the same connection
@@ -262,7 +263,7 @@ def test_run_dbt_reports_a_failed_model(kit: LakeKit, working: WorkingCatalog, t
     [failed] = [r for r in result.results if r.unique_id == "model.lakehouse.dim_players"]
     assert failed.status == "error" and failed.message
     assert working.conn.execute("SELECT 1").fetchone() == (1,)  # attached again after a failure too
-    assert kit.storage.exists("lake", result.run_results_key)
+    assert result.run_results_key is not None and kit.storage.exists("lake", result.run_results_key)
 
 
 def test_fct_tracking_ball_reads_timestamp_us_as_seconds(kit: LakeKit, working: WorkingCatalog) -> None:

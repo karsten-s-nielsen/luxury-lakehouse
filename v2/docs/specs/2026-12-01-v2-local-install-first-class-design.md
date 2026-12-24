@@ -3,7 +3,7 @@
 **Status:** APPROVED by the owner on 2026-12-01 ("Approve the spec (Recommended)"). Reviewers A and B approved round 5
 (sha256 `91a0a7c85d1b35698e9852efba4e09ddff16bbee47a9d4afdf60e74258b23f6a`; reports
 `D:\Development\_reviews\2026-12-01-v2-local-install-spec-r5-{A,B}.md`). After that approval the text changed only to
-record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O19, §15) with
+record the owner's approval in this status line, and the owner's decisions made during execution (O6 to O20, §15) with
 the text that each of them changes. Rounds 2 to 5 answered rounds 1 to 4 (§19). The owner's decisions are in §15. No
 code until a plan is written, reviewed and approved.
 
@@ -394,6 +394,92 @@ calls later if a need appears.
   the run always has the file's current values (§4.5). Its output is masked and kept, not sent to `DEVNULL`.
 - Its run failures land in its run objects and its failure record (§6.1, §6.2).
 
+### 6.4 The reason of a run that ended `failed` [owner O20: doctor shows the real reason; call: the form]
+
+- A run that records an error and goes on (one match that fails, a dbt model that fails) ends `failed` with a history
+  row. That row has a reason only for a stop request (`terminated`), so `doctor` check 11 said "no reason kept" although
+  `ops_errors` held the error.
+- The reason comes from `ops_errors` when the history is read, in one place (`RunService`): the row's own reason, else
+  the run's first error of severity `error` as `<kind>: <message>`, and `(and <n> more)` when the run has more. "First"
+  is the order of `recorded_at`, then of the number at the end of `error_id`; the id itself sorts as text, so `e10`
+  comes before `e2`. All white space becomes one space. The message is cut after 1,000 characters, and `(and <n> more)`
+  comes after that and is never cut. A file error names its cause last, after a path of up to a few hundred characters,
+  so a short limit would hide the cause. The runs that are already in the history show their reasons too. No table
+  changes.
+- "No reason kept" stays for a failed run that has no error row.
+- **A dbt failure names its cause:** the `dbt_failed` message gives the text of the first failed node first, and after
+  it the names of all failed nodes and the key of `run_results.json`: `dbt build failed: <text> (failed: <names>; see
+  <key>)`. When dbt itself raised, `<text>` is the text of that exception. Without a failed node that has a text it is
+  "no node result", as today. Each build deletes `run_results.json` of the build before it, so a build that raises
+  before it writes its results never shows the older error. Such a build names no key in its message: every build of a
+  run has the same key, so the object under it is then that of an earlier build, or is not there. Until now the message
+  held the names and the key only. The text is no new exposure: the run already keeps the same text in
+  `runs/dbt/<run id>/run_results.json`, in the same root as `ops_errors`.
+- **Masking:** the run masks the message of every error before it stores it, as the failure record does (§6.2).
+  `status` masks its output, as `doctor` does, for the rows that older releases stored.
+- **`doctor` and `status` show the stored text**, with the match key and the path, also for a private match. They run on
+  the machine that holds the lake, for its operator, who needs both to find the match.
+- **The Runs page shows no text from `ops_errors`.** A text can hold a match key, a native id, a file path (a bronze
+  file name starts with the match key) or a value of a private match. The page shows the kind of the error in words from
+  a fixed list ("a match could not be computed"), the count of the other errors, and that `lakehouse doctor` gives the
+  full text. A kind that the list does not have shows as "an error". The list cannot be complete: a match that fails in
+  the ingest has the class name of its exception as its kind. The reason that a history row or a failure record holds
+  shows as today, also when it is the masked message of an exception.
+
+### 6.5 A file open that the operating system interrupted is tried again [owner O20; call: where and how often]
+
+- An `open()` can fail with `EINTR` ("Interrupted system call") on a file that is whole and allowed. On macOS this
+  happens when the privacy check of an external volume gets no answer in time. Python repeats such a call by itself
+  (PEP 475). DuckDB does not: it raises `duckdb.IOException`, and the same connection then reads the same file (Reviewer
+  A proved both with a real `EINTR` on DuckDB 2.0.0).
+- One test names the error: a `duckdb.IOException` whose text holds "Interrupted system call". No other error is tried
+  again: a missing file, a wrong key and a full disk fail at once, as today.
+- A repeat waits 1 s, and a second repeat 5 s, so there are at most three tries. The compute repeats in three places
+  (`compute/base.py`):
+  - **The visit of a match.** The loop calls the match's `produce` again. Each try has its own recorder (`Visit`).
+    - The loop first settles each member of the step group whose result is not an interrupted open: it writes a good
+      result, and it records a failure. It then repeats for the other members only. The repeated `produce` finds a
+      written result current and skips it, so a written score is not lost and not done twice. A member that is settled
+      as failed or as empty has no written result: the repeat scores it again, and the loop ignores that result.
+    - The item counts and the four phase times of a member come from the try that settled it. So the counts of a
+      repeated match equal those of a match with no repeat. Its build time can be higher: `produce` splits the build
+      time among the members that it builds for, and in a repeat that can be one member. The `seconds` of the visit
+      hold every try and the waits.
+    - The first try's frame is freed before the second frame is built, because a frame build is the memory peak of a
+      run (ADR-017). To drop the exception is not enough: `produce` stores a scorer's exception in its own results, and
+      the exception's traceback holds `produce` with the results and the frame. That is a reference cycle. So the loop
+      keeps only the text of the error, drops the results and the exception, and runs `gc.collect()` before the repeat.
+    - The order of a repeat is: settle, free, wait, ask for a stop, call `produce`. The stop is asked after the wait, so
+      a stop or a hard deadline that comes during the wait counts.
+    - When a stop or the hard deadline comes before a repeat or during it (a scorer then raises `ComputeAbandoned`),
+      only the members that are not settled count as not reached and are told as `abandoned`. A settled member stands:
+      it has one result, one count and one row in `ops_card_matches`.
+    - A bronze write is not repeated.
+  - **The visibility lookup of a match.** The loop reads it before the visit, outside the failure handling of the match,
+    so one interrupted open there ended the whole step for the night. It is now repeated by itself. When the last try
+    fails too, that match alone fails, for each member, and the next match is visited. Its telemetry then says
+    `private`, the rule of that lookup for a match that it cannot resolve.
+  - **The discovery query of a step.** When an interrupted open leaves a step before the step asked for its first match,
+    the run calls the step again. After the first match it does not.
+- **The working copy:** `WorkingCatalog.attach` repeats its `ATTACH` with the same waits. A run attaches again after
+  each commit and after each dbt build.
+- **dbt:** a build runs once more, after 5 s, when it has a failed node and the text of every failed node holds
+  "Interrupted system call". So there are at most two builds. After the wait and before the second build the run asks
+  for a stop and confirms the lease; on a stop request there is no second build. A build replaces each model as a whole,
+  so a repeat is safe. Only the last build gives model spans: with both, a model that the second build made would show
+  as `failed` on the Workflows page.
+- **A repeat is visible.** After the last try the run records one `interrupted_open` warning in `ops_errors` for the
+  match, the step or the dbt build, with the number of tries, and writes one log line at level WARNING. The message of
+  that line is a fixed text, and DuckDB's text is in its extra fields, because the Logs table of the Runs page shows the
+  message of each line. A warning does not fail the run. `doctor` check 11 gives `warn` with the count when the last
+  scheduled or the last button run has such a warning, so a disk or an operating system that gets worse shows before it
+  fails a run. An `ATTACH` that was repeated leaves only the log line: a row needs the attached catalog.
+- When the last try fails too, the match, the step or the build fails as today, with its reason (§6.4).
+- **Not repeated:** a bronze write, the commits, and the phases listing, ingest, resolution and maintenance. They end
+  with their reason, and the next run does their work.
+- `compute/base.py` and `lakehouse.catalog` are not in the code digest of the skip keys (`compute/input_key.py`,
+  `INFRA_MODULES`), so this change recomputes no match.
+
 ## 7. Scheduled tasks (G1)
 
 - **The task's command** [call]: `<install root>/current/.venv/bin/python -P -m lakehouse.mask --log <task log> --
@@ -542,6 +628,14 @@ calls later if a need appears.
     temporary folder's parent is missing or open to others, or the installed helper's
     digest is not the release's, `schedule install`, `service install` and the Settings page report `stale` with the
     one setup command. They never print the long root steps on macOS.
+- **The nightly runs at normal priority** (owner decision O20, 2026-12-22): the LaunchDaemon and the LaunchAgent of the
+  schedule have `ProcessType` `Standard`, as the web service has. With `Background`, macOS gives the run scheduling
+  priority 4, and its compute takes about 4.7 times as long as with `Standard`, which gives priority 20 and the speed of
+  a process over SSH (measured, §15 O20). The run is one heavy process on a machine that has no other work at that hour.
+  The helper of O19 accepts both values, so it does not change, and no new root setup is needed. After the deploy the
+  installed plist is `stale`, and `lakehouse schedule install` applies the new one through the helper. systemd sets no
+  lower priority, so it does not change. Task Scheduler's default priority (7, below normal) stays [call]: the only
+  Windows install is the owner's workstation, where a run must not slow the owner's own work.
 - **Drift is visible** [call]: `schedule status` compares the installed definition and side files with the ones the
   current code renders, and reports `current`, `stale` (with the differing keys) or `missing`. `doctor` turns `stale`
   into a failed check with the exact commands; on macOS (O19) with `lakehouse schedule install` (or `lakehouse service
@@ -660,7 +754,8 @@ calls later if a need appears.
    exit code, and for 78 the same fix as check 7 (O15).
 9. Preflight of the task environment (§10.4).
 10. Lease: no live lease, a live lease of a known run, or a live lease of a deploy (its holder `deploy@<host>`).
-11. Last runs: the last scheduled and the last button run ended ok, or their failure reasons.
+11. Last runs: the last scheduled and the last button run ended ok, or their failure reasons (§6.4); `warn` when one of
+    them has an `interrupted_open` warning (§6.5).
 12. Failure records: no record older than the last good run is left unfolded (§6.2).
 13. Open-file limit, the DuckDB extension folder and free space on the lake's volume.
 14. The operator account exists (local mode), without touching it.
@@ -704,8 +799,18 @@ as the task does: with `-P`, in the install root (O16).
   merges `ops_runs`, the unfolded failure records (§6.2), the unfolded skip records and the unended runs
   (`storage/lease.py:343` `unended_run_states`), and gives the total count of each kind. A deploy is not a run, so it
   is not in this list; a live lease of a deploy shows on the lease line.
-- Compute completeness per step and provider: matches done, deferred, failed and not yet computed, from the card
-  tables (`ops_card_matches`, `ops_card_counts`, `ops_card_runs`) through the Workflows service.
+- Compute completeness per step and provider: matches done, outdated, deferred, failed and not yet computed, from the
+  card tables (`ops_card_matches`, `ops_card_counts`, `ops_card_runs`) through the Workflows service.
+  **Outdated** (owner decision O20): the newest visit left a good result, but from other code or other library versions
+  than the step's newest run, so a next run computes the match again. `ops_card_runs` holds the code digest, the library
+  versions and the backend of each step run. A match is `done` only when those of its newest visit equal those of the
+  step's newest run that has a digest; else it is `outdated`. A run writes its match rows during the step and its step
+  row at the end, so a visit of a live or killed run has no digest: it counts as `done` when it is newer than the
+  step's newest run with a digest, else as `outdated`. `done` and `outdated` never overlap, and the five counts add up
+  to the provider's matches. Before O20 `status` showed "64 of 64 done" while 45 matches waited for a new result.
+  Three limits. The text of the command states the first two: a deploy shows its recompute after the first finished run
+  of the new release, and new or changed input data shows when a run finds it. The third is on the safe side: a match
+  that only a killed run computed counts as `outdated` until a finished run visits it.
 - The lease (its holder, a run or a deploy, and since when), the schedule's next run and the deployed build.
 - Readable text, or JSON with `--json`. It reads the lake read-only through the one catalog reader.
 
@@ -1055,6 +1160,52 @@ question dialog:
   plist without `UserName` runs as root), an unstated premise (who opens the log files), and a setup whose trust root
   the Mac's account could write. Round 2 answers them (§7; the plan's dispositions, Task 28).
 
+**Made after the merge of PR #696 (2026-12-22):**
+- **O20.** The owner asked: "How are scheduled runs still taking this many hours, day after day, week after week?" The
+  evidence from the Mac:
+  - The nightly had scheduling priority 4 (`ps -o pri`), from `ProcessType` `Background` in the schedule's plist. It is
+    in the code since the first v2 commit (`e83ffc77`).
+  - The proof for launchd: on 2026-12-22 two temporary LaunchDaemons and two processes over SSH scored the same 15,000
+    frames of one SkillCorner match on the Mac, one after the other, with the installed code and without the lake (the
+    owner's yes). The time is that of `pitch_control` and `shape_graphs` together, per frame:
+
+    | Started by | Scheduling priority | ms per frame |
+    |---|---|---|
+    | SSH, before the two services | 31 | 1.758 |
+    | launchd, `Standard`, two repetitions | 20 | 1.754 and 1.763 |
+    | launchd, `Background` | 4 | 8.247 |
+    | SSH, after the two services | 31 | 1.756 |
+
+    So `Standard` is as fast as a process over SSH, and `Background` takes 4.7 times as long. With `Background` the
+    process had 123.0 s of processor time in 123.7 s, so it did not wait for a processor: the processor did the same
+    work more slowly. The web service, which has `Standard`, has priority 20 too.
+  - The proof on real matches: on 2026-12-22 the session started the nightly's command with its environment over SSH
+    (priority 31, trigger `cli`, the owner's yes). Its 44 computed matches took 1.79 to 1.90 ms per frame, median 1.83.
+    The 124 matches that the nightlies computed took 8.08 to 10.16 ms per frame, median 9.40, which is 5.1 times as
+    long. (A visit's `seconds` from the "compute match" line of `shape_graphs`, which holds the whole visit, divided by
+    its rows / 20.)
+  - The benchmark is not a base for this ratio. For the IDSSE match `J03WMX` it has 475 s (`tests/bench/budget.json`,
+    3.25 ms per frame), and the nightly of 2026-12-21 took 1,458 s, 3.1 times as long. The benchmark times the whole
+    step under `cProfile`, so it is slower than a run. How much slower was not measured.
+  - The deploy of 2026-12-14 made all 169 tracking matches compute again (O3). Eight nightlies computed 124 of them,
+    each once, in about 26 hours. With the settings that the Mac's lake keeps, layer 1 starts no match later than
+    12,300 s (3 h 25 min) after the run's start (18,000 - 2,700 - 1,800 - 1,200 s), so each of these nights ended after
+    3 h 40 min to 3 h 56 min.
+  - `lakehouse status` counted a match by its newest visit, so it showed the matches as done while 45 waited.
+  - The run over SSH computed 44 of the 45 in 3 h 31 min and stopped at the compute budget with one left. Three runs
+    with no match to compute took 8.1, 8.2 and 8.5 min on 2026-11-26, over SSH.
+  - The nightly of 2026-12-22 ended `failed` because of one match: DuckDB got "Interrupted system call" when it opened a
+    12 KB Parquet file. In the same tenth of a second the kernel logged "watchdog expired for approval entry 60221
+    (kTCCServiceSystemPolicyRemovableVolumes, pid 27612)" for the run's process. The access is granted (tccd answers
+    `authValue=2`) and no dialog waited. Why macOS gave no answer in time is not known. `schedule.log`, which starts on
+    2026-12-05 for this wrapper, has the text "Interrupted system call" for this one match only.
+  - `doctor` said "no reason kept" for that run.
+  The owner said "Yes" to one fix cycle with four items: the nightly at `ProcessType` `Standard` (§7), a retry of an
+  interrupted file open (§6.5), the backlog in `lakehouse status` (§11) and the real failure reason in `doctor` (§6.4).
+  Not in this cycle: more than one heavy match at a time (the owner's rule stands), and the compute budget. The Mac's
+  saved values differ from the code's defaults, which are the HF calibration; this cycle changes neither. Reviewers A
+  and B approved this text in round 3, and the owner approved the design on 2026-12-23 ("Yes").
+
 **Open:** none.
 
 ## 16. Verification
@@ -1155,6 +1306,57 @@ question dialog:
 - **Gates:** ruff, format, import-linter, pyright, the full v2 suite on the Mac, and the HF tiers that the plan names.
 - **Acceptance:** §14.2.
 
+- **O20, unit (each watched failing first):**
+  - the schedule's plist has `ProcessType` `Standard` in system and in user mode, and an installed `Background` plist is
+    `stale` with that key named;
+  - the compute loop: an interrupted open in the skip check, in the frame build and as a scorer's result succeeds on the
+    second try with one warning and no error; three interrupted tries fail the match with one error; another
+    `IOException` ("No such file or directory") is tried once; the waits are 1 s and 5 s on a fake clock;
+  - a group of two members, one interrupted after the other finished: the good result is written before the repeat, its
+    scorer runs once, the item counts of both equal those of a match with no repeat, and the phase times of each are
+    those of the try that settled it, with the whole build time for the repeated member; when the repeats fail too, the
+    written member stands; a member that failed in the first try has one error and one count after the repeat;
+  - a stop request that comes during the wait, and a scorer that raises `ComputeAbandoned` in the second try: the
+    written member stays written and the other one is not reached, and each has one count and one row in
+    `ops_card_matches`;
+  - the frame of the first try is not alive when the second build starts (a weak reference), with the real step group
+    and an interrupted read inside its scorer, so that the exception has the traceback of `produce`;
+  - the visibility lookup: interrupted once for the second of four matches, all four are visited; interrupted three
+    times, only the second one fails, and the third and the fourth are visited;
+  - the discovery query: interrupted once, the step runs and gives its outcome; an interrupted open that leaves the step
+    after its first match does not call the step again;
+  - `WorkingCatalog.attach`: an interrupted `ATTACH` succeeds on the second try with a log line; a wrong key is tried
+    once;
+  - dbt: a build whose failed nodes were all interrupted runs a second time, and never a third; with one other failure
+    it does not; the lease is confirmed after the wait and before the second build; a stop request during the wait
+    prevents it; the model spans are those of the last build, and the Workflows page shows the repeated model `ok`;
+  - `doctor` check 11 gives `warn` with the count for a last run with an `interrupted_open` warning, and `ok` without;
+  - `status`: a match whose newest visit has another digest, other library versions or another backend is `outdated`;
+    a match that the newest run visited is `done`; a step run without a digest does not make every match outdated; a
+    visit of a run with no step row is `done` when it is the newest and `outdated` when it is older; the five counts
+    add up to the total;
+  - the reason: a failed run with one error, with none, and with a warning only; a run whose first error is `e2` and
+    that has another at `e10` shows `e2`; a message with line breaks shows on one line; a dbt build with three failed
+    nodes, each with dbt's real form of a file error and a path of 250 characters, gives a reason that holds
+    "Interrupted system call" in `doctor` and in `status`; a second build that raises before it writes its results gives
+    the text of its own exception and not that of the first build; a failed build with no failed node, and one whose
+    node has no text, give "no node result"; a registered secret in a message is `***` in the stored row
+    and in the output of `status`;
+  - the Runs page, with the error text of 2026-12-22 in its real form and a bronze path (the match key and the file
+    name are invented), with a native id and with an unknown kind: the cell holds the words of the kind and no key,
+    path, id or message text; the log line of an interrupted open has no path and no key in its message.
+- **O20, one check for this cycle, not a committed test:** a script gives the code digest of every step at `89a13b47`
+  and at the branch, and they are equal (no recompute). A committed pin would fail at every later, intended change.
+- **O20, on the Mac:** `schedule install` applies the new plist through the helper with no owner step. A script runs the
+  new completeness query on the state of the lake before the run over SSH and gives the known backlog of 2026-12-22 (44
+  `outdated` and 1 deferred of 169 for `pitch_control` and `shape_graphs`); `status` itself shows the present state.
+  The speed that launchd `Standard` gives was measured before the change (§15 O20), so its proof needs no new match. The
+  first nightly after the deploy shows that the installed schedule has it: `ps -o pri` gives 20 for the wrapper that
+  launchd started and for its child, the run, and `launchctl print` gives `spawn type = daemon (3)`. Two limits are
+  alarms and not part of that proof: a nightly that computes no match ends within 15 min (8.5 min was the longest of the
+  three in §15), and a nightly that computes matches has a median of at most 2.3 ms per frame (the 1.83 ms of 2026-12-22
+  and 25 %). When one of these figures is not met, the session reports it, and the owner chooses the next step.
+
 ## 17. Author's calls that the review should test
 
 1. Every v2 entry point runs one start function, in a real process only (§4.4).
@@ -1184,6 +1386,11 @@ question dialog:
     kept (§12.6).
 15. The wrapper imports everything at its start, so its own code never changes release (§5).
 16. The `v2` version rises to 0.3.0 (new commands).
+17. O20: the reason is read from `ops_errors` and not written into the history row, the text of a failed dbt node is
+    stored, and the Runs page shows only the kind (§6.4); the retry sits in the compute loop, the step call, `attach`
+    and the dbt step, not under every read, and an `interrupted_open` warning gives `warn` in `doctor` (§6.5);
+    `outdated` compares with the step's newest run, not with the installed code (§11); Task Scheduler's priority stays
+    (§7).
 
 ## 18. Definition of done
 

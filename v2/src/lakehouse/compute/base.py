@@ -15,6 +15,11 @@ through the `ErrorSink` (its `severity="error"`), exactly like every other run e
 The mart build that follows the phase (`+fct_tracking_metrics`, `COMPUTE_MART_SELECT`) repopulates the staging and
 mart views from the bronze the steps wrote.
 
+A file open that the operating system interrupted is tried again in three places (local-install spec §6.5): the visit
+of a match, the visibility lookup of a match, and the call of a step whose discovery query was interrupted. A bronze
+write is not repeated. After its last try, each of these operations that an interrupted open made wait leaves one
+`interrupted_open` warning, with the number of its tries, and one log line.
+
 The phase reports through the telemetry seam (telemetry spec B2 to B4), and this module is the only compute module
 that does: one `lakehouse.compute.step` span for each step or step group of a layer, with one summary event for each
 card; one `lakehouse.compute.match` span for each match that a step visits, with one result event for each card and
@@ -25,20 +30,29 @@ calls the seam itself.
 
 from __future__ import annotations
 
+import dataclasses
+import gc
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkable
 
+import duckdb
 import pyarrow as pa
 
 from lakehouse.bronze.schemas import bronze_table
 from lakehouse.bronze.writer import Visibility
 from lakehouse.bronze.writers import BronzeWriter, Put, select_writer
+from lakehouse.catalog.interrupted import (
+    INTERRUPTED_OPEN_KIND,
+    INTERRUPTED_WAITS,
+    is_interrupted_open,
+    repeat_interrupted,
+)
 from lakehouse.compute.backend import pitch_control_backend
 from lakehouse.compute.control import UNBOUNDED, ComputeAbandoned, ComputeControl
 from lakehouse.compute.recorder import Visit
@@ -253,11 +267,16 @@ def _tell_match(
     return outcome
 
 
-def _tell_counts(span: Step, visit: Visit, warned: dict[tuple[str, str], int]) -> None:
-    """Report the item counts of a visit: one count event on the visit span and one addition to the counter for each
-    (telemetry spec B4), so the two hold the same sums. `warned` gathers the library warnings by card and class for
-    the step's `"compute warnings"` lines."""
+def _tell_counts(span: Step, visit: Visit, warned: dict[tuple[str, str], int], cards: Collection[str]) -> None:
+    """Report the item counts of `cards` in one try of a visit: one count event on the visit span and one addition to
+    the counter for each (telemetry spec B4), so the two hold the same sums. `warned` gathers the library warnings by
+    card and class for the step's `"compute warnings"` lines.
+
+    `cards` are the cards that this try settled. A card counts from the try that settled it, so the counts of a match
+    that needed a repeat equal those of a match with no repeat (local-install spec §6.5)."""
     for count in visit.counts():
+        if count.card not in cards:
+            continue
         span.event(
             "lakehouse.compute.count",
             {
@@ -354,6 +373,244 @@ class GroupMember:
 GroupResult = MatchBronze | SkipReason | Exception
 
 
+#: The message of the log line of an interrupted open. It is a fixed text: the Logs table of the Runs page shows the
+#: message of each line, and DuckDB's text holds a file path that starts with the match key. The text is in a field.
+_INTERRUPTED_LINE: Final = "a file open was interrupted by the operating system"
+
+
+def _tell_interrupted(
+    error: ErrorSink, name: str, tries: int, text: str, *, step: str, match_key: int | None = None
+) -> None:
+    """Record that an operation met an interrupted file open (local-install spec §6.5): one warning in `ops_errors`,
+    which does not fail the run, and one log line at WARNING. `name` names the operation in the row, `tries` is the
+    number of its tries, and `text` is DuckDB's text of the first interrupted open."""
+    error(kind=INTERRUPTED_OPEN_KIND, message=f"{name}: {tries} tries: {text}", severity="warning", native=None)
+    extra: dict[str, Any] = {"step": step, "tries": tries, "error": text}
+    if match_key is not None:
+        extra["match_key"] = match_key
+    _log.warning(_INTERRUPTED_LINE, extra=extra)
+
+
+@dataclass
+class _GroupVisits:
+    """The visits of one call of `run_per_match_group`: what they share, and the visit of one match with its tries."""
+
+    cat: WorkingCatalog
+    step: str
+    members: Sequence[GroupMember]
+    produce: Callable[[Any, int, Visit], Mapping[str, GroupResult]]
+    run_id: str
+    now: Callable[[], datetime]
+    error: ErrorSink
+    writer: BronzeWriter | None
+    control: ComputeControl
+    sleep: Callable[[float], None]
+    tally: dict[str, dict[str, int]]
+    warned: dict[tuple[str, str], int]
+
+    def visit(self, row: Any, match_key: int) -> int:
+        """Visit one match in its `lakehouse.compute.match` span. It returns the number of members whose rows were
+        written, for the checkpoints that the caller asks after the span has ended."""
+        started = time.perf_counter()
+        visibility, lookup_error = self._visibility(match_key)  # one lookup for the span and for every write
+        attributes: dict[AttributeName, AttributeValue] = {
+            "lakehouse.step": self.step,
+            "lakehouse.match_key": match_key,
+            "lakehouse.visibility": visibility,
+        }
+        with unit_span("lakehouse.compute.match", attributes) as span:
+            if lookup_error is not None:
+                self._fail(span, self.members, match_key, started, self._recorder(), lookup_error)
+                return 0
+            written, tries, interrupted = self._tries(span, row, match_key, started, visibility)
+            if interrupted is not None:
+                name = f"{self.step}: match_key={match_key}"
+                _tell_interrupted(self.error, name, tries, interrupted, step=self.step, match_key=match_key)
+            return written
+
+    def _recorder(self) -> Visit:
+        """The recorder of one try: the time split and the item counts of that try (telemetry spec B5)."""
+        return Visit([member.step for member in self.members])
+
+    def _visibility(self, match_key: int) -> tuple[Visibility, Exception | None]:
+        """The match's visibility, and the error of a lookup that could not give it (None for a good lookup).
+
+        The lookup is outside the failure handling of a visit, so an interrupted open here ended the whole step. It is
+        tried again by itself. When its last try is interrupted too, the answer is `private` (the rule of the lookup
+        for a match that it cannot resolve) with that error, and the match alone fails. Every other error goes on, as
+        before."""
+
+        def told(tries: int, text: str) -> None:
+            name = f"{self.step}: match_key={match_key}"
+            _tell_interrupted(self.error, name, tries, text, step=self.step, match_key=match_key)
+
+        try:
+            found: Visibility = repeat_interrupted(
+                lambda: _match_visibility(self.cat, match_key), told=told, sleep=self.sleep
+            )
+        except duckdb.IOException as exc:
+            if not is_interrupted_open(exc):
+                raise
+            return "private", exc.with_traceback(None)  # without its traceback: it holds this frame
+        return found, None
+
+    def _tries(
+        self, span: Step, row: Any, match_key: int, started: float, visibility: Visibility
+    ) -> tuple[int, int, str | None]:
+        """The tries of one visit: the number of members written, the number of tries, and the text of the first
+        interrupted open (None when there was none).
+
+        A try settles each member whose result is not an interrupted open. A repeat is for the other members only:
+        the repeated `produce` finds a written result current and skips it. The order before a repeat is: settle,
+        free, wait, ask for a stop. The stop is asked after the wait, so a stop request or a hard deadline that comes
+        during the wait counts; the members that are not settled then count as not reached."""
+        pending = list(self.members)
+        waits = iter(INTERRUPTED_WAITS)
+        written = tries = 0
+        interrupted: str | None = None
+        while pending:
+            tries += 1
+            wait = next(waits, None)
+            pending, wrote, text = self._one_try(span, row, match_key, started, visibility, pending, last=wait is None)
+            written += wrote
+            interrupted = interrupted if interrupted is not None else text
+            if not pending or wait is None:
+                break
+            # A frame build is the memory peak of a run (ADR-017), so the frame of this try must be gone before the
+            # next build. `produce` stores a scorer's exception in its own results, and the exception's traceback
+            # holds `produce` with the results and the frame: a reference cycle, which only a collection frees. This
+            # frame holds no result and no exception now, only the text of the error.
+            gc.collect()
+            self.sleep(wait)
+            if self.control.should_stop():
+                self._abandon(span, pending, match_key, started, self._recorder())
+                break
+        return written, tries, interrupted
+
+    def _one_try(
+        self,
+        span: Step,
+        row: Any,
+        match_key: int,
+        started: float,
+        visibility: Visibility,
+        pending: Sequence[GroupMember],
+        *,
+        last: bool,
+    ) -> tuple[list[GroupMember], int, str | None]:
+        """One call of `produce` for the members `pending`: the members that need another try, the number of members
+        written, and the text of the interrupted open that asks for that try. The last try settles every member.
+
+        Each try has its own recorder, and a member's phase times and item counts come from the try that settled it.
+        A member that an earlier try settled is not in `pending`: when the repeated `produce` scores it again (it
+        failed or was empty, so no written result is current), that result is ignored."""
+        visit = self._recorder()
+        try:
+            results = self.produce(row, match_key, visit)
+        except FATAL:
+            raise
+        except ComputeAbandoned:
+            self._abandon(span, pending, match_key, started, visit)
+            return [], 0, None
+        except Exception as exc:  # noqa: BLE001 - a shared-phase failure fails the match for every member (§12.3)
+            if not last and is_interrupted_open(exc):
+                return list(pending), 0, str(exc)
+            self._fail(span, pending, match_key, started, visit, exc)
+            _tell_counts(span, visit, self.warned, [member.step for member in pending])
+            return [], 0, None
+        again: list[GroupMember] = []
+        settled: list[str] = []
+        written = 0
+        text: str | None = None
+        for member in pending:
+            result = results[member.step]
+            if not last and isinstance(result, Exception) and is_interrupted_open(result):
+                text = text if text is not None else str(result)
+                again.append(member)
+                continue
+            written += self._settle(span, member, result, match_key, started, visit, visibility)
+            settled.append(member.step)
+        _tell_counts(span, visit, self.warned, settled)
+        return again, written, text
+
+    def _settle(
+        self,
+        span: Step,
+        member: GroupMember,
+        result: GroupResult,
+        match_key: int,
+        started: float,
+        visit: Visit,
+        visibility: Visibility,
+    ) -> int:
+        """Record what one member did in a try, and write its rows. It returns 1 when the rows were written, else 0.
+        A bronze write is not repeated: a write that fails is this member's failure."""
+        counts = self.tally[member.step]
+        counts["matches"] += 1
+        if result is SkipReason.DONE:
+            _tell_match(span, member.step, match_key, started, visit, "done")
+            return 0
+        if result is SkipReason.EMPTY:
+            counts["empty"] += 1
+            _tell_match(span, member.step, match_key, started, visit, "empty")
+            return 0
+        if isinstance(result, Exception):
+            counts["failed"] += 1
+            _failed(self.error, member.step, match_key, result)
+            _tell_match(span, member.step, match_key, started, visit, "failed", error=result)
+            return 0
+        try:
+            with visit.phase("write", member.step):
+                # created on the first write, so a run whose matches all skip never opens a writer
+                self.writer = self.writer if self.writer is not None else select_writer(self.cat, self.cat.storage)
+                _write_match_bronze(
+                    self.cat,
+                    self.writer,
+                    bronze_table(member.output_table),
+                    member.schema,
+                    result,
+                    match_key=match_key,
+                    visibility=visibility,
+                    run_id=self.run_id,
+                    now=self.now,
+                )
+        except FATAL:
+            raise
+        except Exception as exc:  # noqa: BLE001 - this member's write failed; the others stand (§12.3)
+            counts["failed"] += 1
+            _failed(self.error, member.step, match_key, exc)
+            _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
+            return 0
+        counts["rows"] += result.data.num_rows
+        _tell_match(span, member.step, match_key, started, visit, "written", rows=result.data.num_rows)
+        return 1
+
+    def _fail(
+        self,
+        span: Step,
+        members: Sequence[GroupMember],
+        match_key: int,
+        started: float,
+        visit: Visit,
+        exc: BaseException,
+    ) -> None:
+        """The match failed for each of `members`: a failure before any scorer (the shared frame build, the lookup)."""
+        for member in members:
+            self.tally[member.step]["matches"] += 1
+            self.tally[member.step]["failed"] += 1
+            _failed(self.error, member.step, match_key, exc)
+            _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
+
+    def _abandon(
+        self, span: Step, members: Sequence[GroupMember], match_key: int, started: float, visit: Visit
+    ) -> None:
+        """A stop or the hard deadline ended the visit: each of `members` counts as not reached. The item counts of
+        the try are not told: the counts of a part of a match would read as a whole match."""
+        for member in members:
+            self.tally[member.step]["deferred"] += 1
+            _tell_match(span, member.step, match_key, started, visit, "abandoned")
+
+
 def run_per_match_group(
     cat: WorkingCatalog,
     *,
@@ -367,108 +624,59 @@ def run_per_match_group(
     error: ErrorSink,
     writer: BronzeWriter | None = None,
     control: ComputeControl = UNBOUNDED,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[ComputeOutcome, ...]:
     """The per-match loop of a step GROUP: several scorers share one per-match input (one frame build), and each
     member keeps the semantics of a separate step (perf spec §7.3).
 
-    `produce(row, match_key, visit)` returns one `GroupResult` per member name; `visit` is the match's recorder (the
-    step times its phases and counts its items on it, telemetry spec B5). A member's `MatchBronze` is written and
+    `produce(row, match_key, visit)` returns one `GroupResult` per member name; `visit` is the recorder of the try
+    (the step times its phases and counts its items on it, telemetry spec B5). A member's `MatchBronze` is written and
     swapped on its own; its `Exception` is recorded as that member's `compute_failed` (the other members are not
     affected); `SkipReason.EMPTY` counts as empty; `SkipReason.DONE` is silent. An exception raised by `produce`
     itself (before any scorer, e.g. the shared frame build) fails the match for every member. `FATAL` propagates.
     `control` works as in `run_per_match_bronze`; a `ComputeAbandoned` (from either scorer) writes NOTHING for the match
-    and counts it as not reached for every member. The returned outcomes are in `members` order, one per member name
-    (the run records and logs them per name).
+    and counts it as not reached for every member that is not settled. The returned outcomes are in `members` order,
+    one per member name (the run records and logs them per name).
+
+    A visit whose `produce` meets a file open that the operating system interrupted is tried again, after 1 s and
+    after 5 s (local-install spec §6.5, `_GroupVisits`): `produce` must be safe to call again for the same match.
+    `sleep` is the clock of those waits.
 
     `step` names the step or the group on the spans; a group's name is its member names joined with `+`. Each visited
-    match is one `lakehouse.compute.match` span with the match's visibility (telemetry spec B2). The visit reports one
-    result for each member, and its item counts unless it was abandoned: the counts of a part of a match would read
-    as a whole match. The run's checkpoint (`control.on_written`) is asked after the visit span has ended, once for
-    each written member, so a publish that it makes holds the telemetry of the match that it holds (spec B7). A match
-    that is not reached has no span.
+    match is one `lakehouse.compute.match` span with the match's visibility (telemetry spec B2); the span holds every
+    try of the visit and the waits. The visit reports one result for each member, and its item counts unless it was
+    abandoned: the counts of a part of a match would read as a whole match. The run's checkpoint
+    (`control.on_written`) is asked after the visit span has ended, once for each written member, so a publish that
+    it makes holds the telemetry of the match that it holds (spec B7). A match that is not reached has no span.
 
     The loop holds the lines of the run's log object and ticks after each visit; the hold ends with the loop, also
     when the loop raises (telemetry spec B8). So the number of writes of that object depends on the loop's duration,
     not on the number of matches."""
     tally = {m.step: {"matches": 0, "rows": 0, "empty": 0, "failed": 0, "deferred": 0} for m in members}
-    warned: dict[tuple[str, str], int] = {}
+    visits = _GroupVisits(
+        cat=cat,
+        step=step,
+        members=members,
+        produce=produce,
+        run_id=run_id,
+        now=now,
+        error=error,
+        writer=writer,
+        control=control,
+        sleep=sleep,
+        tally=tally,
+        warned={},
+    )
     with held_log_lines():
         for index, row in enumerate(_then_tick(matches)):
             if not control.may_start_match():
                 for member in members:
                     tally[member.step]["deferred"] += len(matches) - index
                 break
-            match_key = match_key_of(row)
-            started = time.perf_counter()
-            visibility = _match_visibility(cat, match_key)  # one lookup for the span and for every write of the visit
-            visit = Visit([m.step for m in members])  # the time split and the item counts of this visit (spec B5)
-            written = 0
-            attributes: dict[AttributeName, AttributeValue] = {
-                "lakehouse.step": step,
-                "lakehouse.match_key": match_key,
-                "lakehouse.visibility": visibility,
-            }
-            with unit_span("lakehouse.compute.match", attributes) as span:
-                try:
-                    results = produce(row, match_key, visit)
-                except FATAL:
-                    raise
-                except ComputeAbandoned:
-                    for member in members:
-                        tally[member.step]["deferred"] += 1
-                        _tell_match(span, member.step, match_key, started, visit, "abandoned")
-                    continue
-                except Exception as exc:  # noqa: BLE001 - a shared-phase failure fails the match for every member (§12.3)
-                    for member in members:
-                        tally[member.step]["matches"] += 1
-                        tally[member.step]["failed"] += 1
-                        _failed(error, member.step, match_key, exc)
-                        _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
-                    _tell_counts(span, visit, warned)
-                    continue
-                for member in members:
-                    tally[member.step]["matches"] += 1
-                    result = results[member.step]
-                    if result is SkipReason.DONE:
-                        _tell_match(span, member.step, match_key, started, visit, "done")
-                        continue
-                    if result is SkipReason.EMPTY:
-                        tally[member.step]["empty"] += 1
-                        _tell_match(span, member.step, match_key, started, visit, "empty")
-                        continue
-                    if isinstance(result, Exception):
-                        tally[member.step]["failed"] += 1
-                        _failed(error, member.step, match_key, result)
-                        _tell_match(span, member.step, match_key, started, visit, "failed", error=result)
-                        continue
-                    try:
-                        with visit.phase("write", member.step):
-                            writer = writer if writer is not None else select_writer(cat, cat.storage)
-                            _write_match_bronze(
-                                cat,
-                                writer,
-                                bronze_table(member.output_table),
-                                member.schema,
-                                result,
-                                match_key=match_key,
-                                visibility=visibility,
-                                run_id=run_id,
-                                now=now,
-                            )
-                    except FATAL:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - this member's write failed; the others stand (§12.3)
-                        tally[member.step]["failed"] += 1
-                        _failed(error, member.step, match_key, exc)
-                        _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
-                        continue
-                    tally[member.step]["rows"] += result.data.num_rows
-                    written += 1
-                    _tell_match(span, member.step, match_key, started, visit, "written", rows=result.data.num_rows)
-                _tell_counts(span, visit, warned)
+            written = visits.visit(row, match_key_of(row))
             for _ in range(written):  # after the visit span has ended (spec B7)
                 control.on_written()
-    for (card, kind), count in sorted(warned.items()):
+    for (card, kind), count in sorted(visits.warned.items()):
         _log.info("compute warnings", extra={"step": step, "card": card, "warning": kind, "count": count})
     for member in members:
         _record_deferred(error, member.step, tally[member.step]["deferred"])
@@ -570,6 +778,51 @@ def _summary(outcome: ComputeOutcome, code_digest: str | None) -> dict[Attribute
     return told
 
 
+def _call_step(
+    step: ComputeStep | ComputeStepGroup,
+    cat: WorkingCatalog,
+    *,
+    run_id: str,
+    caps: ResourceCaps,
+    now: Callable[[], datetime],
+    error: ErrorSink,
+    control: ComputeControl,
+    sleep: Callable[[float], None],
+) -> tuple[ComputeOutcome, ...]:
+    """Call one step or step group, and call it again when an interrupted file open left it before it asked for its
+    first match: its discovery query (local-install spec §6.5). The step has written nothing then.
+
+    The step gets a copy of `control` whose `stop` notes that the loop asked for a match (`may_start_match` asks
+    `stop` before each match). After that note the step has written results, counts and telemetry, so an interrupted
+    open that leaves it is the step's failure and the step is not called again."""
+    names = "+".join(step.names if isinstance(step, ComputeStepGroup) else (step.name,))
+    asked: list[bool] = []
+
+    def stop() -> bool:
+        asked.append(True)
+        return control.stop()
+
+    watched = dataclasses.replace(control, stop=stop)
+
+    def call() -> tuple[ComputeOutcome, ...] | duckdb.IOException:
+        try:
+            if isinstance(step, ComputeStepGroup):
+                return step(cat, run_id=run_id, caps=caps, now=now, error=error, control=watched)
+            return (step(cat, run_id=run_id, caps=caps, now=now, error=error, control=watched),)
+        except duckdb.IOException as exc:
+            if asked and is_interrupted_open(exc):
+                return exc  # as a value, so that it is not tried again; it is raised below
+            raise
+
+    def told(tries: int, text: str) -> None:
+        _tell_interrupted(error, names, tries, text, step=names)
+
+    produced = repeat_interrupted(call, told=told, sleep=sleep)
+    if isinstance(produced, duckdb.IOException):
+        raise produced
+    return produced
+
+
 def run_compute(
     cat: WorkingCatalog,
     *,
@@ -580,10 +833,14 @@ def run_compute(
     layer: int,
     error: ErrorSink,
     control_for: Callable[[int], ComputeControl] = lambda _layer: UNBOUNDED,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> ComputeResult:
     """Run the steps whose `step.layer == layer`; a step that raises is recorded via `error` (and the run fails) and
     the rest of the layer still run (spec D9 layered seam). A step group reports one outcome per member name, and a
     group that raises records one `compute_failed` per member name (perf spec §7.3).
+
+    A step that an interrupted file open leaves before it asked for its first match is called again (`_call_step`);
+    `sleep` is the clock of those waits.
 
     Each step or group is one `lakehouse.compute.step` span with the step name, the layer, the backend and the
     library versions (telemetry spec B2), and one summary event for each card. A step that raises as a whole still
@@ -610,11 +867,9 @@ def run_compute(
                 # Inside the step's failure handling: a digest that cannot be made is a failed step, as every other
                 # failure of a step is. The step then does not run: it has no skip key without its digest.
                 digests.update({name: ik.code_digest(step.code_modules[name]) for name in names})
-                control = control_for(layer)
-                if isinstance(step, ComputeStepGroup):
-                    produced = step(cat, run_id=run_id, caps=caps, now=now, error=error, control=control)
-                else:
-                    produced = (step(cat, run_id=run_id, caps=caps, now=now, error=error, control=control),)
+                produced = _call_step(
+                    step, cat, run_id=run_id, caps=caps, now=now, error=error, control=control_for(layer), sleep=sleep
+                )
             except FATAL:
                 raise
             except Exception as exc:  # noqa: BLE001 - a failing step is recorded (ops_errors) and the run goes on (§12.3)

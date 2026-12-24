@@ -14,6 +14,9 @@ approved the text of Task 24 on 2026-12-04 ("Approve Task 24 (Recommended)"). Af
 changed to add Task 25, which carries out owner decisions O16 and O17: the nightly of 2026-12-05 waited on a macOS
 privacy dialog, and on 2026-12-05 the owner chose "Plan Task 25 now (Recommended)" and, for dbt's usage tracking, "Yes,
 turn it off (Recommended)". The owner approved the text of Task 25 on 2026-12-05 ("Approve Task 25 (Recommended)").
+After the merge of PR #696 the text changed to add Task 29, which carries out owner decision O20 (the owner said "Yes"
+to the fix cycle and its four items on 2026-12-22). Reviewers A and B approved the text of Task 29 in round 3, and the
+owner approved it on 2026-12-23 ("Yes").
 Rounds 2 and 3 answered rounds 1 and 2 (§ "Dispositions").
 
 **Goal:** Make a local v2 install, first the Mac Mini, a first-class install like HF: scheduled and button runs that get
@@ -1281,6 +1284,89 @@ launchd start of that daemon), uid 501, and the code makes only its folder. Roun
   remove `lakehouse-v2-test-probe` (the web service's context, `osascript` included), and the helper then removes
   the test daemon; `doctor` has no failed check. Expected: all hold; the ledger records each.
 
+### Task 29: normal priority, the interrupted open, the backlog and the reason (owner decision O20)
+
+The nightly took 3 h 40 min to 3 h 56 min on each of eight nights and ended `failed` on 2026-12-22. The evidence and the
+owner's words are in spec §15 (O20). Spec §6.4, §6.5, §7, §10.2 check 11, §11 and §16. One branch
+`feat/v2-nightly-speed-and-status` from `main` at `89a13b47`, one commit, each gate on the owner's yes. Review and CI
+fixes stay uncommitted until the reviews close, and the merge is a squash merge. Task 27 (the doctor check for a stalled
+run) stays open and comes after this task.
+
+**Files:**
+- Modify: `schedule/launchd.py` (`ProcessType`); a new `catalog/interrupted.py` (the test of the error, the waits and
+  the repeat of one call); `catalog/working.py` (`attach`); `compute/base.py` (`run_per_match_group`, `run_compute`);
+  `runs/run.py` (`_error` masks, `_dbt_build`); `runs/dbt.py` (`run_dbt` deletes the older `run_results.json`);
+  `services/runs.py` (the reason, its kind, the count of repeats); `services/workflows.py` (`StepCompleteness.outdated`
+  and its SQL); `ops/status.py` (the column, the heading, the masking); `ops/doctor.py` (`_runs_last`);
+  `ui/pages/runs.py` (the words of a kind).
+- Not changed: every module of `TRACKING_CODE_MODULES` and `SPADL_CODE_MODULES`; `deploy/macos/*` (so check 18 stays
+  ok and no new root setup is needed); `schedule/systemd.py`, `schedule/windows.py`.
+- Test: `test_schedule_render.py`, `test_schedule_drift.py`, a new `test_interrupted_open.py`, `test_run_steps.py`,
+  `test_status.py`, `test_workflow_service.py`, `test_doctor.py`, `test_pages_runs.py`. The assertion
+  `"boom" not in error.message` of `test_run_steps.py` changes: the text of the failed node is now in the message (spec
+  §6.4). No document gives a reason for that assertion, and `run_results.json` holds the same text in the same root.
+- Docs: `deploy.md`; `troubleshooting.md` (the interrupted open, `outdated`); ADR-021; `TODO.md`; the `v2` version 0.4.1
+  with `uv lock`.
+
+**Interfaces:**
+- In `catalog/interrupted.py`, which `compute` and `runs` may both import and which `INFRA_MODULES` covers:
+  - `INTERRUPTED: Final = "Interrupted system call"` and `INTERRUPTED_WAITS: Final = (1.0, 5.0)`;
+  - `is_interrupted_open(exc: BaseException) -> bool`: `True` exactly for a `duckdb.IOException` whose text holds
+    `INTERRUPTED`;
+  - `repeat_interrupted[T](call: Callable[[], T], *, told: Callable[[int, str], None], sleep: Callable[[float], None] =
+    time.sleep) -> T`: at most `1 + len(INTERRUPTED_WAITS)` calls. It calls `told(tries, text)` once, after the last try
+    and only when there was a repeat. The error of the last try goes to the caller. `attach`, the visibility lookup and
+    the step call use it.
+- `run_per_match_group(..., sleep: Callable[[float], None] = time.sleep)` has its own loop over the tries of a visit,
+  because it settles members between them: a new `Visit` for each try; the settled members are written, told and counted
+  from their own try, and later tries do not touch them, an abandoned one too. Before each repeat, in this order and
+  outside the `except` block: drop the results and the exception, `gc.collect()`, `sleep`, `control.should_stop()`.
+  `on_written` runs after the visit span, as today. The warning is `error(kind="interrupted_open", severity="warning",
+  message="<step>: match_key=<key>: <n> tries: <text>")`, once for a visit, after its last try.
+- `run_compute` calls a step through `repeat_interrupted`. It gives the step `dataclasses.replace(control, stop=...)`,
+  whose `stop` notes that the loop asked for a match. After that note an interrupted open goes on as a failure.
+- `_dbt_build` has no loop: one `if` for the second build. `DBT_REPEAT_WAIT: Final = 5.0`. The run's `sleep` is an
+  argument with the default `time.sleep`. The message is `dbt build failed: <text of the first failed node> (failed:
+  <names>; see <run_results_key>)`. `DbtResult.run_results_key` is `None` for a build that wrote no results, and the
+  message of such a build names no key.
+- `REASON_LIMIT: Final = 1000` in `services/runs.py`, for the message without `(and <n> more)`.
+- `RunSummary` gains `reason_kind: str | None` (set when the reason comes from `ops_errors`) and `interrupted: int` (its
+  `interrupted_open` warnings). `reason` keeps its type and its meaning.
+- `KIND_WORDS: Final[Mapping[str, str]]` in `ui/pages/runs.py` covers every kind that the source writes as a constant
+  with severity `error`; a test takes these from the source and compares. A kind that is an exception's class name (a
+  match that failed in the ingest) shows "an error".
+- `StepCompleteness.outdated: int`, after `done`. `status --json` gains the key; `done` now counts current results only.
+
+- [ ] **Step 1: RED.** The unit tests of spec §16 (O20), each seen failing for the expected reason: the plist test gives
+  `Background`; the retry tests give one try and one `compute_failed`; the `outdated` tests fail on the missing field;
+  the reason tests give `None`; the visibility test visits one match of four.
+- [ ] **Step 2: Implement** to the interfaces. Expected: the unit tests pass; ruff, format, lint-imports and pyright for
+  Windows, Linux and Darwin are clean. The script of spec §16 gives equal digests for every step at `89a13b47` and at
+  the branch, and different ones for a scratch change of `compute/frames.py`.
+- [ ] **Step 3: GREEN on the Mac.** The new tests and the macOS schedule OS tests, then the full Mac tier, while no run
+  is live. Expected: all pass. Then the proof of `outdated` on a known backlog that is not zero: a script reads
+  `ops_card_matches`, `ops_card_runs` and `ops_matches` of the Mac's lake read-only into an in-memory DuckDB, drops the
+  rows of every run after `20261222T080011Z-d901983e`, and runs the new completeness query. The two card tables only
+  grow. `ops_matches` changes, but the query takes only each match's provider and each provider's total from it. So
+  the counts of done, `outdated`, deferred and failed are those before the run by hand at any later time; the total and
+  "not computed" can be higher when new matches came. Expected over
+  all providers, of 169 matches: 124 done, 44 `outdated` and 1 deferred for `pitch_control` and for `shape_graphs`; 168
+  done, 0 `outdated` and 1 failed for `line_breaking`. A draft of the query gave these figures on the Mac's lake on
+  2026-12-22 at 13:01Z.
+- [ ] **Step 4:** the docs above, the version and `TODO.md`; the A/B implementation review of the branch.
+- [ ] **Step 5 (owner's yes, each):** the commit, the push, the pull request, the squash merge after green CI; then
+  `deploy mac-mini`.
+- [ ] **Step 6 (session, with the owner's yes for the deploy):** on the Mac, `doctor` names `schedule.task` as `stale`
+  with `ProcessType`; `lakehouse schedule install` reports `applied` through the helper with no owner step; `doctor`
+  check 7 is ok. No run is live during the install.
+- [ ] **Step 7 (session, read-only, in and after the next nightly):** `launchctl print system/lakehouse-v2-ingestion`
+  gives `spawn type = daemon (3)` and the pid of the wrapper; `ps -o pid,ppid,pri,command` gives priority 20 for that
+  pid and for its child, the run. The run ends ok, and `doctor` has no failed check. Two alarms (spec §16 O20): with no
+  match to compute it ends within 15 min; with matches its median is at most 2.3 ms per frame. Expected: all hold; the
+  ledger records each. The speed under launchd `Standard` was measured on the Mac on 2026-12-22, before the change (spec
+  §15 O20: 1.76 ms per frame, 8.25 with `Background`), so this step does not wait for a new match. When a figure is not
+  met, the session reports it and changes nothing; the owner chooses.
+
 ---
 
 ## Dispositions
@@ -1401,3 +1487,63 @@ B's approval predates A's new finding.
 | Finding | Answer |
 |---|---|
 | A O19-SPEC-19 — on O18's timeout path the r6 order installs the new files under the still-loaded old job, and the drift check reads `current` | After the wait the helper runs a last `launchctl print system/<label>`; when it finds the job, the helper exits `75` with `launchd still holds <label> after <n> s; nothing changed`, installs nothing and runs no `bootstrap`; `remove` deletes nothing on the same path. The caller reports `stale` with that line. Spec §7 (the limit, the steps), the O18 note in §15, §16 and ADR-021 now match on every path. Step 1: the static scan checks that the install and each delete come after that last `print`; `apply_system` maps exit `75` to `stale` with the helper's line. Step 3: an old job with `ExitTimeOut` 60 that ignores `TERM`, reloaded with `ExitTimeOut` 1, exits `75` after about 16 s and leaves the old files. |
+
+### Task 29 (O20), round 1
+
+Reports: `D:\Development\_reviews\2026-12-22-v2-nightly-speed-spec-plan-A.md` (REQUEST CHANGES: 2 blocking, 5 SHOULD
+FIX, 8 CONSIDER) and `...-spec-plan-B.md` (REQUEST CHANGES: 1 blocking, 6 SHOULD FIX, 5 CONSIDER). They agree on the
+design. They differ on one point, the text of a dbt failure: A asks to state the limit (names only), B asks for the
+cause. The spec takes B's answer, because the owner's item is the real failure reason.
+
+| Finding | Answer |
+|---|---|
+| B O20-SPEC-01, A O20-SP-06 — `Standard` gives priority 20, not 31, and its speed under launchd was not measured | Measured on the Mac on 2026-12-22 with two temporary LaunchDaemons (the owner's yes; both are removed): `Standard` has priority 20 and 1.754 and 1.763 ms per frame; SSH has 31 and 1.758 and 1.756; `Background` has 4 and 8.247. Spec §7, §15 and §16, ADR-021 decision 3 and Step 7 have these figures. Step 7's proof is the priority and the spawn type of the live run, and the time of the whole run when it computes no match. When a figure is not met, the owner chooses. |
+| A O20-SP-01, B O20-SPEC-02 — a repeat on the same `Visit` counts items and times twice | Spec §6.5: each try has its own `Visit`, and a member's counts and phase times come from the try that settled it. The two-member test in §16 pins it. |
+| A O20-SP-02, B O20-SPEC-07 — the visibility lookup and the discovery query are outside the retry | Spec §6.5: the lookup is repeated by itself, and then only that match fails; the step is called again when it had not asked for its first match. The list "Not repeated" names the rest. Tests in §16. |
+| A O20-SP-03, B O20-SPEC-04 — an id, a path or a private value can reach the Runs page | Spec §6.4: the page shows no error text, only the kind in words. The run masks each message before it stores it, and `status` masks its output. The page test uses the error text of 2026-12-22 in its real form; the match key and the file name are invented. |
+| A O20-SP-04, B O20-SPEC-03 — the dbt repeat has two contracts, and its side effects are not stated | At most two builds, 5 s apart, with one test for the text of every failed node. The lease is confirmed and a stop is checked before the second build. Only the last build gives model spans. `_dbt_build` does not use `repeat_interrupted`. An interrupted `ATTACH` is covered in `WorkingCatalog.attach`. |
+| A O20-SP-05 — nobody sees the warning | `doctor` check 11 gives `warn` with the count, and the run writes a WARNING log line (spec §6.5, §10.2). |
+| B O20-SPEC-05, A O20-SP-14 — a failed dbt model gives names and no cause | The `dbt_failed` message holds the text of the first failed node. The old assertion of `test_run_steps.py` changes, with the reason in this task. |
+| B O20-SPEC-06, A O20-SP-10 — the order of the run's first error | By `recorded_at`, then by the number of the id. The test has `e2` and `e10`. |
+| A O20-SP-07, B O20-PLAN-08 — the check of `outdated` can compare zero with zero | Step 3 rebuilds the state before the run by hand from the two tables that only grow. It names the expected counts for each step; a draft of the query gave them on the Mac. |
+| A O20-SP-08 — the warning is written before the wait, on the same volume | One warning after the last try (spec §6.5). |
+| A O20-SP-09 — a repeat throws the other member's good result away | The good result is written before the repeat, and the repeated `produce` skips it (spec §6.5). |
+| B O20-PLAN-09 — two match frames in memory during a repeat | The loop keeps the text of the error, not the exception. A test in §16 checks it. |
+| A O20-SP-11 — a third limit of `outdated` | Spec §11 names it. |
+| A O20-SP-12, B O20-PLAN-12 — the pin of the code digests | One check for this cycle by a script, not a committed test (spec §16). |
+| A O20-SP-13 — dbt-duckdb's own `retries` | ADR-021 decision 4 names it as rejected, with the reason. |
+| A O20-SP-15, B O20-SPEC-10 — 3.1 times against 5 times | Spec §15: the benchmark times the whole step under `cProfile`, so it is no base for the ratio. The ratio comes from the same frames under both types (4.7) and from real matches (5.1). |
+| B O20-SPEC-11 — line breaks in the reason | All white space becomes one space (spec §6.4). |
+
+The author found one more error in this round: §15 said that no match starts after about 3 h 14 min. That is the code's
+default. The Mac's saved settings give 12,300 s (3 h 25 min), and the last starts of the nine runs agree with it.
+
+### Task 29 (O20), round 2
+
+Reports: `D:\Development\_reviews\2026-12-22-v2-nightly-speed-spec-plan-r2-A.md` (REQUEST CHANGES: round 1 closed; 1
+blocking, 2 SHOULD FIX, 5 CONSIDER) and `...-spec-plan-r2-B.md` (REQUEST CHANGES: round 1 closed but for O20-SPEC-05; 2
+SHOULD FIX, 4 CONSIDER). They do not disagree. Both say that the speed is proven without a new match.
+
+| Finding | Answer |
+|---|---|
+| A O20-SP-16, B O20-SPEC-13 — the limit of 300 characters cuts off the cause of a dbt failure | Spec §6.4: the text of the first failed node comes first, before the names and the key. The limit is 1,000 characters, and `(and <n> more)` is outside it. The test has three failed nodes in dbt's real form with a path of 250 characters and looks for "Interrupted system call" in `doctor` and `status`. |
+| A O20-SP-17 — a scorer that abandons during a repeat is not defined | Spec §6.5: it affects only the members that are not settled. The test asserts one count and one row in `ops_card_matches` for each member. |
+| A O20-SP-18 — to keep only the text does not free the first frame | Spec §6.5: the loop drops the results and the exception and runs `gc.collect()` before the repeat. The test uses the real step group and a weak reference to the frame. |
+| B O20-SPEC-14, A O20-SP-20 — the phase times cannot equal those of a match with no repeat | Spec §6.5 and §16: equal item counts, and the phase times of the try that settled the member, with the whole build time. No digested module changes. |
+| B O20-SPEC-17, A O20-SP-19 — a settled member that failed or was empty is scored again | Spec §6.5 says so, and that the loop ignores the second result. The test has a settled failed member. |
+| B O20-SPEC-16 — the stop check and the lease come before the wait | They come after the wait, for a match and for dbt (spec §6.5). |
+| B O20-SPEC-15, A O20-SP-22 — the Runs page still shows a history row's reason, and its Logs table each line's message | Spec §6.4 limits the rule to texts from `ops_errors`; the other reasons show as before this task. The log line of an interrupted open has a fixed message, and DuckDB's text is in its extra fields. |
+| A O20-SP-21 — `KIND_WORDS` cannot be complete | It covers the constant kinds. A class name shows "an error" (spec §6.4). |
+| B O20-SPEC-18 — `status` cannot show the backlog of 2026-12-22 any more, and `ops_matches` does not only grow | Spec §16 gives the proof to the script of Step 3, and Step 3 says what it takes from `ops_matches`. |
+| A O20-SP-23 — which process `ps` reads, and the 15 minutes prove no priority | Step 7 names the wrapper and the run. Both time limits are alarms and not part of the proof. |
+
+### Task 29 (O20), round 3
+
+Reports: `D:\Development\_reviews\2026-12-22-v2-nightly-speed-spec-plan-r3-A.md` (APPROVE: round 2 resolved; 2 CONSIDER
+that need no further round) and `...-spec-plan-r3-B.md` (APPROVE: rounds 1 and 2 resolved, no new finding, one note).
+Both approved the spec with sha256 `bc76e294...` and the plan with `e5479b6c...`. The answers below came after that.
+
+| Finding | Answer |
+|---|---|
+| A O20-SP-24 — the dbt message has no rule for a failed build without a node text, and a second build that raises shows the first build's error | Spec §6.4: the exception's text when dbt raised, else the first failed node that has a text, else "no node result". `run_dbt` deletes the older `run_results.json` before each build. Tests in §16. |
+| A O20-SP-25, B's note — the query of Step 3 also takes each provider's total from `ops_matches` | Step 3 says so. The four expected counts hold; the total and "not computed" can grow. |

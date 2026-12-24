@@ -5,9 +5,13 @@ page: `refresh` selects the latest run and caches its records; `on_log_filter` r
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+
+import pytest
 
 from lakehouse.observability import DependencyView, LogRecord, TaskRow
 from lakehouse.runs.run import RunCounts
@@ -282,3 +286,126 @@ def test_the_progress_line_shows_a_step_name_as_it_is_written() -> None:
     state = _state()
     runs.refresh(state, cast("Any", SimpleNamespace(runs=_Flight([]))))
     assert state.runs_progress == "**In flight:** idsse\\_public — parse \\*all\\* (1 of ?)\n"
+
+
+# --- the Reason cell of a run whose reason comes from `ops_errors` (local-install spec §6.4, O20) --------------------
+
+#: The form of the error row of the nightly of 2026-12-22 as the run stored it: the match key, the bronze path,
+#: DuckDB's text. The match key and the file name are not the real ones.
+_MATCH_KEY = "1111111111111111111"
+_BRONZE_PATH = (
+    "/Volumes/Development/lakehouse/lake/data/main/gradientsports_matches/"
+    "ducklake-00000000-0000-7000-8000-000000000001.parquet"
+)
+_STORED_REASON = (
+    f"compute_failed: line_breaking: match_key={_MATCH_KEY} failed: IOException: IO Error: Cannot open file "
+    f'"{_BRONZE_PATH}": Interrupted system call'
+)
+
+
+def _reason_cell(run: RunSummary) -> str:
+    class _One(_Runs):
+        def history(self, limit: int = 500) -> list[RunSummary]:
+            return [run]
+
+    state = _state()
+    runs.refresh(state, _services_of(_One([])))
+    [cell] = state.runs_rows["Reason"]
+    return cell
+
+
+def _services_of(service: _Runs) -> Any:
+    return SimpleNamespace(runs=service)
+
+
+def _failed(reason: str | None, kind: str | None, errors: int) -> RunSummary:
+    return RunSummary("r1", "schedule", "failed", _NOW, _NOW, RunCounts(), errors, reason, reason_kind=kind)
+
+
+@pytest.mark.parametrize(
+    ("run", "secrets"),
+    [
+        (
+            _failed(_STORED_REASON, "compute_failed", 1),
+            (_MATCH_KEY, _BRONZE_PATH, "ducklake", "Interrupted", "IOException"),
+        ),
+        (
+            _failed("unmapped_field: J03WPY: the field Possession/Team is not mapped", "unmapped_field", 1),
+            ("J03WPY", "Possession"),
+        ),
+        (
+            _failed("HfHubHTTPError: 401 for the private match 3895302", "HfHubHTTPError", 1),
+            ("3895302", "401", "HfHub"),
+        ),
+    ],
+    ids=["the_real_text_of_2026_12_22", "a_native_id", "an_unknown_kind"],
+)
+def test_the_reason_cell_shows_the_kind_in_words_and_no_text_of_the_error(
+    run: RunSummary, secrets: tuple[str, ...]
+) -> None:
+    """The text of an error row can hold a match key, a native id, a file path (a bronze file name starts with the
+    match key) or a value of a private match. The page is open to every signed-in user; `doctor` and `status` run on
+    the machine that holds the lake."""
+    assert run.reason is not None and all(secret in run.reason for secret in secrets)  # the service gives the text
+    cell = _reason_cell(run)
+    assert not [secret for secret in secrets if secret in cell]
+    assert run.reason_kind is not None
+    assert cell.startswith(runs.KIND_WORDS.get(run.reason_kind, "an error"))
+    assert "lakehouse doctor" in cell  # where the operator finds the full text
+
+
+def test_the_reason_cell_counts_the_other_errors() -> None:
+    assert "2 other errors" in _reason_cell(_failed(_STORED_REASON, "compute_failed", 3))
+    assert "1 other error" in _reason_cell(_failed(_STORED_REASON, "compute_failed", 2))
+    assert "other error" not in _reason_cell(_failed(_STORED_REASON, "compute_failed", 1))
+
+
+def test_an_unknown_kind_shows_as_an_error() -> None:
+    assert "KeyError" not in runs.KIND_WORDS
+    assert _reason_cell(_failed("KeyError: 'J03WPY'", "KeyError", 1)).startswith("an error")
+
+
+def test_a_reason_of_the_history_row_or_of_a_failure_record_shows_as_today() -> None:
+    """These reasons do not come from `ops_errors`: `terminated`, a skip, or the masked message of the exception that
+    ended a run before its history row (spec §6.2)."""
+    for reason in ("terminated", "ConfigError: this lake is encrypted: set LAKEHOUSE_ENCRYPTION_KEY to open it"):
+        assert _reason_cell(_failed(reason, None, 1)) == reason
+    assert _reason_cell(_failed(None, None, 0)) == ""
+
+
+def _error_kinds_of_the_source() -> set[str]:
+    """Every error kind that the source writes as a constant with severity `error`: the `kind` of a call that has
+    `severity="error"`, also through a local name, and the first argument of a `problem(...)` call."""
+    kinds: set[str] = set()
+    for path in sorted((Path(__file__).resolve().parents[2] / "src" / "lakehouse").rglob("*.py")):
+        for function in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            assigned: dict[str, list[str]] = {}
+            for node in ast.walk(function):
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    texts = [c.value for c in ast.walk(node.value) if isinstance(c, ast.Constant)]
+                    assigned.setdefault(node.targets[0].id, []).extend(t for t in texts if isinstance(t, str))
+            for node in ast.walk(function):
+                if not isinstance(node, ast.Call):
+                    continue
+                keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
+                severity, kind = keywords.get("severity"), keywords.get("kind")
+                if isinstance(severity, ast.Constant) and severity.value == "error":
+                    if isinstance(kind, ast.Constant) and isinstance(kind.value, str):
+                        kinds.add(kind.value)
+                    elif isinstance(kind, ast.Name):
+                        kinds.update(assigned.get(kind.id, []))
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == "problem" and node.args:
+                    first = node.args[0]
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                        kinds.add(first.value)
+    return kinds
+
+
+def test_the_words_cover_every_error_kind_that_the_source_writes() -> None:
+    """A new kind of error needs its words: without them the page says "an error" for it."""
+    found = _error_kinds_of_the_source()
+    assert {"compute_failed", "dbt_failed", "unmapped_field", "maintenance_guard"} <= found  # the reader finds them
+    assert found == set(runs.KIND_WORDS)
+    assert all(words and words[0].islower() and not words.endswith(".") for words in runs.KIND_WORDS.values())
