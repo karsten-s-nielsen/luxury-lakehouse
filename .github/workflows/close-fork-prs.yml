@@ -1,3 +1,16 @@
+# This workflow starts only while a GitHub Actions policy allows its trigger.
+#
+# Since 2026-12-02 GitHub blocks the `pull_request_target` event in every public repository, unless an Actions
+# policy allows it. This repository has such a policy: id 39784, "Allow pull_request_target for
+# close-fork-prs.yml only" (repository Settings, Actions, Policies).
+#   - The policy matches this file by its literal path: .github/workflows/close-fork-prs.yml
+#   - The policy allows one event only: pull_request_target
+# If you rename this file or add a trigger, change the policy in the same change. If no policy matches, each run
+# ends with `startup_failure` and no job. The REST API gives no reason for that result: the reason is an annotation
+# on the page of the run. A run that failed at its start cannot be re-run: a proof needs a newly opened pull request.
+#
+# Read the policy:  gh api repos/{owner}/{repo}/actions/policies/39784
+# GitHub's guide:   https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
 name: Close Fork PRs
 
 on:
@@ -13,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Close and comment
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             await github.rest.issues.createComment({
