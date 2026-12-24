@@ -28,7 +28,7 @@ dependencies = [
     "sparse-dot-topn==1.2.0",
     "taipy-gui==4.1.2",
     "unidecode==1.4.0",
-    "xxhash==4.0.2",
+    "xxhash==4.1.0",
     "zstandard==0.25.0",
 ]
 
