@@ -902,7 +902,9 @@ tree of the live release, and `<new>` is the tree to deploy. Check each file of 
 `uv sync --locked` in each tree, with the Python minor version of the live release.
 
 **The call.** `<old or new>/.venv/bin/python -B <new>/scripts/compare_locks.py <subcommand>`. The option `-B` writes
-no bytecode into a tree. Never use `uv run` in the live release. The tool writes nothing to a lake.
+no bytecode into a tree. Never use `uv run` in the live release. The tool writes nothing to a lake. A discovery query
+of a compute step runs with the thread count and the memory limit of the saved config of the lake, as in a run. Each
+other read has one thread.
 
 **The live lake.** A command that opens the live lake keeps the root variables and `LAKEHOUSE_CREDENTIALS_FILE` of the
 installed tasks. It sets `TMPDIR` and `LAKEHOUSE_DUCKDB_EXTENSION_DIR` to folders of the proof folder: the reader
