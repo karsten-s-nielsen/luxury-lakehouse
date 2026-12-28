@@ -1,7 +1,7 @@
 # ADR-075: Exceptions carry an expiry, and a cross-cutting concern gets one construction site
 
 **Status:** Accepted
-**Date:** 2026-08-10 (amended 2026-08-11 — a revisit condition that only a human can evaluate is still unobserved)
+**Date:** 2026-08-10 (amended 2026-08-11 — a revisit condition that only a human can evaluate is still unobserved; amended 2026-12-25: an owner hold of a deployed Space target)
 **Deciders:** Karsten Nielsen
 **Generalises:** the `review_trigger` field introduced for `.pip-audit-ignores.yml` in [ADR-074](ADR-074-hf-sync-process-isolation-and-memory-observability.md)
 **Related:** [ADR-046](ADR-046-serverless-env-exact-pins.md) (pure-core fixer≡checker), [ADR-071](ADR-071-ci-databricks-oidc-auth.md) (CI Databricks auth)
@@ -312,14 +312,77 @@ document:
 This is the same shape as the finding that produced this ADR in the first place — a claim that was
 true where it was written and untrue one file over — applied to the ADR's own rules.
 
+## Amendment (2026-12-25): an owner hold of a deployed target expires, and the weekly run checks it
+
+Spec `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md` (D8; owner decisions O3,
+P8 and P9 of 2026-12-25).
+
+**Why.** The owner holds the production Space `luxury-lakehouse/soccer-analytics-app` on its code
+and requirements of 2026-09-01 (`TODO.md` D67). The audit gave 69 findings for that Space on each
+run. So the weekly review was always red, and it could not show a new finding in another target.
+Ignore entries would be wrong. The targets share one ignore list, so the entries would hide the
+same advisory ids in a lock resolution.
+
+**What a hold records.** `OWNER_HOLDS` in `scripts/audit_resolutions.py` has one record for each
+held target. A record has six fields:
+
+- the sha256 of the deployed `requirements.txt` that the owner holds, taken over the UTF-8 bytes
+  of the fetched text;
+- the reason;
+- the reference (`TODO.md` D67);
+- the date of the record;
+- the expiry date;
+- the baseline: each finding that the audit reported for the target on the date of the record,
+  with its package, its version, its advisory id and its aliases.
+
+A hold is an exception of this ADR: it carries its end condition, and the weekly run evaluates
+that condition. Only a deployed Space target can be held. A lock resolution cannot be held, and
+the script refuses such a record before each audit.
+
+**When a hold applies.** The fetched text has the recorded sha256, and the day is before the
+expiry date. The findings of that target then do not fail the job.
+
+**What the output shows.** The script prints the findings of a held target in a block of their
+own, `HELD`, with the reason and the dates of the hold. The block lists each finding in full, and
+no list is cut. A finding outside the baseline has the mark `NEW`, and the block starts with the
+count of new findings. A new finding does not fail the job (P9). A finding matches the baseline
+when its id or one of its aliases is in the baseline for that package and version. The block also
+gives the number of vulnerabilities that the ignore list suppressed. That number is information
+only, and no outcome depends on it. The final line names each held target with its count of
+findings and its count of new findings. A held target is not counted as clean. When
+`GITHUB_STEP_SUMMARY` is set, the script writes the block and the final line there too.
+
+**When a hold ends.** A hold is void when the sha256 of the deployed text differs. It is also void
+on the expiry date and after it. The job then fails, whatever the audit found. The failure list
+has a `VOID` row with the reason, and the output asks for the removal of the record. The weekly
+run checks both conditions itself, so no person must remember the date.
+
+**What a hold never covers.** The outcome `UNKNOWN`. A report of a held target with a skipped
+dependency is `UNKNOWN` too, so a hold needs a complete report.
+
+**The one hold.** `space-production`, recorded on 2026-12-26, with the expiry 2027-03-25 (P8). The
+baseline was read on Linux, the system of the weekly job, because a requirement with an
+environment marker can give another finding list on another system. No test compares the real
+registry with the real clock, so Python CI stays green on the expiry date. The first red weekly
+run is that of Monday 2027-03-29.
+
+**Rejected: a new finding in the held Space fails the job.** The review is then red in most weeks
+until a new deploy, and the hold gives nothing.
+
 ## Related
 
 - **Specs:** `docs/superpowers/specs/2026-08-10-bronze-coverage-completion-and-cve-floors-design.md`,
-  `docs/superpowers/specs/2026-08-11-audit-convergence-and-dependabot-design.md` (amendment 2)
+  `docs/superpowers/specs/2026-08-11-audit-convergence-and-dependabot-design.md` (amendment 2),
+  `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md`
+  (amendment 3)
 - **Plans:** `docs/superpowers/plans/2026-08-10-bronze-coverage-completion-and-cve-floors.md`,
-  `docs/superpowers/plans/2026-08-11-audit-production-surface-and-dependabot.md` (amendment 2)
+  `docs/superpowers/plans/2026-08-11-audit-production-surface-and-dependabot.md` (amendment 2),
+  `docs/superpowers/plans/2026-12-25-dependabot-resolution-plan.md`
+  (amendment 3)
 - **Enforced by:** `src/tests/test_bronze_table_inventory.py`,
   `src/tests/test_workspace_client_construction.py`, `src/tests/test_pip_audit_ignores.py`,
+  `src/tests/test_audit_resolutions.py`
+  (amendment 3),
   `src/tests/test_check_cve_blockers.py`, and — weekly, outside the test suite —
   `.github/workflows/cve-blocker-review.yml` running `scripts/check_cve_blockers.py`
 - **ADRs:** generalises ADR-074's `review_trigger`; shares the pure-core fixer≡checker shape with

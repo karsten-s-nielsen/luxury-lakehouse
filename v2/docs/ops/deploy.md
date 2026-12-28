@@ -328,7 +328,7 @@ three resources).
 
 - Space: `karstenskyt/ops` (Docker Space, HF OAuth sign-in, allow-list). The Job image is `karstenskyt/jobs`.
 - Buckets: `hf://buckets/luxury-lakehouse/lake` and `hf://buckets/luxury-lakehouse/restricted`.
-- `HF_TOKEN` comes from the environment and is never printed. `huggingface_hub` 2.3.0 is in the venv.
+- `HF_TOKEN` comes from the environment and is never printed. `huggingface_hub` 2.8.0 is in the venv.
 
 ### Space configuration (the authoritative list)
 
@@ -427,7 +427,7 @@ Each S3 path must equal the `s3://<namespace>/<name>` that its `hf://buckets/<na
 whose paths differ stops before any work, with a configuration error (exit code 2) that names the variable, its value
 and the expected path (audit T4).
 
-Job secrets: `HF_TOKEN`, `HF_S3_ACCESS_KEY_ID`, `HF_S3_SECRET_ACCESS_KEY`, `PINING_FOR_THE_DATA_TOKEN`.
+Job secrets: `HF_TOKEN`, `HF_S3_ACCESS_KEY_ID`, `HF_S3_SECRET_ACCESS_KEY`, `PINING_FOR_THE_DATA_TOKEN`. <!-- pragma: allowlist secret -->
 
 - The S3 gateway key exists only through the HF web UI: Access Tokens, the token's menu, "Generate S3
   credentials". The key id starts with `HFAK`; the secret shows once. No API creates it.
@@ -452,13 +452,13 @@ job:
      sh -c "python -m lakehouse.mask -- lakehouse run --trigger schedule"
    ```
 
-   Run the `hf` CLI of the v2 environment (`uv run hf …`, huggingface_hub 2.3.0). Its `hf jobs run` and
-   `hf jobs scheduled run` have `--dry-run`: the CLI prints the resolved configuration, with each secret as `***`,
-   and submits nothing ("(dry run) Job not submitted."). An older `hf` on the `PATH` has no such option (1.7.1 was
-   seen on the Windows machine). It takes an unknown option before the image as the image name:
-   `hf jobs run --dry-run …` then starts a real job that fails with "Invalid image name … docker.io/--dry-run". So
-   read `hf --version` before a dry run. After the create, check the resolved configuration with
-   `inspect_scheduled_job` (step 5).
+   Run the `hf` CLI of the v2 environment (`uv run hf …`). Its behaviour here was observed with huggingface_hub
+   2.3.0: `hf jobs run` and `hf jobs scheduled run` have `--dry-run`: the CLI prints the resolved configuration,
+   with each secret as `***`, and submits nothing ("(dry run) Job not submitted."). An older `hf` on the `PATH` has
+   no such option (1.7.1 was seen on the Windows machine). It takes an unknown option before the image as the image
+   name: `hf jobs run --dry-run …` then starts a real job that fails with "Invalid image name …
+   docker.io/--dry-run". So read `hf --version` before a dry run. After the create, check the resolved
+   configuration with `inspect_scheduled_job` (step 5).
 2. Note the new id. Resume it (`HfApi().resume_scheduled_job(...)`) only after step 5.
 3. Point the ops variable at it:
    `HfApi().add_space_variable("karstenskyt/ops", "LAKEHOUSE_HF_SCHEDULED_JOB_ID", "<new id>")`.
@@ -553,6 +553,9 @@ warning that names it. `lakehouse config prune` saves the config without it; tha
 it needs the owner's go on each lake. `doctor` check 16 (local) and check 6 of `doctor --hf` warn until then. Rollback
 order: any order is safe. An older release fills its default (500) when the key is gone, and this release drops the
 key when it is present.
+
+A bump of a skip-key library computes every match again. "The re-key cycle of the skip-key libraries" below gives the
+cost and the order of the steps.
 
 ### The budget and the job's own limit (2026-11-25)
 
@@ -842,6 +845,233 @@ Per lake, in this order:
      about 1e-6 of them; the run records no `compute_failed`.
 7. **Restart** the web app (Mac), or **resume** the ops Space and the schedule (HF, owner), only after step 6.
 
+## Dependency bumps: the re-key cycle and the proofs before a deploy
+
+A dependency bump can change the compute time of the nightlies, the sign-in, or the data that a lake stores. CI does
+not prove each of these. This section has four procedures for such a bump. Each write on an install, each deploy and
+each upload needs the owner's yes at that time.
+
+### The re-key cycle of the skip-key libraries
+
+The installed versions of ten libraries are a part of the compute skip key (`TRACKING_LIBRARIES`; ADR-017, item 4 and
+its amendment of 2026-12-25). A change of one version computes every tracking match again. So a skip-key library
+moves only in a re-key cycle. Four conditions start one:
+
+- a security update on one of the ten that the owner accepts;
+- a fix that v2 needs;
+- a cycle that changes the code digest of every step in any case, for example a silly-kicks adoption;
+- the bound: a library is more than 180 days behind, so the weekly step that runs `scripts/held_versions.py` is red.
+
+1. **State the cost, and get the owner's yes for the cycle.** Take the newest nightly that wrote tracking matches. The
+   cost is the number of tracking matches of the lake times the time of one match in that run. The numbers of
+   2026-12-25 (ADR-017): a Mac run at normal priority computed 44 matches in 3 h 31 min, which is about 288 s for
+   each. So the 169 tracking matches of the Mac lake cost about 13.5 h, which is about 4 nightlies at the layer budget
+   of 12,300 s. The 91 tracking matches of the HF lake cost about 21.3 h, by the calibration of ADR-017. Both numbers
+   are inferred.
+2. **Bump every outdated skip-key library together.** Change the direct pins in `pyproject.toml`. The relock moves
+   the transitive ones (`uv lock --upgrade-package <name>`). Leave a version that `dependency-caps.toml` records as
+   capped. Two cycles cost twice the time of one, so one cycle takes each library.
+3. **Change `skip-key-hold.toml` in the same commit:** each version that moved, and the date `recorded`.
+   `tests/unit/test_skip_key_hold.py` is red until the record equals the lock.
+4. **Deploy when the nightlies have room.** Make no other deploy that re-keys while the backlog of this one stands. A
+   rollback of the release re-keys back, at the same cost.
+5. **Read `lakehouse status` after each nightly.** The count `outdated` of each compute step falls to 0. A match that
+   a run did not reach is deferred, and the next run continues with it.
+
+### Before a deploy that brings authlib 1.10 or newer
+
+| Point | What to know or to do |
+|---|---|
+| Why | The check is for HF mode only: only the sign-in of the Space uses authlib (`web/auth_hf.py`). authlib 1.10 percent-encodes the client id and the client secret for `client_secret_basic`, and it checks the issuer of the discovery document. `test_the_lock_holds_the_authlib_line_that_was_checked` in `tests/unit/test_web_auth.py` keeps the pull request for 1.10 red until this check is done. |
+| The read **(owner)** | Hugging Face sets `OAUTH_CLIENT_SECRET` in the Space only, and the owner does not hold its value. This runbook knows no terminal in the Space. Where the owner has one, the command is `python -c "import os, re; print(bool(re.fullmatch('[A-Za-z0-9._~-]+', os.environ['OAUTH_CLIENT_SECRET'])), os.environ['OPENID_PROVIDER_URL'])"`. It prints no secret: `True` when the encoding changes no character of the secret, and then the value of the second variable. Where the owner has none, the value cannot be read, and the rule below applies. | <!-- pragma: allowlist secret -->
+| The rule | The variable must be the `issuer` of `<OPENID_PROVIDER_URL>/.well-known/openid-configuration`. Hugging Face publishes `https://huggingface.co`. On `False`, on another issuer, or on a value that cannot be read: stop. There is no deploy, and the owner decides. |
+| One commit | The authlib pin, the authlib line test, the end of `exclude-patterns: ["authlib"]` in the group `v2-minor-patch` of `.github/dependabot.yml`, and the value of that group in `tests/unit/test_dependabot_policy.py`. |
+| After the HF deploy | The owner signs in one time. A sign-in that is in progress during the upgrade fails one time, so start it again. |
+
+### The proofs before a deploy that bumps a name-matching library, dbt-duckdb, cryptography or zstandard
+
+**Why.** The name-matching libraries are rapidfuzz, scikit-learn, sparse-dot-topn and unidecode. A lake stores their
+output, and a moved pointer computes the SPADL of its matches again. dbt-duckdb builds every view and every dimension
+table. cryptography and zstandard read every raw object. CI pins synthetic values only
+(`tests/unit/test_raw_encryption.py`, `tests/unit/test_resolve_golden.py`, `tests/unit/test_dbt_materialisation.py`
+and `tests/unit/test_dbt_visibility_carry.py`). No automated step forces the proofs, so the person who prepares the
+deploy runs them. A bump of one of the named libraries needs all three proofs.
+
+**The trees.** Make a proof folder on the host, outside each root of the install. It holds two trees: `<old>` is the
+tree of the live release, and `<new>` is the tree to deploy. Check each file of a tree against its blob hash. Run
+`uv sync --locked` in each tree, with the Python minor version of the live release.
+
+**The call.** `<old or new>/.venv/bin/python -B <new>/scripts/compare_locks.py <subcommand>`. The option `-B` writes
+no bytecode into a tree. Never use `uv run` in the live release. The tool writes nothing to a lake.
+
+**The live lake.** A command that opens the live lake keeps the root variables and `LAKEHOUSE_CREDENTIALS_FILE` of the
+installed tasks. It sets `TMPDIR` and `LAKEHOUSE_DUCKDB_EXTENSION_DIR` to folders of the proof folder: the reader
+makes its private temp folder under `TMPDIR`, and DuckDB takes its extensions from that extension folder, which the
+rehearsal fills. It sets no `SILLY_KICKS_*` variable.
+
+**Proof 1: the code part and the library part of the skip key.** Run `static-part --out <file>` under the interpreter
+of the live release and under the interpreter of `<new>`. Then run `diff <file a> <file b>`. Pass: both files name
+the same Python minor version, neither file holds a `SILLY_KICKS_*` variable, and each value is the same. Then no
+stored key of the live lake changes because of the code or of a library.
+
+**Proof 2: the name matching on every real name.** Run `candidates --out <file>` on the live lake, one time under
+`<old>` and one time under `<new>`. Both must read the same published version of the lake. Then run `diff`. Pass: no
+difference in any pair, score, layer, method or runner-up value. The command also prints the counts of the bands, the
+links, the review queue and the hand decisions. With no band and no link, a library can change the review queue only.
+
+**Proof 3: the rehearsal lake.** Do "The rehearsal lake" below. Pass: each step passes.
+
+**The files and their validity.** The output files hold record ids and numbers, of private matches too, and no name.
+The tool gives each the file mode of the owner only. They stay in the proof folder, and a session reads counts and
+record ids only. That folder is removed when the first nightly is judged. A proof holds for one git tree id of `v2`.
+For another tree, repeat the proofs. A difference stops the deploy, and it goes to the owner with the numbers.
+
+**Before the deploy.**
+
+1. Read `lakehouse status`. When the newest run that is not `skipped` is `running` or `interrupted`, it has no end.
+   Stop: the owner decides whether the deploy waits for the next run.
+2. Record the completeness that `lakehouse status` shows.
+3. Run `backlog --out <file>` on the live lake. It records each pair of a match and a card of four kinds:
+
+   | Kind | Name | The pair is of this kind when |
+   |---|---|---|
+   | 1 | `not settled` | the outcome of its newest visit is not `done` or `written` |
+   | 2 | `not reached` | its newest visit is `done` or `written`, and a run that started after the run of that visit did not visit the pair |
+   | 3 | `no visit` | a step would visit it, and no run did |
+   | 4 | `follows SPADL` | it is `line_breaking` of a tracking match whose SPADL card is in the backlog and is not `empty` |
+
+   For kind 2, each later run of `ops_runs` counts, also a run that visited no match. A run with the status `skipped`
+   does not count. A run with visit records and no row in `ops_runs` counts too.
+4. Read the lines that the command prints: `kind 1 (not settled): <n>`, `kind 2 (not reached): <n>`,
+   `kind 3 (no visit): <n>`, `kind 4 (follows SPADL): <n>`, `all pairs: <m> (<n> in the backlog)`,
+   `kind 2 that no step would visit now: <n>`, and then one line `<card> <state>: <n>` for each card and state.
+5. Ask for the deploy. The request names the number of pairs of each kind, the number of all pairs, the number of
+   kind 2 pairs that no step would visit now (no run can clear those), and the state of the newest run. A large kind 2
+   makes the rule of the first nightly weak. The owner decides whether the deploy waits for a run that visits each
+   match.
+
+While a failure record of a run waits, `backlog` refuses with exit 2 and writes no file:
+`refused: CompareError: a failed run waits for the next run to record it in ops_runs: <run id>[, <run id> ...]`. Let
+the next run record it, then repeat the command.
+
+**After the first nightly.** `computed --run <run id> --backlog <file>` prints one line for each visit that is not
+`done`: `computed <match key> <card> <outcome>: <reason>[, <reason> ...]`.
+
+- The reasons are `new match`, `changed source data`, `changed visibility`, `moved match pointer`,
+  `moved team pointer`, `moved player pointer`, `moved competition pointer` and `backlog (<state>)`.
+- A SPADL card has the match key of the provider, and a tracking card has the canonical match key. The reasons of a
+  tracking card come from each record of its canonical match. The reasons of a SPADL card come from its own provider
+  record alone. The IDSSE SPADL card is the one exception: its reasons come from each record of its canonical match.
+- `no reason found` is a finding for the owner, because the static part was equal before the deploy. One known cause
+  is a changed listing: it names no match, so the tool gives no reason for it, and the owner judges it.
+- A match that passes only by a kind 2, 3 or 4 has the mark `(only by backlog kind <2, 3 or 4>)`. The line
+  `only by backlog kind 2, 3 or 4: <n>` gives their count, for the owner to judge.
+- The last line must be `each computed match has a reason: yes (0 of <n> have none)`. The lines
+  `no (<m> of <n> have none)` and `no (the run recorded no visit)` go to the owner. Read the lines, not the exit code.
+- The command refuses a backlog that is newer than the run.
+
+### The rehearsal lake
+
+**Why.** A copy of an encrypted lake does not open at another path, and `lakehouse relocate` refuses it. So the
+commands of the product build a small lake of its own. `<proof>` is the proof folder. The first rehearsal used
+`/Volumes/Development/lakehouse/dep2` on the Mac Mini (2026-12).
+
+**The variables.** Every command of the rehearsal sets all of them, each `uv sync` too.
+
+| Variable | Value |
+|---|---|
+| `LAKEHOUSE_LAKE_ROOT` | `<proof>/lake` |
+| `LAKEHOUSE_RESTRICTED_ROOT` | `<proof>/lake-restricted`; it stays empty |
+| `LAKEHOUSE_CONFIG_DIR` | `<proof>/config` |
+| `LAKEHOUSE_CACHE_DIR` | `<proof>/cache`; without it a run writes the listing cache of the live install |
+| `LAKEHOUSE_DUCKDB_EXTENSION_DIR` | `<proof>/duckdb-extensions` |
+| `TMPDIR` | `<proof>/tmp` |
+| `UV_CACHE_DIR` | `<proof>/uv-cache` |
+| `UV_PYTHON_INSTALL_DIR` | `<proof>/uv-python` |
+| `TZ` | one value, the zone of the host (the Mac: `America/New_York`); it enters a read hash, and each output file names it |
+| `LAKEHOUSE_CREDENTIALS_FILE` | the path that the installed tasks name; no session reads that file |
+| `SILLY_KICKS_*` | no variable of this form is set |
+
+**No write outside.** The rehearsal uses public matches only. No command writes to the live lake, the live restricted
+root, the live config folder, the live release or the cache folder of the live install. No command writes to a uv
+folder outside `<proof>`, to a schedule or to a service. Four reads touch the live install: the task definitions (for
+the path of the credentials file, the cache folder and the two tools), the listing of steps 1 and 8,
+`lakehouse status` for the time rule, and the proofs 1 and 2 above.
+
+**The time.** All steps run in one window with no live run. On the Mac no step starts between 07:30Z and the end of
+the nightly of 08:00Z. `lakehouse status` of the live install shows the same last run before the first step and after
+the last one.
+
+**The key.** The rehearsal lake is encrypted with the key of the live lake. Each `lakehouse` command loads the key
+from the credentials file itself, so no command names the key. `lakehouse init` must report
+`encrypted: true`: the key reached the process. If it does not, stop and ask the owner. After the first run,
+`<proof>/lake/catalog/CURRENT` must hold `encrypted: true`: the lake is encrypted.
+
+**The settings**, with the `lakehouse` command of `<old>`. The profile `staging` keeps the raw archive, which a
+reparse needs. The module `wyscout_public` takes a whole competition by default, so the rehearsal switches it off.
+
+```bash
+lakehouse init --lake <proof>/lake --restricted <proof>/lake-restricted --profile staging \
+  --tool uv=<path of uv> --tool git=<path of git>
+lakehouse config set modules.statsbomb_public.filter '[{"kind": "match", "match_ids": ["3869685", "3857254"]}]'
+lakehouse config set modules.idsse_public.filter '[{"kind": "match", "match_ids": ["J03WPY"]}]'
+lakehouse config set modules.skillcorner_public.filter '[{"kind": "match", "match_ids": ["1899585"]}]'
+lakehouse config set modules.wyscout_public.active false
+```
+
+**The checks of a run.** Keep the output of each run in a file. After each run, do `lakehouse verify`,
+`paths --root <proof>`, `run-check --run <run id> --log <file>` and `state --out <file>`.
+
+- "No compute": each visit of the run has the outcome `done`, or `empty` where the same match and card was `empty` in
+  the run before.
+- "Each model is built": each dbt model has a `lakehouse.dbt.model` line with the state ok in the output of the run,
+  and the run has no `dbt_failed` error.
+- "Each relation reads": `state` reads each row of each relation. `lakehouse verify` alone does not show that,
+  because it opens no data file.
+- `run-check` exits 0 when it could read the run. So read its lines `no compute:`, `models built:` and
+  `dbt failed:`, not the exit code.
+- `state` writes six parts, and `diff` gives the result of each: part 1 (read hashes), part 2 (stored keys), part 3
+  (bronze rows), part 4 (output rows), part 5 (dbt relations), part 6 (queue, links and pointers).
+
+**The steps.**
+
+| Step | Tree | Action | Pass |
+|---|---|---|---|
+| 1 | none | Record the bytes of the live `catalog/CURRENT`. List each file (size, time) of the live lake root, restricted root, config folder and lakehouse cache folder. | The record exists. |
+| 2 | old | `init`, the settings, one `lakehouse run`, the checks. | `encrypted: true` in `CURRENT`; each dimension table has more than 10 rows and has data files. |
+| 3 | old | State 1. | The file exists. |
+| 4 | new | One `lakehouse run`, the checks, state 2. | Each model is built; no compute; state 2 equals state 1 in the parts 1 to 6; each relation reads. |
+| 5 | new | `lakehouse reparse --match <provider>:<id>` for each of the four matches, state 3. | Each reparse reads its raw object, which the old lock wrote; parts 3 and 4 equal those of state 2; the SPADL step of the provider computes each match one time; no other step computes. |
+| 6 | new | Add a fifth public match with tracking data to its filter; `backlog --out <file>`; one `lakehouse run`, the checks, state 4; `computed` on that run. | Each step that applies computes the fifth match; no step computes another match; each model is built; each relation reads. In the output of `computed`, no line reads `no reason found`; each listed visit of the fifth match has the reason `new match`; each other listed visit is an `empty` visit of a match and card that was `empty` in the run before, which the backlog names (kind 1, `backlog (empty)`). |
+| 7 | old | One `lakehouse run`, the checks, state 5; then a reparse of the fifth match, state 6. | Each model is built; no compute; state 5 equals state 4 in the parts 1 to 6; each relation reads; the reparse reads the raw object that the new lock wrote; parts 3 and 4 of state 6 equal those of state 5; the SPADL step computes the match one time. |
+| 8 | none | Repeat step 1. | Each byte of `CURRENT` and each line of the list is equal. |
+
+Step 1 and step 8 read the content of `CURRENT` only. Of each other file they read the path, the size and the time.
+
+**The limits.** A reparse writes new audit values, and the SPADL key hashes them. So after a reparse only the parts 3
+and 4 are compared. Step 7 proves the direction of a rollback. A new lake has no link and no band, so the proof on
+real names is `candidates` on the live lake (proof 2 above).
+
+Part 5 can also differ while each stored value is equal, and also under one lock. The view `fct_tracking_metrics`
+has two columns that depend on the order of the stored rows. `mean_controlled_fraction` is an average of doubles, so
+its last digits depend on that order. `modal_position` is an `arg_max`, so it depends on that order where two labels
+of a player tie for the highest count. `state` reads with one DuckDB thread, and that makes two reads of one
+published version equal. One thread does not make the hash of this view independent of the stored row order: probes
+with one lock and one thread gave other values for equal rows in another order (2026-12-26, 2026-12-27).
+
+On 2026-12-26 this hash differed between the states 2 and 3, and no other relation of part 5 differed. Parts 3 and 4
+of the two states were equal, and the lake had no player with two labels that tie for the highest count. The bronze
+rows of the two states do not come from one lock. The old lock wrote each bronze row of state 2 in step 2: the run of
+step 4 parses no unchanged match again, and it computes nothing. Each reparse of step 5 parses its match again, with
+the new lock. So this pair does not show what changed the row order: the rewrite, or a new library.
+
+The steps 4 and 7 compare two states with no reparse between them, and on 2026-12-26 the states 1 and 2 were equal
+in each part. So these two steps require part 5 to be equal, and a difference there stops the rehearsal, also when
+it is in this view alone.
+
+**The end.** A step that does not pass stops the rehearsal, and the result goes to the owner before any fix. `<proof>`
+is removed when the first nightly is judged, after a listing and with the owner's yes.
+
 ## Live HF test tiers (`tests/hf`)
 
 The session runs the live HF tier itself, with the owner's go for the jobs; read "HF credentials and token scopes"
@@ -854,6 +1084,12 @@ outward action with its own go), against the test buckets.
   (`HfApi()` with no token: the `HF_TOKEN` of the environment, or the saved login). The deploy token cannot do it: its
   scope is the two production Spaces only. Poll as for the job image until `RUNTIME_ERROR` says "no lake root
   configured".
+- **What the image holds:** the work folder of the job image has `src`, `dbt`, `tests`, `scripts`, `pyproject.toml`
+  and `uv.lock`: what the stage of the deploy keeps and the `COPY` lines of `deploy/job/Dockerfile` take. It has no
+  `deploy/` and no `docs/`. Pytest imports each test file of the image before it selects by mark. So a test file,
+  or a helper that it imports, that needs another file of the tree at import stops both tiers before a test runs
+  (2026-12-27: `Interrupted: 5 errors during collection`). `tests/unit/test_job_image_collects.py` makes that
+  folder from the tree and collects it.
 - **Where the secrets come from:** the workstation's credentials file holds `HF_LAKE_TEST` and
   `LAKEHOUSE_HF_JOBS_TOKEN`; the hf_job `HF_TOKEN` is the owner's HF login. The test S3 pair (`HF_S3_ACCESS_KEY_ID`,
   `HF_S3_SECRET_ACCESS_KEY`) stays in the owner's `D:\Development\lakehouse.env`, never in the workstation's
@@ -872,10 +1108,10 @@ outward action with its own go), against the test buckets.
   `LAKEHOUSE_LAKE_S3_PATH=s3://luxury-lakehouse/lake-test`, `LAKEHOUSE_RESTRICTED_S3_PATH=s3://luxury-lakehouse/restricted-test`,
   `LAKEHOUSE_CONTROL_REPO=luxury-lakehouse/lake-test-control` (it must equal `<lake bucket>-control` when gateway keys
   are set), and `LAKEHOUSE_HF_TEST_LAKE=1` (the committing tests refuse without it and without `*-test` roots).
-  Secrets: `HF_TOKEN` (Write on the three test resources), `HF_S3_ACCESS_KEY_ID` and `HF_S3_SECRET_ACCESS_KEY`.
+  Secrets: `HF_TOKEN` (Write on the three test resources), `HF_S3_ACCESS_KEY_ID` and `HF_S3_SECRET_ACCESS_KEY`. <!-- pragma: allowlist secret -->
 - **hf_space environment:** the two test roots and `LAKEHOUSE_HF_TEST_SCHEDULED_JOB_ID=6ae675bc0e0338d1bb7d4976`, a
   throwaway scheduled job (`python:3.12-slim`, `python -c "import time; time.sleep(600)"`, secret name
-  `LAKEHOUSE_TEST_SECRET`) that the test triggers, cancels and suspends again. Secrets: `HF_TOKEN` = the value of
+  `LAKEHOUSE_TEST_SECRET`) that the test triggers, cancels and suspends again. Secrets: `HF_TOKEN` = the value of <!-- pragma: allowlist secret -->
   `HF_LAKE_TEST` (fine-grained, Write on `lake-test` only) and `LAKEHOUSE_HF_JOBS_TOKEN` (the schedule test needs it).
 - **Launch with the Python API, not the CLI:** `HfApi().run_job(image="hf.co/spaces/karstenskyt/jobs-test",
   command=[...], env={...}, secrets={name: value})`, with each value from the workstation's credentials file, read in

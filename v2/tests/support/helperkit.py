@@ -18,8 +18,12 @@ from typing import Any, Final
 from lakehouse.schedule.roothelper import HELPER_PATH, HELPER_RELPATH, HELPER_TMP, HelperState, RootHelper
 
 V2: Final = Path(__file__).resolve().parents[2]
-HELPER_BYTES: Final = (V2 / HELPER_RELPATH).read_bytes()
 LIST: Final = ["-n", "-l"]
+
+
+def release_helper() -> bytes:
+    """The root helper of this release, read at each call: the job image has no `deploy/` (dependabot spec D12)."""
+    return (V2 / HELPER_RELPATH).read_bytes()
 
 
 def file_stat(mode: int, *, uid: int = 0, gid: int = 0) -> os.stat_result:
@@ -49,7 +53,7 @@ class HelperWorld:
             HELPER_TMP: file_stat(stat.S_IFDIR | 0o700),
         }
         self.stats[HELPER_PATH.parent] = file_stat(stat.S_IFDIR | 0o1755)  # drwxr-xr-t root:wheel
-        self.helper_bytes = HELPER_BYTES
+        self.helper_bytes = release_helper()
         self.user = account
         self.allowed = True
         self.listing = sudo_listing(account)

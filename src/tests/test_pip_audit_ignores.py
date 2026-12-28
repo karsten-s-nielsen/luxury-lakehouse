@@ -126,6 +126,34 @@ _EXPECTED_CHECKABLE_IDS = {
     "CVE-2026-115877",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
     "CVE-2026-83813",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
     "GHSA-vpp8-g58w-m8mp",  # twisted — taipy-gui caps <24.8.0; the stable fix is 26.10.0
+    # 2026-12-25 (spec 2026-12-25-dependabot-resolution, R2 and D6): reported by the base resolution and the CI audit.
+    "CVE-2026-144352",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144336",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144385",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144395",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144353",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144338",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144404",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144391",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144333",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144342",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144403",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144392",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144381",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144388",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144393",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144386",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144382",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144394",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144387",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144335",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144340",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144383",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144405",  # filelock: 4.2.12 needs Python >=3.11
+    "CVE-2026-144339",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144384",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144389",  # filelock: 4.3.0 needs Python >=3.11
+    "CVE-2026-144334",  # filelock: 4.3.0 needs Python >=3.11
 }
 
 #: Entries with NO patched release upstream. The probe cannot test these; each must name the
@@ -137,7 +165,10 @@ _EXPECTED_CHECKABLE_IDS = {
 #:
 #: PYSEC-2026-4304 (twisted IMAP ReDoS, 2026-11-30) is here because pip-audit and the advisory
 #: (GHSA-8pqf-f4m5-798g) list no fixed release.
-_EXPECTED_UNFIXABLE_IDS: set[str] = {"PYSEC-2026-3081", "PYSEC-2026-4304"}
+#:
+#: CVE-2026-137940 (pillow ImageMath crash, 2026-12-25) is here because no fixed release exists:
+#: the range of the advisory (GHSA-rr9w-vmjp-9cg9) is <= 13.0.0, and pip-audit lists no fix.
+_EXPECTED_UNFIXABLE_IDS: set[str] = {"PYSEC-2026-3081", "PYSEC-2026-4304", "CVE-2026-137940"}
 
 
 def test_ignore_list_parses_and_is_complete() -> None:

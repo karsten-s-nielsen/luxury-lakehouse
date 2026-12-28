@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from filelock import FileLock
 
 from lakehouse.errors import ConflictError, MissingRootError
 from lakehouse.storage import local
@@ -255,3 +256,21 @@ def test_writes_never_create_a_missing_root(tmp_path: Path) -> None:
     with pytest.raises(MissingRootError):
         storage.replace_if_match("lake", "catalog/CURRENT", b"x", expected_tag="t")
     assert not (tmp_path / "lake").exists()
+
+
+def test_a_held_object_lock_gives_a_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another process holds the lock of an object for longer than the timeout: `replace_if_match` is a
+    `ConflictError` (CLI exit 3) and writes nothing. The raw `FileLock` stands for the other process. After the
+    release the same write succeeds."""
+    storage = _storage(tmp_path)
+    assert storage.put_if_absent("lake", "catalog/CURRENT", b"one")
+    tag = hashlib.sha256(b"one").hexdigest()
+    monkeypatch.setattr(local, "_LOCK_TIMEOUT_S", 0.05)  # `replace_if_match` reads it at each call
+    lock = tmp_path / "lake" / ".locks" / "catalog" / "CURRENT.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(lock):
+        with pytest.raises(ConflictError, match="could not lock lake:catalog/CURRENT"):
+            storage.replace_if_match("lake", "catalog/CURRENT", b"two", expected_tag=tag)
+        assert storage.get("lake", "catalog/CURRENT") == b"one"
+    storage.replace_if_match("lake", "catalog/CURRENT", b"two", expected_tag=tag)
+    assert storage.get("lake", "catalog/CURRENT") == b"two"

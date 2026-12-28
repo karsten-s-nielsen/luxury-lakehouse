@@ -186,7 +186,7 @@ def _invoke(args: Sequence[str]) -> Any:
         return runner.invoke([*args, _NO_TRACKING])
     finally:
         manager: Any = DuckDBConnectionManager
-        environment: Any = manager._ENV  # dbt-duckdb has no public close; close_all drops it only
+        environment: Any = manager._ENV  # dbt-duckdb has no public close; close_all skips it while a handle is open
         if environment is not None:
             environment.close()
         manager.close_all_connections()

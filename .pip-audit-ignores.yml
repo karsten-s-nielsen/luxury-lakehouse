@@ -69,6 +69,17 @@
 #   extra (and skips torch, whose +cu128 local version is not on PyPI). Do not add an entry
 #   for an advisory pip-audit does not report — the flag would be inert and its "still
 #   suppresses a live finding" property false from the day it was written.
+#
+# AUDITED 2026-12-26 (Dependabot resolution cycle): 90 -> 118 entries.
+#   115 entries name a fixed release, and the weekly job probes each. 3 entries have fix_in NONE.
+#   Added: 27 filelock advisories, 26 fixed in 4.3.0 and 1 in 4.2.12. Both releases need Python
+#   3.11 or newer, and this lock has requires-python ==3.10.*. Probed on a copy of the lock on
+#   2026-12-26: 27 BLOCKED.
+#   Added: 1 pillow advisory (CVE-2026-137940), because no fixed release exists. The repository
+#   does not call ImageMath, where the fault is.
+#   No entry for mlflow-skinny (CVE-2026-150441): the lock takes the fix, 3.18.2.
+#   The findings of a deployed Space that the owner holds do not go into this list.
+#   `scripts/audit_resolutions.py` has the registry of those holds (OWNER_HOLDS, ADR-075).
 
 ignores:
   - id: CVE-2026-28684
@@ -1029,3 +1040,362 @@ ignores:
       no twisted.web server; twisted's only user in taipy-gui, the NotebookProxy, is never started by the v1 app.
     review_trigger: "a taipy-gui release relaxing the twisted <24.8.0 cap"
 
+  # 2026-12-25 (spec docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md, R2 and D6): filelock, pillow.
+  - id: CVE-2026-144352
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-v72p-9mx4-gh3c: two ReadWriteLock callers can both hold the write lock when the shared SQLite lock database
+      advertises a write format that SQLite treats as read-only. No package of the root environment uses
+      ReadWriteLock; filelock enters only transitively, and its users construct FileLock or SoftFileLock. VERIFIED
+      2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks
+      of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144336
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-qg3h-xpfc-449f: a crafted SQLite lock database makes the schema load of ReadWriteLock use CPU beyond the
+      acquisition timeout. No package of the root environment uses ReadWriteLock; filelock enters only transitively,
+      and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144385
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-vggp-mrgc-7g8j: two ReadWriteLock callers can both enter a write section when the shared SQLite lock
+      database changes to WAL during the wait. No package of the root environment uses ReadWriteLock; filelock enters
+      only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144395
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-22wc-j8c9-7gxg: on POSIX, a rename in a shared lock directory without the sticky bit redirects the SQLite
+      database of a ReadWriteLock to another file. No package of the root environment uses ReadWriteLock; filelock
+      enters only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144353
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-hjx8-83j4-9x3q: a ReadWriteLock database can keep an untrusted SQLite journal. The open of the database can
+      then delete another file. No package of the root environment uses ReadWriteLock; filelock enters only
+      transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144338
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-5qxg-3g64-7g62: on POSIX, a crowded parent directory of the SQLite lock database delays the start and the
+      acquisition of a ReadWriteLock beyond the timeout. No package of the root environment uses ReadWriteLock;
+      filelock enters only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the
+      check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25
+      (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144404
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-qhq2-c99f-cqjv: on Windows, a process that reads the claims of a StrictSoftFileLock can make its release
+      fail. No package of the root environment uses StrictSoftFileLock; filelock enters only transitively, and its
+      users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144391
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-q5j8-xrw5-8mhf: on POSIX, a new StrictSoftFileLock sentinel can inherit group or other write permission. A
+      SoftFileLock client can then enter while the strict lock is held. No package of the root environment uses
+      StrictSoftFileLock; filelock enters only transitively, and its users construct FileLock or SoftFileLock.
+      VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires
+      within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144333
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-f65c-c2qh-wf3m: a crowded claims directory delays a StrictSoftFileLock acquisition and increases its memory
+      use. No package of the root environment uses StrictSoftFileLock; filelock enters only transitively, and its
+      users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144342
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-jcqr-c9r9-vgjh: on Windows, an old private record in the claims directory delays a StrictSoftFileLock
+      acquisition beyond its timeout. No package of the root environment uses StrictSoftFileLock; filelock enters only
+      transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144403
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-6w8w-m5rc-xhvp: on POSIX, a StrictSoftFileLock sentinel that another account owns in a sticky directory
+      lets a soft-lock client enter too. No package of the root environment uses StrictSoftFileLock; filelock enters
+      only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144392
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-f37p-fqrx-f498: on Windows, an oplock on an idle StrictSoftFileLock sentinel delays the acquisition beyond
+      its timeout. No package of the root environment uses StrictSoftFileLock; filelock enters only transitively, and
+      its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144381
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-gqj6-5294-r46r: in a group-writable directory without the sticky bit, StrictSoftFileLock can take another
+      directory as its claims directory and change the permissions of that directory. No package of the root
+      environment uses StrictSoftFileLock; filelock enters only transitively, and its users construct FileLock or
+      SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED.
+      v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144388
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-8f2v-28m2-26xx: on Unix, a full temporary directory during the import can disable a safeguard of
+      StrictSoftFileLock. Another account then gets read access to another file. No package of the root environment
+      uses StrictSoftFileLock; filelock enters only transitively, and its users construct FileLock or SoftFileLock.
+      VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires
+      within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144393
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-jw9g-h6rh-jp8v: on POSIX, SoftReadWriteLock can accept a protocol directory that another account can write,
+      so two processes hold the write lock. No package of the root environment uses SoftReadWriteLock; filelock enters
+      only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144386
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-x3f4-g3q6-f985: a SoftReadWriteLock heartbeat can overwrite the start of another file. No package of the
+      root environment uses SoftReadWriteLock; filelock enters only transitively, and its users construct FileLock or
+      SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED.
+      v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144382
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-7mx6-8qvh-pvc4: on Linux, SoftReadWriteLock can accept the overflow UID of a user namespace as a trusted
+      owner, and admit a reader while a writer holds the lock. No package of the root environment uses
+      SoftReadWriteLock; filelock enters only transitively, and its users construct FileLock or SoftFileLock. VERIFIED
+      2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks
+      of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144394
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-fff3-xpx8-wvvv: on Linux, two processes can both hold the SoftReadWriteLock write lock after another
+      account replaces the protocol directory. No package of the root environment uses SoftReadWriteLock; filelock
+      enters only transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144387
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-j77v-qg7h-37qr: a crowded generation directory makes a SoftReadWriteLock acquisition scan beyond its
+      timeout and use CPU. No package of the root environment uses SoftReadWriteLock; filelock enters only
+      transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144335
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-cx2x-xp53-fq3w: on POSIX, a failed AsyncReadWriteLock constructor can stop the lock reset in a forked
+      child. No package of the root environment uses AsyncReadWriteLock; filelock enters only transitively, and its
+      users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144340
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-c7vg-7rqj-fjhq: many AsyncSoftReadWriteLock waits at one time can fill the default executor and delay the
+      release of another lock. No package of the root environment uses AsyncSoftReadWriteLock; filelock enters only
+      transitively, and its users construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144383
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-8gxc-gmm5-cjc4: an async lock can release a later hold when the executor submission fails during a release.
+      No package of the root environment uses an async lock; filelock enters only transitively, and its users
+      construct FileLock or SoftFileLock. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144405
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.2.12"
+    blocked_by: >-
+      filelock 4.2.12 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-386w-3w6q-9c53: on Unix, FileLock locks a lock file that another local account made in a sticky directory.
+      That account can remove the file, and then two processes hold the lock. huggingface-hub uses this lock class.
+      The attack needs another local account that can reach the lock path. Inferred, not verified: each v1 process
+      runs under one account, in its own container or on the owner's workstation. VERIFIED 2026-12-26 by the check of
+      scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner
+      decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144339
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-57mc-wxv7-332q: on Windows, a local account that can read the lock file can delay a nonblocking or
+      short-timeout FileLock acquisition. huggingface-hub uses this lock class. The attack needs another local account
+      that can reach the lock path. Inferred, not verified: each v1 process runs under one account, in its own
+      container or on the owner's workstation. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144384
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-h4mc-mqxc-5vrm: on Linux, a soft lock can take a live holder for a stale one when the processes see the
+      /proc of another PID namespace. Two holders can then enter. huggingface-hub uses this lock class. The fault
+      needs processes that share a lock and see the /proc of another PID namespace. Inferred, not verified: each v1
+      process runs under one account, in its own container or on the owner's workstation. VERIFIED 2026-12-26 by the
+      check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25
+      (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144389
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-6hxh-7x44-pwfg: on Windows, a local account that can read a stale SoftFileLock marker can delay the
+      recovery beyond the acquisition timeout. huggingface-hub uses this lock class. The attack needs another local
+      account that can reach the lock path. Inferred, not verified: each v1 process runs under one account, in its own
+      container or on the owner's workstation. VERIFIED 2026-12-26 by the check of scripts/check_cve_blockers.py
+      on a copy of the lock: BLOCKED. v1 retires within weeks of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-144334
+    package: filelock (4.1.0 in the resolution)
+    fix_in: "4.3.0"
+    blocked_by: >-
+      filelock 4.3.0 requires Python>=3.11; this project pins requires-python ==3.10.* (Databricks serverless)
+    justification: >-
+      GHSA-fmp2-7mgr-gp5h: on Windows, a local account that can make drive-root directories can change the owner that
+      SoftFileLock records in a marker. After the death of the holder, the lock can stay unavailable. huggingface-hub
+      uses this lock class. The attack needs another local account that can reach the lock path. Inferred, not
+      verified: each v1 process runs under one account, in its own container or on the owner's workstation. VERIFIED
+      2026-12-26 by the check of scripts/check_cve_blockers.py on a copy of the lock: BLOCKED. v1 retires within weeks
+      of 2026-12-25 (owner decision O2).
+    review_trigger: "v1 moving to Python >=3.11 (which lets the fix resolve), or the v1 retirement"
+
+  - id: CVE-2026-137940
+    package: pillow (12.3.0 in the resolution)
+    fix_in: "NONE"
+    blocked_by: "no patched release exists; the advisory range is <= 13.0.0"
+    justification: >-
+      GHSA-rr9w-vmjp-9cg9: the integer divide and modulo operators of ImageMath do not guard INT32_MIN divided by -1,
+      so a crafted mode I image can crash the process. No *.py file of this repository uses ImageMath. pillow renders
+      first-party match visualisations (matplotlib/mplsoccer). v1 retires within weeks of 2026-12-25 (owner decision
+      O2).
+    review_trigger: "a pillow release above 13.0.0 that fixes GHSA-rr9w-vmjp-9cg9, or the v1 retirement"

@@ -17,26 +17,43 @@ audit dishonest:
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
 import subprocess
+from collections.abc import Sequence
+from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from scripts.audit_resolutions import (
+    OWNER_HOLDS,
     RESOLUTIONS,
     SPACE_REPOS,
+    AuditResult,
+    Finding,
+    HeldTarget,
     Outcome,
+    OwnerHold,
     _export_cmd,
     audit,
     bound_diagnostics,
     classify_audit,
+    held_block,
+    held_note,
+    hold_void_reasons,
     known_targets,
     label,
     main,
+    new_findings,
+    parse_suppressed_count,
+    require_complete_report,
+    requirements_sha256,
     strip_local_versions,
+    unknown_hold_targets,
 )
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -180,6 +197,75 @@ class TestAuditClassification:
         assert Outcome.FINDINGS == "FINDINGS"
 
 
+#: The line that pip-audit prints before its summary sentence when it runs with `--no-deps`.
+_NO_DEPS_WARNING = "WARNING:pip_audit._cli:--no-deps is supported\n"
+
+
+class TestFindingsAsData:
+    """The one-line detail names five packages. A hold compares each advisory with a recorded
+    baseline, so the result also carries each finding, each skipped dependency and the count of
+    suppressed advisories as data."""
+
+    def test_each_advisory_of_each_package_is_carried(self) -> None:
+        dependencies = [
+            {
+                "name": f"pkg{i}",
+                "version": "1.0",
+                "vulns": [{"id": f"CVE-2026-{i}", "aliases": [f"GHSA-{i}"]}],
+            }
+            for i in range(12)
+        ]
+        dependencies[0]["vulns"].append({"id": "PYSEC-2026-99"})  # an advisory with no `aliases` key
+        result = classify_audit(1, json.dumps({"dependencies": dependencies, "fixes": []}))
+        assert result.outcome is Outcome.FINDINGS
+        assert len(result.findings) == 13
+        assert result.findings[0] == Finding("pkg0", "1.0", "CVE-2026-0", ("GHSA-0",))
+        assert result.findings[1] == Finding("pkg0", "1.0", "PYSEC-2026-99", ())
+        assert result.findings[-1].package == "pkg11"
+        assert "and 7 more" in result.detail
+
+    def test_the_aliases_of_a_finding_are_sorted(self) -> None:
+        """pip-audit writes the aliases in the order of a set, which changes from run to run.
+
+        Read on 2026-12-26: two audits of one requirements file gave the two aliases of 17 findings
+        in the other order. A recorded baseline and the HELD block must not change with that order.
+        """
+
+        def findings(aliases: list[str]) -> tuple[Finding, ...]:
+            vuln = {"id": "PYSEC-2026-4177", "aliases": aliases}
+            dependency = {"name": "urllib3", "version": "2.7.0", "vulns": [vuln]}
+            return classify_audit(1, json.dumps({"dependencies": [dependency], "fixes": []})).findings
+
+        expected = (Finding("urllib3", "2.7.0", "PYSEC-2026-4177", ("CVE-2026-97689", "GHSA-vxq7-64xx-v4gw")),)
+        assert findings(["GHSA-vxq7-64xx-v4gw", "CVE-2026-97689"]) == expected
+        assert findings(["CVE-2026-97689", "GHSA-vxq7-64xx-v4gw"]) == expected
+
+    def test_a_clean_report_has_no_finding(self) -> None:
+        assert classify_audit(0, _CLEAN_REPORT).findings == ()
+
+    def test_a_skipped_dependency_is_carried(self) -> None:
+        report = json.dumps({"dependencies": [{"name": "torch", "skip_reason": "not on PyPI"}], "fixes": []})
+        assert classify_audit(0, report).skipped == ("torch",)
+
+    @pytest.mark.parametrize(
+        ("stderr", "count"),
+        [
+            (_NO_DEPS_WARNING + "Found 69 known vulnerabilities, ignored 88 in 10 packages", 88),
+            (_NO_DEPS_WARNING + "Found 1 known vulnerability, ignored 88 in 1 package", 88),
+            (_NO_DEPS_WARNING + "No known vulnerabilities found, 88 ignored", 88),
+            (_NO_DEPS_WARNING + "Found 69 known vulnerabilities in 10 packages", 0),
+            (_NO_DEPS_WARNING + "Found 1 known vulnerability in 1 package", 0),
+            (_NO_DEPS_WARNING + "No known vulnerabilities found", 0),
+            (_NO_DEPS_WARNING + "ERROR: everything is on fire", None),
+            (_NO_DEPS_WARNING, None),
+            ("", None),
+        ],
+    )
+    def test_the_summary_sentence_gives_the_suppressed_count(self, stderr: str, count: int | None) -> None:
+        assert parse_suppressed_count(stderr) == count
+        assert classify_audit(0, _CLEAN_REPORT, stderr).suppressed == count
+
+
 class TestDiagnosticsAreRetained:
     """The evidence must survive the subprocess boundary.
 
@@ -196,9 +282,15 @@ class TestDiagnosticsAreRetained:
         not an API (spec D2). The one stderr signal that must count — a dependency that could not
         be collected — already reaches us structurally, as a non-zero exit under --strict.
         """
-        noise = "ERROR: everything is on fire\nNo solution found when resolving dependencies"
-        for code, out in ((0, _CLEAN_REPORT), (1, _VULNERABLE_REPORT), (1, "not json"), (1, _CLEAN_REPORT)):
-            assert classify_audit(code, out, "").outcome is classify_audit(code, out, noise).outcome
+        noises = (
+            "ERROR: everything is on fire\nNo solution found when resolving dependencies",
+            # The suppressed count is read from these sentences. It is information only.
+            "Found 69 known vulnerabilities, ignored 88 in 10 packages",
+            "No known vulnerabilities found, 88 ignored",
+        )
+        for noise in noises:
+            for code, out in ((0, _CLEAN_REPORT), (1, _VULNERABLE_REPORT), (1, "not json"), (1, _CLEAN_REPORT)):
+                assert classify_audit(code, out, "").outcome is classify_audit(code, out, noise).outcome
 
     def test_stderr_is_carried_on_an_unknown(self) -> None:
         result = classify_audit(1, "boom", "Traceback (most recent call last):\n  FileNotFoundError")
@@ -360,3 +452,353 @@ class TestBoundDiagnostics:
     def test_the_boundary_case_keeps_everything(self) -> None:
         text = "\n".join(f"line{i}" for i in range(5))
         assert bound_diagnostics(text, head=3, tail=2) == text
+
+
+_REQUIREMENTS = "flask==3.1.1\n"
+_RECORDED = date(2026, 12, 25)
+_EXPIRES = date(2027, 3, 25)
+_DAY_BEFORE = date(2027, 3, 24)
+
+#: One advisory of a report: the package, its version, the advisory id and the aliases.
+_Row = tuple[str, str, str, list[str]]
+
+#: One advisory with one alias for each of twelve packages, then a second advisory of the first package.
+_TWELVE: tuple[_Row, ...] = (
+    *((f"pkg{i}", "1.0", f"CVE-2026-{i}", [f"GHSA-{i}"]) for i in range(12)),
+    ("pkg0", "1.0", "PYSEC-2026-99", []),
+)
+
+
+def _report(rows: Sequence[_Row]) -> str:
+    """A pip-audit JSON report of such rows: one dependency for each package and version, in row order."""
+    dependencies: dict[tuple[str, str], dict[str, Any]] = {}
+    for package, version, advisory, aliases in rows:
+        dependency = dependencies.setdefault((package, version), {"name": package, "version": version, "vulns": []})
+        dependency["vulns"].append({"id": advisory, "aliases": aliases})
+    return json.dumps({"dependencies": list(dependencies.values()), "fixes": []})
+
+
+def _findings(rows: Sequence[_Row]) -> tuple[Finding, ...]:
+    return tuple(Finding(package, version, advisory, tuple(aliases)) for package, version, advisory, aliases in rows)
+
+
+def _hold(baseline: Sequence[_Row] | None = None, *, sha256: str | None = None) -> OwnerHold:
+    """A hold of the requirements `_REQUIREMENTS`, with the baseline `_TWELVE` unless the caller gives another."""
+    return OwnerHold(
+        sha256=requirements_sha256(_REQUIREMENTS) if sha256 is None else sha256,
+        reason="the owner holds this Space",
+        reference="TODO.md D67",
+        recorded=_RECORDED,
+        expires=_EXPIRES,
+        baseline=_findings(_TWELVE if baseline is None else baseline),
+    )
+
+
+class TestOwnerHold:
+    """The owner can hold a deployed Space on its requirements for a limited time (ADR-075). The
+    findings of a held target are reported apart, and they do not fail the job. A hold is void
+    when the requirements change or on its expiry date, and it never covers a lock resolution or
+    a report that is not complete."""
+
+    def test_the_sha256_is_over_the_utf8_bytes_of_the_text(self) -> None:
+        assert requirements_sha256("é\n") == hashlib.sha256(b"\xc3\xa9\n").hexdigest()
+
+    def test_the_day_before_the_expiry_date_holds(self) -> None:
+        assert hold_void_reasons(_hold(), requirements=_REQUIREMENTS, today=_DAY_BEFORE) == ()
+
+    @pytest.mark.parametrize("today", [_EXPIRES, date(2027, 3, 29)])
+    def test_the_expiry_date_and_each_later_day_are_void(self, today: date) -> None:
+        reasons = hold_void_reasons(_hold(), requirements=_REQUIREMENTS, today=today)
+        assert reasons == ("the hold expired on 2027-03-25",)
+
+    def test_other_requirements_are_void(self) -> None:
+        other = "flask==3.1.3\n"
+        reasons = hold_void_reasons(_hold(), requirements=other, today=_RECORDED)
+        assert len(reasons) == 1
+        assert reasons[0].startswith("the deployed requirements.txt changed (sha256 ")
+        assert reasons[0] == (
+            f"the deployed requirements.txt changed (sha256 {requirements_sha256(other)}, "
+            f"the hold records {requirements_sha256(_REQUIREMENTS)})"
+        )
+
+    def test_both_broken_conditions_give_both_reasons(self) -> None:
+        reasons = hold_void_reasons(_hold(), requirements="flask==3.1.3\n", today=_EXPIRES)
+        assert len(reasons) == 2
+        assert reasons[0].startswith("the deployed requirements.txt changed (sha256 ")
+        assert reasons[1] == "the hold expired on 2027-03-25"
+
+    def test_a_finding_outside_the_baseline_is_new(self) -> None:
+        baseline = _findings(_TWELVE)
+        extra = Finding("pkg3", "1.0", "CVE-2026-500", ("GHSA-500",))
+        assert new_findings([*baseline, extra], baseline) == (extra,)
+
+    def test_an_alias_in_the_baseline_is_not_new(self) -> None:
+        renamed = Finding("pkg3", "1.0", "PYSEC-2026-7", ("CVE-2026-3", "GHSA-3"))
+        assert new_findings([renamed], _findings(_TWELVE)) == ()
+
+    def test_the_same_id_on_another_version_is_new(self) -> None:
+        moved = Finding("pkg3", "1.1", "CVE-2026-3", ("GHSA-3",))
+        assert new_findings([moved], _findings(_TWELVE)) == (moved,)
+
+    def test_a_skipped_dependency_makes_the_report_incomplete(self) -> None:
+        result = require_complete_report(AuditResult(Outcome.FINDINGS, "x", "evidence", skipped=("torch",)))
+        assert result.outcome is Outcome.UNKNOWN
+        assert "torch" in result.detail
+        assert result.diagnostics == "evidence"
+        complete = AuditResult(Outcome.FINDINGS, "x", "evidence")
+        assert require_complete_report(complete) is complete
+
+    def test_a_lock_resolution_cannot_be_held(self) -> None:
+        assert unknown_hold_targets({"space-production": _hold()}) == []
+        for name in (label(r) for r in RESOLUTIONS):
+            assert unknown_hold_targets({name: _hold()}) == [name]
+
+    def test_each_key_of_the_real_registry_is_a_space_target(self) -> None:
+        assert unknown_hold_targets(OWNER_HOLDS) == []
+
+    def test_the_real_registry_holds_the_production_space_only(self) -> None:
+        """Each change of a hold is a change of this test too, so a diff shows it (ADR-075). No clock is read."""
+        assert set(OWNER_HOLDS) == {"space-production"}
+        hold = OWNER_HOLDS["space-production"]
+        assert re.fullmatch(r"[0-9a-f]{64}", hold.sha256)
+        assert hold.reference == "TODO.md D67"
+        assert hold.reason.strip()
+        assert hold.recorded < hold.expires == date(2027, 3, 25)
+        assert hold.baseline
+
+    def test_the_block_lists_each_package_version_and_id(self) -> None:
+        stderr = "Found 13 known vulnerabilities, ignored 88 in 12 packages"
+        held = HeldTarget("space-production", _hold(_TWELVE[:-1]), classify_audit(1, _report(_TWELVE), stderr))
+        block = held_block(held)
+        lines = block.splitlines()
+        assert lines[0] == "  HELD space-production: 1 new finding(s); 13 finding(s) in 12 package(s)"
+        assert lines[1:5] == [
+            "    reason: the owner holds this Space",
+            "    reference: TODO.md D67",
+            "    recorded: 2026-12-25; the hold ends on 2027-03-25",
+            "    suppressed: 88",
+        ]
+        for package, version, advisory, _ in _TWELVE:
+            assert f"{package} {version} {advisory}" in block
+        assert block.count("NEW ") == 1
+        assert "        pkg0 1.0 CVE-2026-0 (aliases: GHSA-0)" in lines
+        assert "    NEW pkg0 1.0 PYSEC-2026-99" in lines
+        assert len(lines) == 5 + 13
+        not_reported = HeldTarget("space-production", _hold(), classify_audit(1, _report(_TWELVE)))
+        assert held_block(not_reported).splitlines()[4] == "    suppressed: not reported"
+
+    def test_the_note_names_each_held_target_with_its_counts(self) -> None:
+        stderr = "Found 13 known vulnerabilities, ignored 88 in 12 packages"
+        held = HeldTarget("space-production", _hold(_TWELVE[:-1]), classify_audit(1, _report(_TWELVE), stderr))
+        assert held_note([held]) == "HELD, not counted as clean: space-production (13 finding(s), 1 new)"
+        assert held_note([]) == ""
+
+
+_MODULE = "scripts.audit_resolutions"
+_NOTE = "HELD, not counted as clean: space-production (13 finding(s), 0 new)"
+_VOID_ROW = "  VOID     space-production: the hold expired on 2027-03-25"
+
+
+def _with_a_skipped_dependency(report: str) -> str:
+    """`report` with one more dependency, which pip-audit skipped."""
+    data = json.loads(report)
+    data["dependencies"].append({"name": "torch", "skip_reason": "not on PyPI"})
+    return json.dumps(data)
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    stdout: str,
+    stderr: str = "",
+    returncode: int = 1,
+    hold: OwnerHold | None = None,
+    today: date = _RECORDED,
+) -> tuple[int, str]:
+    """The exit code and the captured stderr of `main` for the held target `space-production`.
+
+    The fetch gives `_REQUIREMENTS`, and the audit gives the result of the given pip-audit output.
+    """
+    monkeypatch.setattr(f"{_MODULE}.fetch_space_requirements", lambda repo_id: _REQUIREMENTS)
+    monkeypatch.setattr(f"{_MODULE}.audit", lambda path: classify_audit(returncode, stdout, stderr))
+    code = main(["--only", "space-production"], holds={"space-production": hold or _hold()}, today=today)
+    return code, capsys.readouterr().err
+
+
+class TestHeldTargetInMain:
+    """`main` reports a held Space target apart and does not fail the job for its findings.
+
+    Each test passes its own registry and its own date. None compares the real hold with the real
+    clock: a test that did would fail on the expiry date of the hold with no change of the code.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_step_summary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    def test_a_held_target_lists_each_finding_and_stays_green(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_report(_TWELVE))
+        assert code == 0
+        for package, version, advisory, _ in _TWELVE:
+            assert f"{package} {version} {advisory}" in err
+        assert "  HELD space-production: 0 new finding(s); 13 finding(s) in 12 package(s)" in err.splitlines()
+        assert err.splitlines()[-1] == (
+            "OK: 0 target(s) clean against the shared ignore list (0 lock resolution(s), 0 deployed Space(s)). " + _NOTE
+        )
+
+    def test_a_held_target_with_no_finding_is_listed(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_CLEAN_REPORT, returncode=0)
+        assert code == 0
+        assert "  HELD space-production: 0 new finding(s); 0 finding(s) in 0 package(s)" in err.splitlines()
+        assert err.splitlines()[-1].startswith("OK: 0 target(s) clean")
+
+    def test_a_new_finding_is_marked_and_stays_green(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_report(_TWELVE), hold=_hold(_TWELVE[:-1]))
+        assert code == 0
+        assert "    NEW pkg0 1.0 PYSEC-2026-99" in err.splitlines()
+        assert err.rstrip("\n").endswith("space-production (13 finding(s), 1 new)")
+
+    @pytest.mark.parametrize(
+        ("stderr", "line"),
+        [
+            ("Found 13 known vulnerabilities, ignored 88 in 12 packages", "    suppressed: 88"),
+            ("Found 1 known vulnerability, ignored 88 in 1 package", "    suppressed: 88"),
+            ("No known vulnerabilities found, 88 ignored", "    suppressed: 88"),
+            ("Found 13 known vulnerabilities in 12 packages", "    suppressed: 0"),
+            ("", "    suppressed: not reported"),
+        ],
+    )
+    def test_the_suppressed_number_never_changes_the_exit(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stderr: str, line: str
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_report(_TWELVE), stderr=stderr)
+        assert code == 0
+        assert line in err.splitlines()
+
+    def test_the_hold_ends_on_its_expiry_date(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_report(_TWELVE), today=_DAY_BEFORE)
+        assert code == 0
+        assert "VOID" not in err
+        code, err = _run(monkeypatch, capsys, stdout=_report(_TWELVE), today=_EXPIRES)
+        assert code == 1
+        assert _VOID_ROW in err.splitlines()
+        assert "HELD space-production" not in err
+
+    def test_a_void_hold_with_a_clean_audit_fails_too(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_CLEAN_REPORT, returncode=0, today=_EXPIRES)
+        assert code == 1
+        assert _VOID_ROW in err.splitlines()
+        assert "Remove its record from OWNER_HOLDS" in err
+        assert "HELD space-production" not in err
+
+    @pytest.mark.parametrize(("stdout", "returncode"), [(_report(_TWELVE), 1), (_CLEAN_REPORT, 0)])
+    def test_changed_requirements_fail_whatever_the_audit_found(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stdout: str, returncode: int
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=stdout, returncode=returncode, hold=_hold(sha256="0" * 64))
+        assert code == 1
+        assert "  VOID     space-production: the deployed requirements.txt changed" in err
+        assert "Remove its record from OWNER_HOLDS" in err
+        assert "FAIL: 1 target(s) not clean:" in err.splitlines()
+        assert "HELD space-production" not in err
+
+    @pytest.mark.parametrize(("stdout", "returncode"), [(_report(_TWELVE[:1]), 1), (_CLEAN_REPORT, 0)])
+    def test_a_skipped_dependency_fails_the_job(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stdout: str, returncode: int
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout=_with_a_skipped_dependency(stdout), returncode=returncode)
+        assert code == 1
+        assert "  UNKNOWN  space-production: the report skipped 1 dependency(ies): torch" in err.splitlines()
+        assert "HELD space-production" not in err
+
+    def test_an_unknown_outcome_fails_the_job(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, err = _run(monkeypatch, capsys, stdout="not json")
+        assert code == 1
+        assert "  UNKNOWN  space-production:" in err
+        assert "HELD space-production" not in err
+
+    def test_a_failed_fetch_fails_the_job(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def _no_fetch(repo_id: str) -> str:
+            raise OSError("no network")
+
+        monkeypatch.setattr(f"{_MODULE}.fetch_space_requirements", _no_fetch)
+        code = main(["--only", "space-production"], holds={"space-production": _hold()}, today=_RECORDED)
+        err = capsys.readouterr().err
+        assert code == 1
+        assert "  UNKNOWN  space-production: could not fetch requirements.txt" in err
+        assert "HELD space-production" not in err
+
+    def test_a_hold_on_a_lock_resolution_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        calls: list[str | None] = []
+
+        def _audit_resolution(extra: str | None, *, tmp_dir: Path) -> tuple[AuditResult, list[str]]:
+            calls.append(extra)
+            return classify_audit(0, _CLEAN_REPORT), []
+
+        monkeypatch.setattr(f"{_MODULE}.audit_resolution", _audit_resolution)
+        code = main(["--only", "base"], holds={"base": _hold()}, today=_RECORDED)
+        assert code == 1
+        assert calls == []
+        assert "an owner hold can cover a deployed Space only: base" in capsys.readouterr().err
+
+    def test_a_finding_elsewhere_still_fails_the_job(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        staging = [(0, _CLEAN_REPORT)]
+
+        def _audit(path: Path) -> AuditResult:
+            if "space-production" in path.name:
+                return classify_audit(1, _report(_TWELVE))
+            return classify_audit(*staging[0])
+
+        monkeypatch.setattr(
+            f"{_MODULE}.audit_resolution", lambda extra, *, tmp_dir: (classify_audit(0, _CLEAN_REPORT), [])
+        )
+        monkeypatch.setattr(f"{_MODULE}.fetch_space_requirements", lambda repo_id: _REQUIREMENTS)
+        monkeypatch.setattr(f"{_MODULE}.audit", _audit)
+        holds = {"space-production": _hold()}
+
+        assert main([], holds=holds, today=_RECORDED) == 0
+        assert capsys.readouterr().err.splitlines()[-1] == (
+            "OK: 5 target(s) clean against the shared ignore list (4 lock resolution(s), 1 deployed Space(s)). " + _NOTE
+        )
+
+        staging[0] = (1, _VULNERABLE_REPORT)
+        assert main([], holds=holds, today=_RECORDED) == 1
+        err = capsys.readouterr().err
+        assert "FAIL: 1 target(s) not clean:" in err.splitlines()
+        assert "  FINDINGS space-staging: " in err
+        assert err.splitlines()[-1] == _NOTE
+
+    def test_the_step_summary_holds_the_uncut_block_and_the_final_line(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    ) -> None:
+        summary = tmp_path / "summary.md"
+        summary.write_text("# an earlier step\n", encoding="utf-8")
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+        code, _ = _run(monkeypatch, capsys, stdout=_report(_TWELVE))
+        assert code == 0
+        text = summary.read_text(encoding="utf-8")
+        assert text.startswith("# an earlier step\n")
+        for package, version, advisory, _ in _TWELVE:
+            assert f"{package} {version} {advisory}" in text
+        assert "OK: 0 target(s) clean" in text
+        assert _NOTE in text
+        assert text.count("```") == 2

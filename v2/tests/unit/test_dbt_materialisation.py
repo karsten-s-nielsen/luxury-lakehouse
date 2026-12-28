@@ -10,11 +10,13 @@ import json
 import re
 import shutil
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
+import duckdb
 import pytest
+from encryptedkit import DIMENSIONS, EncryptedLake, encrypted_lake, entity_record, seed_entity_records
 from lakekit import LakeKit
 
 from lakehouse.catalog.working import WorkingCatalog
@@ -24,6 +26,7 @@ from lakehouse.ids.native import idsse_native_team_id
 from lakehouse.resolve.decisions import DecisionStore, MustLink
 from lakehouse.resolve.links import run_resolution
 from lakehouse.resolve.model import RecordRef
+from lakehouse.resolve.tables import insert
 from lakehouse.runs.dbt import (
     DbtResult,
     parse_manifest,
@@ -42,6 +45,17 @@ DIMS = {
     "dim_competitions": ("competition_key", "native_competition_id", "canonical_competition_key"),
     "dim_seasons": ("season_key", "native_season_id", "canonical_season_key"),
     "dim_matches": ("match_key", "native_match_id", "canonical_match_key"),
+}
+# One planted fault for a view and one for a table: the old and the new text of each model. A staging model has no
+# contract, so the bind error of the view comes when dbt creates it. The contract check of `dim_teams` runs no row,
+# so it passes, and the conversion error comes when dbt creates the table. The old text of the view starts at
+# `select`, because `canonical_match_key,` alone is in the file two times.
+_BROKEN: Final = {
+    "staging/compute/stg__spadl_actions.sql": (
+        "select\n    canonical_match_key,",
+        "select\n    no_such_column as canonical_match_key,",
+    ),
+    "gold/dim_teams.sql": ("r.name as team_name,", "cast(cast(r.name as bigint) as varchar) as team_name,"),
 }
 
 
@@ -287,3 +301,110 @@ def test_fct_tracking_ball_reads_timestamp_us_as_seconds(kit: LakeKit, working: 
     assert run_dbt(working, run_id="run-dbt", caps=CAPS).success
     rows = conn.execute("SELECT period, frame, time_seconds FROM lake.main.fct_tracking_ball").fetchall()
     assert rows == [(1, 100, 2730.5)]  # 2_730_500_000 us == 2730.5 s
+
+
+def _broken_project(folder: Path) -> Path:
+    """A copy of the dbt project in `folder`, with each fault of `_BROKEN` planted."""
+    copy = folder / "project"
+    shutil.copytree(project_dir(), copy, ignore=shutil.ignore_patterns("target", "logs"))
+    for model, (old, new) in _BROKEN.items():
+        path = copy / "models" / model
+        text = path.read_text(encoding="utf-8")
+        assert text.count(old) == 1, f"{model} holds the text to replace {text.count(old)} times"
+        path.write_text(text.replace(old, new), encoding="utf-8")
+    return copy
+
+
+def _seed_spadl_actions(conn: duckdb.DuckDBPyConnection) -> None:
+    """Three synthetic actions, with the 15 columns that `stg__spadl_actions` reads."""
+    conn.execute(
+        "CREATE TABLE lake.main.spadl_actions (canonical_match_key BIGINT, period_id BIGINT, action_id BIGINT, "
+        "original_event_id VARCHAR, canonical_player_key BIGINT, canonical_team_key BIGINT, time_seconds DOUBLE, "
+        "start_x DOUBLE, start_y DOUBLE, end_x DOUBLE, end_y DOUBLE, type_id BIGINT, result_id BIGINT, "
+        "bodypart_id BIGINT, cross_native BOOLEAN)"
+    )
+    conn.execute(
+        "INSERT INTO lake.main.spadl_actions VALUES "
+        "(4001, 1, 0, 'e-0', 3001, 2001, 1.5, 10.0, 20.0, 30.0, 40.0, 0, 1, 0, false), "
+        "(4001, 1, 1, 'e-1', 3002, 2001, 4.0, 30.0, 40.0, 52.5, 34.0, 1, 1, 0, true), "
+        "(4001, 2, 2, 'e-2', 3003, 2002, 2700.5, 52.5, 34.0, 100.0, 30.0, 11, 0, 1, false)"
+    )
+
+
+def test_a_failed_rebuild_keeps_the_old_view_and_the_old_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that fails when dbt creates its relation leaves the relation of the build before it: dbt-duckdb
+    replaces a view and a table at the end of a create that succeeded, and never before it."""
+    broken = {"stg__spadl_actions": ("staging/compute", "Binder Error"), "dim_teams": ("gold", "Conversion Error")}
+    with encrypted_lake(tmp_path, monkeypatch) as lake:
+        seed_entity_records(lake)
+        _seed_spadl_actions(lake.cat.conn)
+        first = lake.build()
+        assert first.success, first.failed()
+        old_rows = {model: lake.rows(model) for model in broken}
+        insert(lake.cat.conn, "ops_entity_records", [entity_record("team", 13)])
+        shutil.rmtree(lake.run_sql)  # the SQL files of the first build must not stand for those of the second
+        second = lake.build(project=_broken_project(tmp_path))
+        nodes = {node.unique_id: node for node in second.results}
+        for model, (folder, error) in broken.items():
+            node = nodes[f"model.lakehouse.{model}"]
+            assert node.status == "error" and error in (node.message or ""), (model, node.status, node.message)
+            sent = lake.run_sql / "lakehouse" / "models" / folder / f"{model}.sql"
+            assert sent.is_file() and "create " in sent.read_text(encoding="utf-8"), (
+                f"{model} failed at its contract check, not when dbt created the relation"
+            )
+        assert not second.success
+        assert {node.unique_id for node in second.failed()} == {f"model.lakehouse.{model}" for model in broken}
+        dim_teams_tests = [uid for uid in nodes if uid[:5] == "test." and "_dim_teams_" in uid]
+        assert len(dim_teams_tests) == 5, dim_teams_tests
+        for uid in ("model.lakehouse.fct_actions", *dim_teams_tests):
+            assert nodes[uid].status == "skipped", (uid, nodes[uid].status)
+        assert {model: lake.rows(model) for model in broken} == old_rows
+        assert {model: len(rows) for model, rows in old_rows.items()} == {"stg__spadl_actions": 3, "dim_teams": 12}
+
+
+def _old_pattern(lake: EncryptedLake) -> None:
+    """Each dimension table as dbt-duckdb 1.11.1 left it: created under a temporary name, then renamed. DuckLake keeps
+    the folder of the first name, so the data files of such a table are in `<table>__dbt_tmp/`."""
+    for table, entity in DIMENSIONS.items():
+        lake.cat.conn.execute(
+            f"CREATE TABLE lake.main.{table}__dbt_tmp AS "  # noqa: S608 - constant names of the test
+            f"SELECT * FROM lake.main.ops_entity_records WHERE entity = '{entity}'"
+        )
+        lake.cat.conn.execute(f"ALTER TABLE lake.main.{table}__dbt_tmp RENAME TO {table}")
+
+
+def test_a_build_and_a_cleanup_over_tables_of_the_old_pattern(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The live lake holds dimension tables that dbt-duckdb 1.11.1 made. A build of today replaces them, and the
+    cleanup after it removes only the replaced files."""
+    with encrypted_lake(tmp_path, monkeypatch) as lake:
+        seed_entity_records(lake)
+        _old_pattern(lake)
+        old_files = {table: lake.files(table) for table in DIMENSIONS}
+        for table in DIMENSIONS:
+            assert len(lake.rows(table)) == 12, table
+            assert old_files[table], f"{table} has no data file"
+            assert all(f"/{table}__dbt_tmp/" in key.path for key in old_files[table]), (table, old_files[table])
+        lake.cat.commit("run_end")
+
+        result = lake.build()
+        assert result.success, result.failed()
+        lake.cat.commit("run_end")
+        built_files = {table: lake.files(table) for table in DIMENSIONS}
+        for table in DIMENSIONS:
+            assert built_files[table], f"{table} has inline rows and no data file"
+            assert not built_files[table] & old_files[table], f"{table} still reads a file of the old table"
+        built_rows = {table: lake.rows(table) for table in DIMENSIONS}
+
+        report = lake.cleanup(now=datetime.now(UTC) + timedelta(days=10))  # past snapshot_days (8)
+        lake.cat.commit("run_end")
+        assert report.expired_snapshots > 0
+        assert report.pruned_versions != []
+        scheduled = lake.scheduled()
+        for table in DIMENSIONS:
+            for key in old_files[table]:
+                assert not lake.storage.exists(key.root, key.path) or key in scheduled, f"{key} was kept"
+
+        for table in DIMENSIONS:
+            assert lake.files(table) == built_files[table], table
+            assert all(lake.storage.exists(key.root, key.path) for key in built_files[table]), table
+            assert lake.rows(table) == built_rows[table], table

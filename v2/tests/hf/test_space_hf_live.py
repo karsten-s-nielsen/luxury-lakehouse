@@ -277,7 +277,7 @@ def test_schedule_controls_the_throwaway_job(space: HfStorage) -> None:
         assert caught.value.status == 409, f"expected HTTP 409, got {caught.value.status}"
     finally:
         try:
-            api.cancel_job(job_id=run_id)  # HfApi 2.3.0
+            api.cancel_job(job_id=run_id)  # HfApi 2.8.0
         except Exception as exc:  # noqa: BLE001 - cleanup only; reported (never silent), the 10-min run self-ends
             print(f"warning: could not cancel the triggered run {run_id}: {type(exc).__name__}: {exc}", flush=True)
         schedule.suspend()  # leave the throwaway job suspended, as the owner created it

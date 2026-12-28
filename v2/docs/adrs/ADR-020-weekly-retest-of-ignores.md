@@ -4,6 +4,8 @@
 
 Accepted (2026-11-30). The repository-level spec `docs/superpowers/specs/2026-11-30-dependabot-resolution-design.md`
 (D8; the owner's decisions O2 and O7) and its plan, both A/B-reviewed and owner-approved.
+Amended 2026-12-25 (see the end): the probe also re-tests a version cap, and the weekly job reports the age of the
+skip-key libraries.
 
 ## Context
 
@@ -54,3 +56,54 @@ Accepted (2026-11-30). The repository-level spec `docs/superpowers/specs/2026-11
   noise, and the alert does not say when the cap moves.
 - **Probe in place, as v1 does** (edit the files, then restore them from git). A failed restore would leave a changed
   lock in the checkout; a temporary copy cannot.
+
+## Amendment (2026-12-25, Dependabot resolution cycle)
+
+Spec `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md` of the repository root (D2 item 8 and D3;
+owner decisions P5 and P6 of 2026-12-25). This amendment extends items 1, 2, 4 and 5.
+
+**A version cap is a hold too.** A cap is a package whose newer versions another dependency refuses. No advisory
+names a capped release, so no ignore entry exists for it. Without a re-test, nothing would report the end of the
+cap.
+
+**The caps file.** `dependency-caps.toml` has one record for each cap, with four facts: the package, the first
+capped version, the requirement that caps it, and the event that ends it. It has two records.
+
+- rapidfuzz 4.0.0: metricflow requires `rapidfuzz<4.0,>=3.0`, and dbt-core requires metricflow. rapidfuzz is a
+  direct dependency, so the `/v2` entry of `.github/dependabot.yml` has an `ignore` item for its major updates only.
+- pandas 3.0.0: taipy-gui requires `pandas<3`. pandas is a transitive skip-key library (ADR-017), so it has no
+  `ignore` item. Its record serves the age table below.
+
+**The probe reads the file (item 1).** It reads it through `scripts/dependency_caps.py`, the one reader, as
+`scripts/held_versions.py` does. The run fails when the file is absent, cannot be parsed or has no record. The
+commit that ends the last cap changes that rule.
+
+**The floor of a cap (item 1).** For a direct dependency, the probe replaces the exact pin of the package by the
+floor in its temporary copy, because a floor beside an exact pin can never resolve. It must replace exactly one pin
+line. For none or more than one, the result is `UNKNOWN`. For a transitive package, it adds the floor as a
+constraint, as it does for an advisory. Each other direct pin stays exact. So a cap that only a newer dbt-core lifts
+shows in the first week after v2 takes that dbt-core.
+
+**The outcomes of a cap (item 2).** Only `BLOCKED` passes: the cap still binds. `MOVED` and `COLLATERAL` fail the
+job, because the capped version resolves now and the cap ended. The person then removes the record and, for a direct
+dependency, its `ignore` item. A package that left the lock gives `UNKNOWN`, because that result proves nothing for
+a cap. `UNKNOWN` fails the job, as it does for an advisory.
+
+**The guard.** `tests/unit/test_dependabot_policy.py` has two assertions on the caps. The major-only `ignore` items
+of `/v2` equal the direct dependencies of the caps file (`test_the_major_only_items_equal_the_direct_caps`). The
+planning step of the probe, on the real `pyproject.toml` and the real caps file, plans exactly the recorded caps and
+replaces the real rapidfuzz pin (`test_the_probe_plans_each_recorded_cap_on_the_real_project`).
+
+**The age of the skip-key libraries (items 4 and 5).** `scripts/held_versions.py` runs in a step of its own in
+`check-v2-blockers`. It writes two tables to the step summary: one row for each skip-key library, and one row for
+each record of the caps file. It fails in four cases: a library is more than 180 days behind; PyPI cannot be read; a
+held version is not in the release list or is yanked; a capped version is not a release of its package. ADR-017
+gives the rule for the numbers. The script and `scripts/dependency_caps.py` import the standard library only, and
+the import test of item 4 covers both.
+
+**The two steps (item 5).** GitHub skips a later step after a failed one by default. The later of the two steps has
+the condition `if: ${{ !cancelled() }}`. So each of the two runs whatever the result of the other, and the job fails
+when one of them fails. `tests/unit/test_cve_blockers_workflow.py` asserts the condition.
+
+**Rejected: no `ignore` item for the rapidfuzz major.** The Dependabot job of that update then fails each week while
+the cap binds, and a job that always fails is noise.

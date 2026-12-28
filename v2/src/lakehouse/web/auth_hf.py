@@ -23,6 +23,11 @@ __all__ = ["CSRF_EXEMPT", "REQUIRED_VARS", "HfLogin", "allowed_users", "hf_bluep
 
 REQUIRED_VARS: Final = ("OAUTH_CLIENT_ID", "OAUTH_CLIENT_SECRET", "OPENID_PROVIDER_URL", "OAUTH_SCOPES")
 _PROVIDER = "huggingface"
+# The (connect, read) timeouts of each request of the sign-in: the discovery, the token exchange and the key set.
+# authlib reads the client keyword `default_timeout` and gives it to each request that has no timeout of its own;
+# a client keyword `timeout` has no effect. The values equal `TIMEOUTS` of `lakehouse.net.http`, which an import
+# contract keeps out of `lakehouse.web`.
+_HTTP_TIMEOUTS: Final = (10, 30)
 HfLogin = Callable[[], str]
 
 
@@ -54,7 +59,7 @@ def _register(app: Flask, env: Mapping[str, str]) -> OAuth:
         client_id=env["OAUTH_CLIENT_ID"],
         client_secret=env["OAUTH_CLIENT_SECRET"],
         server_metadata_url=f"{env['OPENID_PROVIDER_URL'].rstrip('/')}/.well-known/openid-configuration",
-        client_kwargs={"scope": env["OAUTH_SCOPES"]},
+        client_kwargs={"scope": env["OAUTH_SCOPES"], "default_timeout": _HTTP_TIMEOUTS},
     )
     return oauth
 
