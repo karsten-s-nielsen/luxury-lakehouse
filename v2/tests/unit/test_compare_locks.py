@@ -14,7 +14,8 @@ import math
 import os
 import platform
 import sys
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from importlib import metadata
 from pathlib import Path
@@ -35,9 +36,18 @@ from lakehouse.catalog.publish import CurrentPointer, read_current
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.compute import input_key
-from lakehouse.compute.input_key import TRACKING_LIBRARIES, combine_key, match_record_keys, static_part
+from lakehouse.compute.input_key import (
+    TRACKING_DISCOVERY_SQL,
+    TRACKING_LIBRARIES,
+    combine_key,
+    match_record_keys,
+    spadl_discovery_sql,
+    static_part,
+)
 from lakehouse.compute.registry import REGISTERED_COMPUTE_STEPS
-from lakehouse.config.model import load_defaults
+from lakehouse.compute.spadl_actions import SpadlStep
+from lakehouse.config.model import ResourceCaps, load_defaults
+from lakehouse.config.store import ConfigStore
 from lakehouse.credentials import CREDENTIALS_FILE_ENV
 from lakehouse.logging import remove_secret_masking
 from lakehouse.resolve.decisions import CannotLink, DecisionSet, DecisionStore, MustLink
@@ -1410,6 +1420,119 @@ def test_backlog_refuses_while_a_failure_record_waits(kit: LakeKit, tmp_path: Pa
     code, text = _run("backlog", "--out", str(file), env=_env(kit))
     assert code == 0, text
     assert SCRIPT.read_document(file)["sections"] == {"backlog": {}}
+
+
+# The caps of a discovery query (spec D13). A discovery query of a compute step runs with the caps of a run of the
+# lake, and each other read keeps the one thread of the tool.
+Seen = list[tuple[str, int, str]]  # a statement, and the thread count and the memory limit before it
+
+
+def _settings(conn: duckdb.DuckDBPyConnection) -> tuple[int, str]:
+    """The thread count and the memory limit of a session, as DuckDB gives them."""
+    row = conn.execute("SELECT current_setting('threads'), current_setting('memory_limit')").fetchone()
+    assert row is not None
+    return int(row[0]), str(row[1])
+
+
+def _limit(text: str) -> str:
+    """What DuckDB gives for the memory limit `text`: 3GB reads as 2.7 GiB."""
+    conn = duckdb.connect(config={"memory_limit": text})
+    try:
+        return _settings(conn)[1]
+    finally:
+        conn.close()
+
+
+class _Recorder:
+    """A session that records each statement with the settings before it. Each other attribute is the attribute of
+    the connection."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection, seen: Seen) -> None:
+        self._conn = conn
+        self._seen = seen
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        self._seen.append((sql, *_settings(self._conn)))
+        return self._conn.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _discovery_queries() -> frozenset[str]:
+    """Each discovery query of a registered compute step, and the query of the tracking matches."""
+    spadl = {spadl_discovery_sql(step.events_table) for step in REGISTERED_COMPUTE_STEPS if isinstance(step, SpadlStep)}
+    return frozenset(spadl | set(SCRIPT._DISCOVERY.values()) | {TRACKING_DISCOVERY_SQL})
+
+
+def _recorded(monkeypatch: pytest.MonkeyPatch, *argv: str, env: dict[str, str]) -> tuple[int, str, Seen]:
+    """A lake subcommand whose session records each statement. The last record is a statement after the command's
+    own reads, so it holds the settings at the end of the session."""
+    seen: Seen = []
+
+    class _RecordingReader(CatalogReader):
+        @contextmanager
+        def session(self) -> Generator[Any, None, None]:
+            with super().session() as conn:
+                recorder = _Recorder(conn, seen)
+                yield recorder
+                recorder.execute("SELECT 'end of the session'")
+
+    monkeypatch.setattr(SCRIPT, "CatalogReader", _RecordingReader)
+    code, text = _run(*argv, env=env)
+    return code, text, seen
+
+
+@pytest.fixture
+def saved_caps(lake: LakeKit) -> Iterator[ResourceCaps]:
+    """For one test, the saved config of the fixture lake has caps that are not the default caps. The first config
+    is saved again after the test, so each other test of the module reads the default caps."""
+    store = ConfigStore(lake.storage)
+    first, version = store.load()
+    caps = ResourceCaps(threads=3, memory_limit="2GB")
+    store.save(first.model_copy(update={"caps": caps}), expected_version=version, operator="test")
+    try:
+        yield caps
+    finally:
+        store.save(first, expected_version=version + 1, operator="test")
+
+
+@pytest.mark.parametrize("command", ["backlog", "state"])
+def test_a_command_runs_each_discovery_query_with_the_caps_of_the_saved_config(
+    command: str, lake: LakeKit, saved_caps: ResourceCaps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, text, seen = _recorded(monkeypatch, command, "--out", str(tmp_path / "out.json"), env=_env(lake))
+    assert code == 0, text
+    queries = _discovery_queries()
+    assert TRACKING_DISCOVERY_SQL in {sql for sql, _, _ in seen}  # the test cannot pass on nothing
+    expected = (saved_caps.threads, _limit(saved_caps.memory_limit))
+    assert {(threads, limit) for sql, threads, limit in seen if sql in queries} == {expected}
+    others = {threads for sql, threads, _ in seen if sql not in queries and not sql.startswith("SET ")}
+    assert others == {1}  # each content read, and each other read
+    assert seen[-1] == ("SELECT 'end of the session'", 1, _limit("3GB"))
+
+
+def test_one_discovery_read_has_the_given_caps_and_leaves_the_caps_of_the_tool() -> None:
+    conn = duckdb.connect(config={"threads": 1, "memory_limit": "3GB"})
+    seen: Seen = []
+    caps = ResourceCaps(threads=3, memory_limit="4GB")
+    assert SCRIPT.discovered(_Recorder(conn, seen), "SELECT 42", caps) == [(42,)]
+    assert [(threads, limit) for sql, threads, limit in seen if sql == "SELECT 42"] == [(3, _limit("4GB"))]
+    assert _settings(conn) == (1, _limit("3GB"))
+    with pytest.raises(duckdb.Error):
+        SCRIPT.discovered(conn, "SELECT * FROM no_such_table", caps)
+    assert _settings(conn) == (1, _limit("3GB"))  # also after a query that fails
+    conn.execute("SET threads = 2")
+    assert SCRIPT.discovered(conn, "SELECT 42", None) == [(42,)]
+    assert _settings(conn)[0] == 2  # `None` leaves a session that is not the tool's as it is
+
+
+def test_the_caps_of_a_run_are_those_of_the_saved_config(kit: LakeKit) -> None:
+    assert SCRIPT.run_caps(kit.storage) == ResourceCaps()  # no saved config: the default caps
+    caps = ResourceCaps(threads=3, memory_limit="2GB")
+    draft = load_defaults("laptop").model_copy(update={"caps": caps})
+    ConfigStore(kit.storage).save(draft, expected_version=0, operator="test")
+    assert SCRIPT.run_caps(kit.storage) == caps
 
 
 @pytest.mark.parametrize(

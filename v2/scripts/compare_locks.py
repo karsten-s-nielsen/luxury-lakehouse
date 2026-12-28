@@ -52,7 +52,8 @@ accepts exit 1 must also read the result lines: a traceback has none.
 
 A subcommand that reads a lake opens it as a `lakehouse` command does: it loads the credentials file, masks the
 secret values in the output of the process, and reads one published version with one read-only session and one
-DuckDB thread. A version that changes during the read is a refusal.
+DuckDB thread. A discovery query of a compute step is the one exception: it runs with the DuckDB thread count and
+the memory limit of a run of that lake. A version that changes during the read is a refusal.
 
 The tool writes to no lake. Each output file has the mode of the owner only (0600), because a document can hold
 record ids, match keys and scores of private matches. On Windows the tool sets no file mode.
@@ -100,6 +101,7 @@ from lakehouse.compute.reads import InputRead
 from lakehouse.compute.registry import REGISTERED_COMPUTE_STEPS, STEP_OUTPUTS
 from lakehouse.compute.spadl_actions import SpadlStep
 from lakehouse.config.model import ResourceCaps
+from lakehouse.config.store import ConfigStore
 from lakehouse.errors import LakehouseError
 from lakehouse.ids.native import PROVIDERS
 from lakehouse.resolve.competitions import competition_candidates
@@ -148,6 +150,7 @@ __all__ = [
     "data_file_counts",
     "dbt_relations",
     "decision_counts",
+    "discovered",
     "document",
     "header",
     "installed_versions",
@@ -162,6 +165,7 @@ __all__ = [
     "record_keys",
     "refuse_waiting_failures",
     "result_lines",
+    "run_caps",
     "run_check",
     "state_sections",
     "static_sections",
@@ -284,7 +288,8 @@ _META: Final = "__ducklake_metadata_lake"  # the metadata catalog of the DuckLak
 # depend on the order in which the rows reach them. One thread makes two reads of one published version equal. It
 # does not make part 5 independent of the stored row order. When equal rows are stored in another order, the last
 # digits of `mean_controlled_fraction` can differ, and `modal_position` can differ where two labels of a player tie
-# for the highest count. The hash of that view then differs, and no stored value changed.
+# for the highest count. The hash of that view then differs, and no stored value changed. A discovery query of a
+# compute step is the one exception: `discovered` gives it the caps of a run (spec D13).
 _CAPS: Final = ResourceCaps(threads=1)
 _OWNER_ONLY: Final = 0o600
 _DIFFERENCE: Final = 1
@@ -499,6 +504,37 @@ def opened_lake(
         )
 
 
+def run_caps(storage: Storage) -> ResourceCaps:
+    """The caps of a run of the lake of `storage`: those of its saved config. A lake with no saved config gets the
+    default caps of the model, which a reader of the product also uses when it gets none."""
+    try:
+        settings, _ = ConfigStore(storage).load()
+    except FileNotFoundError:
+        return ResourceCaps()
+    return settings.caps
+
+
+def discovered(conn: duckdb.DuckDBPyConnection, sql: str, caps: ResourceCaps | None) -> list[tuple[Any, ...]]:
+    """The rows of `sql`, the discovery query of a compute step. With `caps`, the query runs with that DuckDB
+    thread count and memory limit, and the session has the two values of the tool again after it, also when the
+    query fails. With `None`, the session stays as it is.
+
+    The rule (spec D13): a discovery query runs in the tool with the caps of a run of that lake, and each other
+    read keeps one thread and the limit of the tool. A run executes the same query with those caps each night. On a
+    lake of the live size the query of the tracking matches fails with one thread at the limit of the tool, and it
+    passes with the caps of a run. The result is a set of rows, which the caller sorts or makes a set of, so the
+    thread count changes no result. An error of DuckDB stays the error of the command."""
+    if caps is None:
+        return conn.execute(sql).fetchall()
+    try:
+        conn.execute(f"SET threads = {caps.threads}")
+        conn.execute(f"SET memory_limit = '{caps.memory_limit}'")
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.execute(f"SET threads = {_CAPS.threads}")
+        conn.execute(f"SET memory_limit = '{_CAPS.memory_limit}'")
+
+
 def stored_paths(conn: duckdb.DuckDBPyConnection) -> list[tuple[str, str]]:
     """Each path that the catalog `lake` of `conn` stores, as `(what it is, the resolved path)`, in the order of the
     six kinds. A relative path of a file stands under its table, the table under its schema, and the schema under
@@ -622,9 +658,10 @@ def _match_providers(conn: duckdb.DuckDBPyConnection) -> dict[int, str]:
     return matches
 
 
-def _read_hashes(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+def _read_hashes(conn: duckdb.DuckDBPyConnection, discovery: ResourceCaps | None) -> dict[str, Any]:
     """Part 1: the hash of each read of each compute step for each match that the step visits, read as the step
-    reads it. The tracking steps share the frame reads, so each pair of match and read is hashed one time."""
+    reads it. The tracking steps share the frame reads, so each pair of match and read is hashed one time. Each
+    discovery query runs with the caps `discovery` (`discovered`), and each content read with one thread."""
     section: dict[str, Any] = {}
     shared: dict[tuple[InputRead, int, str], str] = {}
     for step in REGISTERED_COMPUTE_STEPS:
@@ -635,14 +672,14 @@ def _read_hashes(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
             present = {
                 read.name: read.optional_table is None or table_exists(conn, read.optional_table) for read in step.reads
             }
-            for (match_key,) in sorted(conn.execute(spadl_discovery_sql(step.events_table)).fetchall()):
+            for (match_key,) in sorted(discovered(conn, spadl_discovery_sql(step.events_table), discovery)):
                 for read in step.reads:
                     value = read_content_hash(conn, read, match_key, provider) if present[read.name] else "absent"
                     add(section, f"{step.name}|{provider}|{match_key}|{read.name}", value)
             continue
         for name in step.code_modules:
             reads = step_reads()[name]
-            for match_key, provider in sorted(conn.execute(_DISCOVERY[name]).fetchall()):
+            for match_key, provider in sorted(discovered(conn, _DISCOVERY[name], discovery)):
                 record_keys = match_record_keys(conn, match_key)
                 for read in reads:
                     slot = (read, int(match_key), str(provider))
@@ -766,16 +803,19 @@ def _resolution_rows(conn: duckdb.DuckDBPyConnection) -> dict[str, Any]:
     return section
 
 
-def state_sections(conn: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]]:
+def state_sections(
+    conn: duckdb.DuckDBPyConnection, *, discovery: ResourceCaps | None = None
+) -> dict[str, dict[str, Any]]:
     """The six parts of the state of the lake that `conn` has as `lake`, in their order. A lake that has not each
-    dbt relation is refused: two states with the same gap would compare equal."""
+    dbt relation is refused: two states with the same gap would compare equal. `discovery` is the caps of each
+    discovery query of part 1 (`discovered`)."""
     columns = _columns(conn)
     absent = [name for name in dbt_relations() if name not in columns]
     if absent:
         raise CompareError(f"the lake has no dbt relation {', '.join(absent)}: a state needs each of them")
     matches = _match_providers(conn)
     return {
-        "part 1": _read_hashes(conn),
+        "part 1": _read_hashes(conn, discovery),
         "part 2": _stored_keys(conn, matches),
         "part 3": _bronze_rows(conn, columns, matches),
         "part 4": _output_rows(conn, columns),
@@ -805,8 +845,8 @@ def data_file_counts(conn: duckdb.DuckDBPyConnection, relations: Sequence[str]) 
 
 
 def _state(args: argparse.Namespace, out: TextIO) -> int:
-    with opened_lake(args.env) as (conn, _, version):
-        sections = state_sections(conn)
+    with opened_lake(args.env) as (conn, storage, version):
+        sections = state_sections(conn, discovery=run_caps(storage))
         files = data_file_counts(conn, dbt_relations())
     # the file is written only after the lake was read as one version
     write_document(args.out, document("state", sections, info={"data_files": files}, version=version))
@@ -1033,17 +1073,21 @@ def _spadl_cards() -> list[str]:
     return sorted(step.name for step in REGISTERED_COMPUTE_STEPS if isinstance(step, SpadlStep))
 
 
-def _visitable(conn: duckdb.DuckDBPyConnection) -> tuple[dict[str, frozenset[int]], frozenset[int]]:
+def _visitable(
+    conn: duckdb.DuckDBPyConnection, discovery: ResourceCaps | None
+) -> tuple[dict[str, frozenset[int]], frozenset[int]]:
     """For each card, the matches that its step would visit now, and the tracking matches. The matches come from
-    the discovery query of the step itself. Each query runs as it is, one time. A query with an absent relation
-    gives no pair. The relations come from `duckdb_columns()`, because `table_exists` sees no view."""
+    the discovery query of the step itself. Each query runs as it is, one time, with the caps `discovery`
+    (`discovered`). A query with an absent relation gives no pair. The relations come from `duckdb_columns()`,
+    because `table_exists` sees no view."""
     relations = set(_columns(conn))
     results: dict[str, frozenset[int]] = {}
 
     def matches(sql: str, needed: Sequence[str]) -> frozenset[int]:
         if sql not in results:
             present = all(name in relations for name in needed)
-            results[sql] = frozenset(int(row[0]) for row in conn.execute(sql).fetchall()) if present else frozenset()
+            rows = discovered(conn, sql, discovery) if present else []
+            results[sql] = frozenset(int(row[0]) for row in rows)
         return results[sql]
 
     found: dict[str, frozenset[int]] = {}
@@ -1056,9 +1100,10 @@ def _visitable(conn: duckdb.DuckDBPyConnection) -> tuple[dict[str, frozenset[int
     return found, matches(TRACKING_DISCOVERY_SQL, _DISCOVERY_RELATIONS[TRACKING_DISCOVERY_SQL])
 
 
-def read_backlog(conn: duckdb.DuckDBPyConnection) -> Backlog:
+def read_backlog(conn: duckdb.DuckDBPyConnection, *, discovery: ResourceCaps | None = None) -> Backlog:
     """The backlog of the lake that `conn` has as `lake`. A pair has one record, with the first kind that fits, so
-    the numbers of the four kinds add up to the backlog."""
+    the numbers of the four kinds add up to the backlog. `discovery` is the caps of each discovery query
+    (`discovered`)."""
     visited = table_exists(conn, "ops_card_matches")
     newest: dict[tuple[str, int], tuple[str, str]] = {}
     starts: dict[str, datetime] = {}
@@ -1072,7 +1117,7 @@ def read_backlog(conn: duckdb.DuckDBPyConnection) -> Backlog:
         if row["status"] != "skipped":
             starts[row["run_id"]] = row["started_at"]
     latest = max(starts.values(), default=None)
-    visitable, tracking = _visitable(conn)
+    visitable, tracking = _visitable(conn, discovery)
 
     records: dict[str, str] = {}
     stale = 0
@@ -1135,7 +1180,7 @@ def refuse_waiting_failures(storage: Storage) -> None:
 def _backlog(args: argparse.Namespace, out: TextIO) -> int:
     with opened_lake(args.env) as (conn, storage, version):
         refuse_waiting_failures(storage)  # first: it reads nothing of a lake whose history is not complete
-        backlog = read_backlog(conn)
+        backlog = read_backlog(conn, discovery=run_caps(storage))
     section: dict[str, Any] = {}
     for record, state in backlog.records.items():
         add(section, record, state)

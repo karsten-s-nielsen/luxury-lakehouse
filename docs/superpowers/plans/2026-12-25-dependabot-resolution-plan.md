@@ -3,14 +3,33 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task by task,
 > inline in one session. The owner bans subagents for the execution, so superpowers:subagent-driven-development is
 > not an option. Steps have the checkbox form (`- [ ]`), but tick no box in this file: the plan is in the
-> one commit, so a ticked box changes the staged tree. The ledger records each done step. The cycle has ONE
-> commit (Task VF-11); no task commits on its own.
+> one commit, so a ticked box changes the staged tree. The ledger records each done step. The first commit of
+> the cycle is Task VF-11. Phase C has ONE commit of its own (Task FX-7). No other task commits.
 
-**Revision 7.** The owner approved revision 4 on 2026-12-26. Revision 6 adds Task VT-13 for spec D12 (the owner's
+**Revision 13.** The owner approved revision 4 on 2026-12-26. Revision 6 adds Task VT-13 for spec D12 (the owner's
 decision O7 of 2026-12-27), gives `(PA:one-thread)` its right reason (the owner's word of 2026-12-27), and gives
 VF-6 Step 8 the pass counts of this tree. Revision 7 answers the review of revision 6 (plan round 5, spec round 10):
 the guard of VT-13 makes the work folder of the image with the `COPY` lines of the job Dockerfile too, its code
-passes ruff, VT-13 has its own static step and a planted case, and two texts are exact.
+passes ruff, VT-13 has its own static step and a planted case, and two texts are exact. Revision 8 adds Phase C
+for spec D13 (the owner's decision O8 of 2026-12-28), after the merge of the first commit as `f649010f`: the
+tasks FX-1 to FX-8 and the second commit. It moves the removal of `dep2` (VF-19 Step 7) behind FX-5. It changes
+no step of Phase A and no other step of Phase B. Reviewers A and B read revision 8 in round 7 (A: `APPROVE`,
+B: `REQUEST CHANGES`). Revision 9 answers each finding. The two command tests run with a saved config that is
+not the default one (DEP2-SPEC-29). FX-5 records counts that depend on the discovery result (A DEP2-SPEC-30).
+FX-4 runs the guard of the job image (DEP2-SPEC-31). FX-4, FX-7 and FX-8 name v2 CI as the only workflow that
+the eight files start (DEP2-PLAN-10). The deploy of 0.4.3 waits for the judged first nightly of 0.4.2, and FX-8
+runs no `backlog` (B DEP2-PLAN-11). FX-3 records the owner's approval and answers (B DEP2-PLAN-12). FX-6 makes
+the tree id before the review request (A DEP2-PLAN-11, B DEP2-PLAN-13). Phase C has a rule for a moved `main`
+(A DEP2-PLAN-12, B DEP2-PLAN-14). FX-2 Step 6 names the right ledger entry (A DEP2-PLAN-13). A and B approved
+revision 9 in round 8, with three points to consider. Revision 10 answers them. The check of FX-3 Step 6 agrees
+with the record of spec §9 (A DEP2-PLAN-14). The rule for a moved `main` also works with a staged tree (A and B
+DEP2-PLAN-15). The removal of `dep2` waits for FX-8 Step 5 (A DEP2-PLAN-16). The owner approved revision 10 on
+2026-12-28, with the recommendation for P14 and for P15 of the spec. The owner also decided that pull request
+#703 stays open until the second commit is merged. The spec header has each question and answer word for word.
+Revision 11 records that approval (FX-3 Step 6). It changes no step. Revision 12 records the owner's decision O9
+of 2026-12-28 (spec header): VF-17 does not run. Revision 13 answers the review of that record (B DEP2-IMPL-05
+and DEP2-IMPL-06; A DEP2-SPEC-32, DEP2-SPEC-33 and DEP2-PLAN-17): the paragraph "Architecture" names O9,
+and the note of VF-17 agrees with spec §5.4.
 
 **Goal:** Resolve each open Dependabot pull request and alert as the owner decided (O1 to O6), bring the v2 queue to
 the targets of spec R5, and leave guards and a weekly report that keep that state, with one cycle commit and
@@ -23,17 +42,19 @@ policy with its guards, extends the weekly review (the cap probe and the table o
 registry of owner holds), writes the documents, and then proves the result: the checks on the AI-PC, the full tier and
 the rehearsal lake on the Mac Mini, the read-only proofs on the live Mac lake, and the live HF tiers. Phase B runs
 after the commit, and the owner says yes to each step: the commit, the push, the pull request, the squash merge, the
-closes of the old pull requests, the dismissal of 28 alerts, the weekly review run, the Databricks tasks, the deploy
-to the Mac Mini with the read of the first nightly, and the read after the first Friday Dependabot run.
+closes of the old pull requests, the dismissal of 28 alerts, the weekly review run, the Databricks tasks (not run,
+by the owner's decision O9), the deploy to the Mac Mini with the read of the first nightly, and the read after the
+first Friday Dependabot run.
 
 **Tech Stack:** uv (0.9.28 on the AI-PC, 0.13.7 for the v2 relock), Python 3.12 (v2) and 3.10 (v1), pytest, pyright,
 ruff, import-linter, pip-audit, dbt-duckdb on DuckLake, GitHub Actions and Dependabot, the gh CLI, Terraform,
 Databricks Jobs (OAuth), HF Spaces and HF Jobs, the WSL distribution `Ubuntu` of the AI-PC, and the Mac Mini over
 SSH.
 
-**Spec:** `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md`, revision 12 (sha256
-`4976322617d09c7d88a7047e226274eb0db3f1c51309dbacc53dd1ad9dcabf35`). The owner approved the spec on 2026-12-25
-(its status line), and chose O7 on 2026-12-27, which revision 11 adds with D12. The spec is the authority. The D,
+**Spec:** `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md`, revision 18 (sha256
+`7d6843d409b5d55981f497e6eaf2977210cf6b1f28a5e0262e8669603bcbb022`). The owner approved the spec on 2026-12-25
+(its status line), chose O7 on 2026-12-27, which revision 11 adds with D12, and chose O8 on 2026-12-28, which
+revision 13 adds with D13. The spec is the authority. The D,
 R, O, P and T numbers below are its items, and "§" names its sections.
 
 **Preconditions.**
@@ -53,7 +74,8 @@ R, O, P and T numbers below are its items, and "§" names its sections.
 - One commit for the cycle, on `chore/dependabot-resolution-2026-12` (from `main` at `170d0e61`). No commit, amend,
   push, forced push, pull request, merge, deploy, alert dismissal, pull request close, workflow dispatch, HF upload,
   HF job, Databricks run or write on the Mac Mini without the owner's explicit yes for that action at that time
-  (spec §6). Each merge to `main` is a squash merge.
+  (spec §6). Each merge to `main` is a squash merge. Phase C has one commit, on `fix/v2-compare-locks-run-caps`
+  (from `main` at `f649010f`), with the same gates.
 - No subagents in the execution. No worktree and no other parallel checkout. No `git stash`, and no
   `git checkout --` of a file that this cycle changed.
 - Nothing is deferred, dropped, simplified or put on a list without the owner. A step that cannot pass stops the
@@ -90,9 +112,9 @@ R, O, P and T numbers below are its items, and "§" names its sections.
 
 The task ids keep the prefix of their area: VP (the v2 pins), VT (the v2 tests), CT (the compare tool), PG (the
 policy and its guards), WS (the weekly scripts), V1 (the v1 side), DC (the documents), VF (the verification and
-Phase B). A text can also name an area by its part name: `v2-pins` (VP), `v2-tests` (VT), `compare-tool` (CT),
-`policy-guards` (PG), `weekly-scripts` (WS), `v1-side` (V1), `docs` (DC) and `verification` (VF). Execute the
-tasks in this order.
+Phase B), FX (the fix of spec D13, Phase C). A text can also name an area by its part name: `v2-pins` (VP),
+`v2-tests` (VT), `compare-tool` (CT), `policy-guards` (PG), `weekly-scripts` (WS), `v1-side` (V1), `docs` (DC)
+and `verification` (VF). Execute the tasks in this order.
 
 1. VP-1: Try uv 0.13.7 and record the state of `main`
 2. VT-1: Two stored raw objects of the old libraries
@@ -170,10 +192,22 @@ Phase B starts here.
 71. VF-14: The Dependabot jobs, and the old pull requests
 72. VF-15: The dismissal of the 28 alerts
 73. VF-16: The weekly review, one real run
-74. VF-17: mlflow-skinny on Databricks: four tasks and the load probe
+74. VF-17: mlflow-skinny on Databricks: four tasks and the load probe (not run: the owner's decision O9)
 75. VF-18: The deploy to the Mac Mini
 76. VF-19: The first nightly, and the removal of `dep2`
 77. VF-20: The first Friday run, and the end of the cycle
+
+Phase C starts when the owner has approved revision 10. FX-1 to FX-7 run beside VF-19 and VF-20, which wait for
+dates. VF-17 does not run (O9). FX-8 Step 2, the deploy of 0.4.3, waits for VF-19 Step 4.
+
+78. FX-1: The tests of D13, seen red
+79. FX-2: The fix in the tool
+80. FX-3: The version, the lock and the documents
+81. FX-4: The checks of the tree on the AI-PC
+82. FX-5: The proof at the size of the live lake
+83. FX-6: The staged tree and the reviews of the implementation
+84. FX-7: The second commit, its pull request and its squash merge
+85. FX-8: After the second merge
 
 ## Plan decisions
 
@@ -3815,6 +3849,10 @@ Produces: the second `BLOCKED` read of the 27 entries (5.1), and the time of `ch
   from the ages and newer releases.
 
 ### Task VF-17: mlflow-skinny on Databricks: four tasks and the load probe (D9 step 6, D5; depends on P11)
+**Not run, by the owner's decision O9 of 2026-12-28** (spec header, word for word): no sign-in to Databricks,
+no read of the job, no run of the four tasks and no load probe. The steps below stay as the record of the
+design. What stays unproven is in spec §5.4, and the end report of VF-20 names it: a later green run proves the
+install only, and a model load shows only by the success line of its loader.
 **Files:** create in `$S/`: `runnow.json`, `load_probe.py`, `job.json`, `last-runs.json`. Read
 `terraform/modules/workflows/main.tf:330`, `:746`, `:838`, `:1515`. **Interfaces:** Consumes: VF-13; the root `.venv`;
 `ingestion.spadl_vaep._try_load_champion_vaep` and `ingestion.defcon_lite_common._try_load_champion_defcon`, each
@@ -3964,8 +4002,9 @@ Produces: the second `BLOCKED` read of the 27 entries (5.1), and the time of `ch
   `$V2 lakehouse deploy mac-mini --rollback`. Expected: `mac-mini runs release
   98947e65d6befadc2d33940a20a70b4c43d1c826` and `doctor: every check passes`. A definition that `doctor` then names as
   stale goes through its gate in VF-18 Steps 6 to 9. The result goes to the owner, who decides how the cycle goes on.
-- [ ] **Step 7: List `dep2`, then remove it** (the gate of VT-12), after the owner judged the nightly, and after
-  `guard` on the Mac (`source env.sh` first; `env.sh` goes with the folder).
+- [ ] **Step 7: List `dep2`, then remove it** (the gate of VT-12), after the owner judged the nightly, after
+  FX-5 and FX-8 Step 5 (the proof of spec D13 and the two reads after the deploy of 0.4.3 need the folder), and
+  after `guard` on the Mac (`source env.sh` first; `env.sh` goes with the folder).
   ```bash
   $MAC "cd $I && ls -la dep2 dep2/out && du -sh dep2"; $MAC "rm -rf $D && cd $I && ls . tier"
   ```
@@ -3988,3 +4027,344 @@ Produces: the second `BLOCKED` read of the 27 entries (5.1), and the time of `ch
 - [ ] **Step 5: Report the end state to the owner**: the pull requests, the alerts, the two proofs of the skip key,
   the Databricks loads that stay unproven, and what waits for the next HF deploy. Expected: each open item is in spec
   section 5.4 or section 7. An item in neither is a question for the owner.
+
+## Phase C: the second commit (spec D13; the owner's decision O8)
+
+Phase C makes `backlog` work at the size of the live lake. It has ONE commit, on the branch
+`fix/v2-compare-locks-run-caps` (from `main` at `f649010f`), and a second pull request. The owner approved revision
+10 on 2026-12-28 and took the recommendation for P14 and for P15 (spec §6.1). The tasks are written for those
+answers. The Global Constraints hold, with that branch in place of the first one. The conventions of the compare tool
+hold ("Conventions of the areas"): Script, Test file, `SCRIPT` and the test command `T`.
+
+**The values of Phase C.** `BASE2=f649010f204d1751ad79357e80734c3f6592dc22`, the commit of `main` that the branch
+starts from. `B2=fix/v2-compare-locks-run-caps`. On the Mac: `N=$D/d13` is the folder of the new tool file; `$TOOL`
+is the tool of `f649010f`, because the tree of `dep2/branch` is the tree of that commit; `W=$D/backlog_live.py` is
+the wrapper of O8 (sha256 `60404188c9a832fda63a8e11b732588428f0bbe272a12e9a7ae4cba965e75c07`). Since the deploy of
+0.4.2, `env.sh` of `dep2` names the old release for the status reader of `guard`. So each Mac step sets
+`LIVE_RELEASE=$I/current` after `source env.sh` (the ledger ruling of VF-18 Step 10).
+
+**The repeat rule of Phase C.** A change of `v2/scripts/compare_locks.py` after FX-5 repeats FX-4 and FX-5. A change
+of another file after FX-4 repeats the step of FX-4 that reads it. After each change, stage again (FX-6 Step 2): the
+tree gets a new id, and the next review round names it.
+
+**The rule for a moved `main`.** `main` moves only by a merge of the owner. Pull request #703 is open, and it
+changes `v2/pyproject.toml` and `v2/uv.lock`, two files of Phase C. Before FX-1 Step 1, before FX-6 Step 2 and before
+each gate of FX-7, run `git fetch origin main` and compare `git rev-parse origin/main` with `BASE2`. When they
+differ, stop and tell the owner what moved. Each git action below that changes the branch needs the owner's yes.
+
+- No commit of Phase C exists: `git merge --ff-only origin/main`. Git refuses when a new commit changes a file that
+  the working copy or the index changed. So, when the tree is staged (after FX-6 Step 2), first run `git reset
+  -q`: the index is then the tree of `BASE2`, and the working copy keeps each change. For the two version files,
+  then set `version` back to `0.4.2` and run `uvx uv@0.13.7 lock`, until `git diff --quiet $BASE2 --
+  v2/pyproject.toml v2/uv.lock` and `git diff --cached --quiet` both pass. For another file, the owner decides.
+- The commit exists: `git rebase origin/main`. A conflict stops the task, and the owner decides.
+- Then `BASE2` is the new commit of `main`, in each command of Phase C. Do FX-3 Steps 1 to 3 again: the lock must
+  differ from the lock of the new `BASE2` in the version of `lakehouse` alone. Then do FX-4 again. Do FX-5 again
+  when the new commits change `v2/scripts/compare_locks.py`, a file below `v2/src`, or the version of duckdb,
+  pyarrow or pydantic in the lock. A new version of `pyarrow-stubs` alone, as #703 has it, changes none of them.
+- Stage again (FX-6 Step 2). The new tree id goes to both reviewers as the next round (FX-6 Steps 3 and 4). After
+  a rebase, the changed commit needs its own yes, and so does its push with `--force-with-lease` (VF-12 Steps 8 to
+  11, with `B2`).
+
+### Task FX-1: The tests of D13, seen red (D13, "The tests")
+**Files:** Modify: `v2/tests/unit/test_compare_locks.py`.
+**Interfaces:**
+- Consumes: `lake`, `kit`, `_env`, `_run` and `SCRIPT` (CT-1, CT-4). `CatalogReader.session()`
+  (`catalog/reader.py:101`). `ResourceCaps` (`config/model.py:147`; its defaults are 4 threads and `3GB`).
+  `ConfigStore(storage)`: `load() -> tuple[Settings, int]`, and `save(draft, *, expected_version, operator) -> int`
+  (`config/store.py:230`). `load_defaults("laptop")`. `TRACKING_DISCOVERY_SQL` and `spadl_discovery_sql`
+  (`compute/input_key.py`). `SpadlStep` and `REGISTERED_COMPUTE_STEPS`. The saved config of the fixture lake has
+  the default caps: `lake_with_one_run` calls `save_settings` (`tests/support/computekit.py:159`,
+  `tests/support/runkit.py:201`), and `config/defaults.yaml:44` gives 4 threads and `3GB`. By name, the two
+  functions of FX-2: `SCRIPT.discovered` and `SCRIPT.run_caps`.
+- Produces, in the test file:
+  ```python
+  Seen = list[tuple[str, int, str]]  # a statement, and the thread count and the memory limit before it
+  class _Recorder:  # a session that records before each `execute`; each other attribute is the connection's
+      def __init__(self, conn: duckdb.DuckDBPyConnection, seen: Seen) -> None
+      def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any
+      def __getattr__(self, name: str) -> Any
+  def _settings(conn: duckdb.DuckDBPyConnection) -> tuple[int, str]  # `current_setting` of the two settings
+  def _limit(text: str) -> str  # what DuckDB gives for a limit: `_settings` of a new connection with that limit
+  def _discovery_queries() -> frozenset[str]
+  def _recorded(monkeypatch: pytest.MonkeyPatch, *argv: str, env: dict[str, str]) -> tuple[int, str, Seen]
+  @pytest.fixture
+  def saved_caps(lake: LakeKit) -> Iterator[ResourceCaps]
+  ```
+  `_discovery_queries()` is `spadl_discovery_sql(step.events_table)` of each `SpadlStep` of the registry, each
+  value of `SCRIPT._DISCOVERY`, and `TRACKING_DISCOVERY_SQL`. `_recorded` puts a subclass of `CatalogReader` in
+  place of `SCRIPT.CatalogReader`. Its `session()` gives a `_Recorder` of the session of the reader. After the
+  block it runs `SELECT 'end of the session'` through the recorder, so the last record holds the settings at the
+  end. Then `_recorded` calls `_run`, and it gives the exit code, the text and the records.
+  `saved_caps` loads the saved config of the fixture lake with its version, and it saves a copy with
+  `ResourceCaps(threads=3, memory_limit="2GB")`. It yields those caps. After the test, also after a failure, it
+  saves the first config again (`expected_version` is the first version plus 1). So each other test of the module
+  reads the default caps. The fixture lake has the module scope, and no other test of the file reads its config.
+- [ ] **Step 1: Write the helpers and the fixture.** Expected: `$V2 ruff check tests/unit/test_compare_locks.py`
+  passes.
+- [ ] **Step 2: Write the test of the two commands.** The caps of the saved config are not the default caps, so
+  a command that takes `ResourceCaps()` in place of the saved caps fails (spec DEP2-SPEC-29).
+  ```python
+  @pytest.mark.parametrize("command", ["backlog", "state"])
+  def test_a_command_runs_each_discovery_query_with_the_caps_of_the_saved_config(
+      command: str, lake: LakeKit, saved_caps: ResourceCaps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+  ) -> None:
+      code, text, seen = _recorded(monkeypatch, command, "--out", str(tmp_path / "out.json"), env=_env(lake))
+      assert code == 0, text
+      queries = _discovery_queries()
+      assert TRACKING_DISCOVERY_SQL in {sql for sql, _, _ in seen}  # the test cannot pass on nothing
+      expected = (saved_caps.threads, _limit(saved_caps.memory_limit))
+      assert {(threads, limit) for sql, threads, limit in seen if sql in queries} == {expected}
+      others = {threads for sql, threads, _ in seen if sql not in queries and not sql.startswith("SET ")}
+      assert others == {1}  # each content read, and each other read
+      assert seen[-1] == ("SELECT 'end of the session'", 1, _limit("3GB"))
+  ```
+- [ ] **Step 3: Write the test of one read.** The caps have a limit above the limit of the tool, so the return to
+  the caps of the tool lowers the limit.
+  ```python
+  def test_one_discovery_read_has_the_given_caps_and_leaves_the_caps_of_the_tool() -> None:
+      conn = duckdb.connect(config={"threads": 1, "memory_limit": "3GB"})
+      seen: Seen = []
+      caps = ResourceCaps(threads=3, memory_limit="4GB")
+      assert SCRIPT.discovered(_Recorder(conn, seen), "SELECT 42", caps) == [(42,)]
+      assert [(threads, limit) for sql, threads, limit in seen if sql == "SELECT 42"] == [(3, _limit("4GB"))]
+      assert _settings(conn) == (1, _limit("3GB"))
+      with pytest.raises(duckdb.Error):
+          SCRIPT.discovered(conn, "SELECT * FROM no_such_table", caps)
+      assert _settings(conn) == (1, _limit("3GB"))  # also after a query that fails
+      conn.execute("SET threads = 2")
+      assert SCRIPT.discovered(conn, "SELECT 42", None) == [(42,)]
+      assert _settings(conn)[0] == 2  # `None` leaves a session that is not the tool's as it is
+  ```
+- [ ] **Step 4: Write the test of the caps of a run.**
+  ```python
+  def test_the_caps_of_a_run_are_those_of_the_saved_config(kit: LakeKit) -> None:
+      assert SCRIPT.run_caps(kit.storage) == ResourceCaps()  # no saved config: the default caps
+      caps = ResourceCaps(threads=3, memory_limit="2GB")
+      draft = load_defaults("laptop").model_copy(update={"caps": caps})
+      ConfigStore(kit.storage).save(draft, expected_version=0, operator="test")
+      assert SCRIPT.run_caps(kit.storage) == caps
+  ```
+- [ ] **Step 5: Run the four, and see each fail** (bg): `$T -k "saved_config or one_discovery_read"`. Expected:
+  `4 failed`. Each of the two command tests fails at the assertion of the discovery queries, with the text
+  `{(1, '2.7 GiB')} == {(3, '1.8 GiB')}`: one thread on the left. The test of one read fails with an
+  `AttributeError` that names `discovered`, and the test of the caps of a run with one that names `run_caps`. With
+  another failure text, stop and correct the test before FX-2. The ledger gets the four texts. A trial in a scratch
+  copy of `f649010f` on 2026-12-28 gave these four texts, and after the two command tests the fixture lake had the
+  default caps again.
+
+### Task FX-2: The fix in the tool (D13, "The rule" and "The fix")
+**Files:** Modify: `v2/scripts/compare_locks.py`.
+**Interfaces:**
+- Consumes: `_CAPS` (line 288). `opened_lake`, which gives `conn`, `storage` and `version`. `ConfigStore`
+  (`lakehouse.config.store`): `load() -> tuple[Settings, int]`, and `FileNotFoundError` before the first save.
+  `Settings.caps`. Each of them exists at `170d0e61`, as D11 requires (`git show 170d0e61:v2/src/lakehouse/config/
+  store.py`, line 183; `.../config/model.py`, lines 147 and 216).
+- Produces:
+  ```python
+  def run_caps(storage: Storage) -> ResourceCaps
+  def discovered(conn: duckdb.DuckDBPyConnection, sql: str, caps: ResourceCaps | None) -> list[tuple[Any, ...]]
+  def read_backlog(conn: duckdb.DuckDBPyConnection, *, discovery: ResourceCaps | None = None) -> Backlog
+  def state_sections(
+      conn: duckdb.DuckDBPyConnection, *, discovery: ResourceCaps | None = None
+  ) -> dict[str, dict[str, Any]]
+  ```
+- [ ] **Step 1: Implement `run_caps`.** The caps of the saved config. On `FileNotFoundError`: `ResourceCaps()`. It
+  catches no other error.
+- [ ] **Step 2: Implement `discovered`.** With `caps=None`: `conn.execute(sql).fetchall()`. Else: `SET threads` and
+  `SET memory_limit` to the values of `caps`, the read, and in a `finally` block the two values of `_CAPS`. The
+  model checks both values (`config/model.py:148-157`), so a `SET` text holds no free text. An error of DuckDB
+  stays the error of the command, also when DuckDB refuses the return to the limit of the tool. The docstring
+  states the rule of D13 and its reason.
+- [ ] **Step 3: Send each discovery query through `discovered`.** The places are lines 638 and 645 (`_read_hashes`)
+  and the function `matches` of `_visitable` (line 1046). `_read_hashes` and `_visitable` get the caps from
+  `state_sections` and `read_backlog`. `_state` and `_backlog` give `run_caps(storage)`; `_backlog` calls it after
+  `refuse_waiting_failures`. Expected: `grep -n "DISCOVERY\|discovery_sql" scripts/compare_locks.py` shows no
+  `conn.execute(` with a discovery query outside `discovered`.
+- [ ] **Step 4: Add the exception to the comment of `_CAPS`:** "A discovery query of a compute step is the one
+  exception: `discovered` gives it the caps of a run (spec D13)."
+- [ ] **Step 5: Run the four tests** (bg), with the command of FX-1 Step 5. Expected: `4 passed`.
+- [ ] **Step 6: Run the test file** (bg): `$T`. Expected: `107 passed, 1 skipped`. The file has `103 passed, 1
+  skipped` on `f649010f` (the ledger entry "Task CT-8: complete"), and FX-1 adds four tests.
+
+### Task FX-3: The version, the lock and the documents (D13, "The version" and "The documents"; D10)
+**Files:** Modify: `v2/pyproject.toml`, `v2/uv.lock` (by `uvx uv@0.13.7 lock` only), `v2/docs/ops/deploy.md`,
+`TODO.md`, the spec and this plan. **Interfaces:** Consumes: FX-2; the owner's approval of revision 10 with the
+answers to P14 and P15, word for word, from the ledger. Produces: the tree that FX-4 checks.
+- [ ] **Step 1: Raise the version** from `0.4.2` to `0.4.3` in `v2/pyproject.toml`. Expected: `git diff --numstat
+  -- v2/pyproject.toml` prints `1 1`.
+- [ ] **Step 2: Relock** (bg), from `v2/`: `$PFX uvx uv@0.13.7 lock`. Expected: exit 0. `git diff --numstat $BASE2
+  -- uv.lock` prints `1 1`, and the changed line is `version = "0.4.3"` of the package `lakehouse`. Another changed
+  line: stop, because the lock must differ in that version alone (spec §5.6).
+- [ ] **Step 3: Sync** (bg): `$PFX uv sync --frozen`, then `$V2 python -c "from importlib.metadata import version;
+  print(version('lakehouse'))"`. Expected: `0.4.3`.
+- [ ] **Step 4: Add the rule to the runbook**, at the end of the paragraph "**The call.**" of
+  `v2/docs/ops/deploy.md`: "A discovery query of a compute step runs with the thread count and the memory limit of
+  the saved config of the lake, as in a run. Each other read has one thread." Expected: `git diff --numstat --
+  v2/docs/ops/deploy.md` shows that paragraph only, and no line is longer than 120 characters.
+- [ ] **Step 5: Replace the "Last updated" line of `TODO.md`** with one line that is true at this step. It keeps the
+  points of DC-10 Step 2 with these changes. The day is the day of this step. The lead names `v2 0.4.3` and both
+  branches. The point "The tool" adds: "its `backlog` reads a discovery query with the caps of a run, so it works
+  at the size of the live lake (spec D13)". The point "Next" drops each action that is done by then (the ledger
+  says which) and names the second commit with its gates. Expected: `grep -c "^\*\*Last updated\*\*:" TODO.md`
+  prints `1`; `git diff --numstat -- TODO.md` prints `1 1`; each statement of the line is true (compare it with
+  the ledger and with `version` in `v2/pyproject.toml`).
+- [ ] **Step 6: Record the owner's approval and answers in the two documents**, so that the commit puts no open
+  decision into `main`. In the spec: the status paragraph, a header block with the question and the owner's answer
+  to P14 and P15 word for word, the first paragraph of §6.1, and the items P14 and P15. In this plan: the
+  paragraph "Revision", and the first paragraph of Phase C. Then put the new sha256 of the spec into the line
+  "Spec" of this plan. The record of revision 14 in spec §9 stays as it is: it says what §6.1 said then.
+  Expected: `grep -n "P14 and P15 are open" <the spec>` prints one line, that record of §9; the sha256 in the line
+  "Spec" is the output of `sha256sum` for the spec; `grep -c '^\*\*Revision [0-9]*\.\*\* The owner approved' <this
+  plan>` prints `1`.
+- [ ] **Step 7: Run the prose check** of the Conventions on the added lines of each changed document. Expected: no
+  em dash, and no line longer than 120 characters outside a table.
+
+### Task FX-4: The checks of the tree on the AI-PC (spec §5.6; depends on P14)
+**Files:** none change. **Interfaces:** Consumes: FX-1 to FX-3. Produces: a checked working copy.
+- [ ] **Step 1: The scope check.** `git status --short; git diff --name-only $BASE2`. Expected: exactly these eight
+  files: the spec, this plan, `TODO.md`, `v2/pyproject.toml`, `v2/uv.lock`, `v2/docs/ops/deploy.md`,
+  `v2/scripts/compare_locks.py` and `v2/tests/unit/test_compare_locks.py`. No name is below `v2/src`, `v2/dbt`
+  or `v2/deploy`. Another name: stop, and tell the owner (spec §5.6).
+- [ ] **Step 2: Run the hooks on each changed file** (bg), with the command of VF-1 Step 1 and `$BASE2` in place of
+  `170d0e61`. Expected: as in VF-1 Step 1, with a count of 8.
+- [ ] **Step 3: Run the static checks of v2** (bg), with the two commands of VF-1 Step 3. Expected: as in VF-1 Step
+  3.
+- [ ] **Step 4: Run the unit tests that read what changed** (bg), after pyright has ended, from `v2/`:
+  ```bash
+  F=$( { grep -l 'uv\.lock\|pyproject\.toml\|deploy\.md' tests/unit/*.py; printf '%s\n' \
+    tests/unit/test_{compare_locks,dependency_caps,held_versions,job_image_collects,suite_secret_seal}.py; } | sort -u)
+  echo "$F" | wc -l; $V2 pytest $F -q
+  ```
+  Expected: 22 files on 2026-12-28, and each test passes. The list holds the test file of the tool, the guards
+  of the lock and of the pins, the seal test, and each unit test file that names `uv.lock`, `pyproject.toml` or
+  `deploy.md`. It also holds the guard of the job image (D12): the commit changes a test file and the script that
+  it loads, and the image holds both (spec DEP2-SPEC-31). A file that only names one of the three files in a
+  fixture runs too; that costs time and proves no less.
+- [ ] **Step 5: Confirm that the root has no check to run.** The three changed root files are documents:
+  `TODO.md`, the spec and this plan. From the root:
+  ```bash
+  grep -rl --include="*.py" --include="*.yml" "TODO\.md\|2026-12-25-dependabot-resolution" \
+    src/tests .github/workflows
+  ```
+  Expected: three test files, and none of them reads one of the three documents. Each holds the name in a
+  literal or in a comment (`test_ai_governance_md.py:175`, `test_audit_resolutions.py:490`,
+  `test_pip_audit_ignores.py:129`). So the hooks of Step 2 and the prose check of FX-3 Step 7 are the checks of
+  these files. No workflow of the root starts for the eight files: the path lists of `python-ci.yml`,
+  `dbt-ci.yml`, `data-quality-ci.yml`, `semgrep.yml` and `terraform-apply.yml` name none of them. The pull
+  request runs v2 CI alone.
+
+### Task FX-5: The proof at the size of the live lake (D13; the Mac gate of spec §6)
+**Files:** create in scratch `$S/mac/d13_visitable.py`; create on the Mac `$N/compare_locks.py` and
+`$N/d13_visitable.py`, and in `$O`: `d13-new.json`, `d13-wrapper.json` and `d13-visitable.txt`.
+**Interfaces:** Consumes: the tool file of FX-2 in its final form; `env.sh` (`guard`, `live`); `$TOOL`; `W`.
+Produces: the proof that the fixed tool reads the backlog of the live lake, and that its discovery result is the
+set of the matches with a visit. The file `$O/backlog.json` of VF-18 does not change: VF-19 needs it.
+- [ ] **Step 1: Write the reader `d13_visitable.py`** in scratch. It is no file of the repository. Its one argument
+  is the path of a tool file, which it loads as a module. It opens the lake as the tool does (`opened_lake`), and
+  it takes `run_caps(storage)`. It asks `_visitable(conn, discovery=<those caps>)` for the matches that each step
+  would visit now, and it reads the pairs with a visit with `_NEWEST_VISITS_SQL`. It prints:
+  - `published version <n>; caps threads=<t>, memory_limit=<text>`;
+  - for each card, sorted: `<card>: would visit <a>, with a visit <b>, would visit and no visit <c>, a visit and
+    would not visit <d>`;
+  - `tracking matches: <n>`, then `sum: would visit <A>, with a visit <B>`.
+
+  It ends with exit 1 when a `<c>` or a `<d>` is not 0, and with exit 0 otherwise. Expected: `$ROOT ruff check` of
+  the file passes.
+- [ ] **Step 2: Check the time and the state** (the check before a Mac write of the Conventions): not between
+  07:30Z and the end of the nightly; `guard` on the Mac. Expected: `guard` names a last live run with an end.
+- [ ] **Step 3: Send the tool file and the reader**: `scp` to `$N/`, then `shasum -a 256` on the Mac and
+  `sha256sum` on the AI-PC. Expected: equal for each file. The ledger gets both values.
+- [ ] **Step 4: See the tool of `f649010f` fail**, on the Mac after `source env.sh; guard`:
+  `live "$D/branch/v2/.venv/bin/python" -B "$TOOL" backlog --out "$O/d13-old.json"; echo "exit $?"`. Expected:
+  `exit 1`, the text `Out of Memory Error`, and no file `d13-old.json`. When the old tool passes, stop: the fault
+  is not shown on this version of the lake, and the owner hears it.
+- [ ] **Step 5: Run the new tool, the wrapper and the reader**, in one block on the Mac, so that each reads one
+  published version:
+  ```bash
+  P="$D/branch/v2/.venv/bin/python"
+  live "$P" -B "$N/compare_locks.py" backlog --out "$O/d13-new.json"; echo "exit $?"
+  live "$P" -B "$W" backlog --out "$O/d13-wrapper.json"; echo "exit $?"
+  "$P" -B "$N/compare_locks.py" diff "$O/d13-new.json" "$O/d13-wrapper.json"; echo "exit $?"
+  live "$P" -B "$N/d13_visitable.py" "$N/compare_locks.py" > "$O/d13-visitable.txt"; echo "exit $?"
+  ```
+  Expected: four times `exit 0`. Each of the first two prints the six lines of VF-18 Step 3, with equal numbers.
+  The `diff` reports no difference. The reader and both files name one published version; with two versions (a
+  run published between the reads), repeat the step. In `d13-visitable.txt`: each `<c>` and each `<d>` is 0, the
+  tracking matches are 169 or more, and both sums are the number of `all pairs` of the six lines. The caps line
+  names the caps of the saved config of the live lake (4 threads, `3GB`).
+  What each part shows (spec D13): the first three commands show that the read ends at the live size, and that the
+  fix and the wrapper give one record. That record is empty while the backlog has no pair, and the number of all
+  pairs counts the pairs with a visit too. So the counts of the reader are the part that depends on the discovery
+  result. A count that is not as expected stops the task.
+- [ ] **Step 6: Record the result** in the ledger: the six lines, the lines of the reader, the published version,
+  the run time of each read, and the sha256 of each file. The files stay in `dep2` until FX-8.
+
+### Task FX-6: The staged tree and the reviews of the implementation (the owner's review rule; spec §5.6)
+**Files:** the reviewers create `2026-12-25-dependabot-resolution-impl-d13-A.md` and `...-impl-d13-B.md` in
+`D:\Development\_reviews\`, and `...-impl-d13-r<N>-A.md` and `-B.md` for a later round. **Interfaces:** Consumes:
+FX-4 and FX-5. Produces: `TREE2`, with two approvals of that id.
+- [ ] **Step 1: Run the skill `mad-scientist-skills:final-review`** inline on the diff from `BASE2`, with the spec
+  (D13) and this phase as the bar. The C4 diagram does not change: the fix adds no element. Expected: each finding
+  inside the scope is fixed, test first, with the repeat rule of Phase C.
+- [ ] **Step 2: Stage the tree and record its id**, after the check of the rule for a moved `main`: `git add -A;
+  git status --short`, the hook command of VF-3 Step 3 with `$BASE2`, then `TREE2=$(git write-tree)` and
+  `git show :v2/scripts/compare_locks.py | sha256sum`. Staging is not a commit. Expected: the eight files of FX-4
+  Step 1 and no other; each hook passes; the sha256 of the staged tool is the value of FX-5 Step 3. The ledger
+  gets `TREE2`.
+- [ ] **Step 3: Send `/review-impl` to both reviewers** with SendMessage, as VF-10 Step 1. The request names
+  `TREE2`, `BASE2`, the spec (D13, §5.6) and this phase, the ledger lines of FX-1 to FX-5, and the report names
+  above.
+- [ ] **Step 4: Wait for both reports**, then fix or answer each finding. A disagreement of A and B goes to the
+  owner. After a fix: the repeat rule of Phase C, then Step 2 again, and the next round names the new `TREE2`.
+  Expected at the end: both reviewers approved one id, and `git write-tree` prints that id.
+
+### Task FX-7: The second commit, its pull request and its squash merge (spec §6, the gate bullet of D13)
+**Files:** create `$S/commit-message-d13.txt` and `$S/pr-body-d13.md`. **Interfaces:** Consumes: `TREE2`. Produces:
+`PR2`, `MERGE2`. Before each gate: the check of the rule for a moved `main`.
+- [ ] **Step 1: OWNER GATE: the one commit of Phase C**, on the local branch `B2`. `git write-tree` prints
+  `TREE2`. Show the file list, the diff stat and the message. The first line: `fix(v2): the proof tool reads a
+  discovery query with the caps of a run, v2 0.4.3 (spec D13)`. Wait for the owner's yes. Then `git commit -F
+  "$S/commit-message-d13.txt"`. Expected: `HEAD^{tree}` is `TREE2`, and `git rev-list --count $BASE2..HEAD`
+  prints `1`.
+- [ ] **Step 2: OWNER GATE: push `B2`** to `origin`. Wait for the yes. Then `git push -u origin $B2`. Expected:
+  `git rev-parse HEAD` equals `git rev-parse origin/$B2`.
+- [ ] **Step 3: OWNER GATE: open the pull request** to `main`, with the title and the body shown. Wait for the yes.
+  Then `gh pr create --base main --head $B2 --title "<the first line>" --body-file "$S/pr-body-d13.md"`.
+- [ ] **Step 4: Watch the checks** (bg): `gh pr checks <PR2>`. Expected: `v2 checks` on ubuntu-latest,
+  windows-latest and macos-latest pass, and `close-fork-pr` is skipped. No other check starts: the eight files
+  match no path of another workflow (FX-4 Step 5). A red check: VF-12 Steps 7 to 11 apply, with `B2`, and each
+  amend and each forced push on its own yes.
+- [ ] **Step 5: OWNER GATE: the squash merge with admin rights** of `<PR2>` into `main`. Name what the merge
+  starts: one run of v2 CI on `main`, and no other workflow. So there is no Python CI run, no wheel upload, no
+  deploy to Databricks, no Terraform Apply and no Lakebase Maintenance. The policy file does not change. Dependabot
+  can rebase or open again its pull request #703, because `v2/pyproject.toml` and `v2/uv.lock` change; that is a
+  Dependabot job and no merge. Wait for the yes. Then `gh pr merge <PR2> --squash --admin --match-head-commit
+  "$(git rev-parse HEAD)"`. Expected: `MERGED`, and `MERGE2^{tree}` is `TREE2`.
+
+### Task FX-8: After the second merge (spec §6; depends on P15)
+**Files:** none in the repository. **Interfaces:** Consumes: `MERGE2`; the owner's judgement of the first nightly
+of 0.4.2 (VF-19 Step 4). Produces: the end state of Phase C. No step of this task runs `backlog`: no library
+moves, so the backlog rule of D9 step 7 does not apply (P15).
+- [ ] **Step 1: Wait for the runs of `MERGE2` on `main`** (bg): `gh run list --commit <MERGE2> --json
+  databaseId,workflowName,event,status,conclusion`. Expected: the `push` run of v2 CI ends `success`. Python CI,
+  Terraform Apply and Lakebase Maintenance have no run for this commit. A run of another workflow: read what it
+  did, and tell the owner when it changed a live system.
+- [ ] **Step 2: OWNER GATE: the deploy of `MERGE2` (0.4.3) to the Mac Mini** with `lakehouse deploy mac-mini`
+  (P15). Ask only after the owner has judged the first nightly of 0.4.2 and keeps 0.4.2 (VF-19 Step 4, and no
+  rollback of VF-19 Step 5). Until then `--rollback` goes to 0.4.1, the release before the new libraries. Name:
+  the version (0.4.2 to 0.4.3); that no library and no file below `v2/src` changes; the state of the newest run;
+  and that `--rollback` then goes to 0.4.2 and no longer to 0.4.1. Wait for the yes.
+- [ ] **Step 3: Deploy** (bg), only after the yes, outside 07:30Z to the end of the nightly, after `guard` on the
+  Mac: `$V2 lakehouse deploy mac-mini --commit <MERGE2>`, from a working copy whose `git rev-parse HEAD:v2` is
+  `git rev-parse <MERGE2>:v2`. Expected: `mac-mini runs release <the v2 tree of MERGE2>` and `doctor: every check
+  passes`. This release changes no task and no service definition. So each doctor failure goes to the owner, also
+  one that names `schedule.task` or `service.web`.
+- [ ] **Step 4: Read the schedule and `doctor` again**, on the Mac: `source env.sh; guard; installed schedule
+  status; doctor`. Expected: the task is current, next run 08:00Z; `doctor exit 0`, no check with `fail`, and
+  `install.code` names the new release.
+- [ ] **Step 5: Read the next nightly** with `lakehouse status`, as VF-19 Steps 1 and 2. Expected: `schedule`,
+  `ok`, and no reason.
+- [ ] **Step 6: List `dep2`, then remove it**, on the owner's yes: VF-19 Step 7. It waits for FX-5, for the
+  judgement of the first nightly (VF-19 Step 4), and for Step 5 of this task, because `guard`, `doctor` and `live`
+  are functions of `dep2/env.sh`. With the other answer to P15 there is no deploy, and it waits for the first two.

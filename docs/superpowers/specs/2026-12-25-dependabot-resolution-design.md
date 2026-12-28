@@ -1,6 +1,6 @@
 # Dependabot resolution, 2026-12-25: design
 
-**Status:** revision 12. Reviewers A and B approved revision 5 in round 5, with no new finding. Then the draft of the
+**Status:** revision 18. Reviewers A and B approved revision 5 in round 5, with no new finding. Then the draft of the
 plan found one false sentence, one date that was one run early, and points where the design left a decision open.
 Revision 6 corrects them (§9, "The plan draft"). Revision 7 answers the three findings of round 6 (§9, "Round 6"), and
 reviewers A and B approved it in round 7 with one common point to consider. Revision 8 answers that point and five
@@ -11,8 +11,22 @@ records that approval (§9, "The owner's approval"). It changes no decision, no 
 by the owner's decision O7 of 2026-12-27: the live HF tiers of §5.1 ran no test, because a test helper of `main`
 reads a file at import that the job image does not hold (§9, "The stop of the live HF tiers"). It changes no other
 decision and no pin. A and B approved revision 11 in round 10, A with one point: the guard of D12 did not read the
-`COPY` lines of the job Dockerfile. Revision 12 answers it in D12 (§9, "The amendment review"). No pin changed since
-revision 5. Branch `chore/dependabot-resolution-2026-12` (from `main` at `170d0e61`). Nothing is committed.
+`COPY` lines of the job Dockerfile. Revision 12 answers it in D12 (§9, "The amendment review"). The cycle commit of
+revision 12 is in `main` as `f649010f` (pull request #702, a squash merge of 2026-12-28; its branch was
+`chore/dependabot-resolution-2026-12`, from `main` at `170d0e61`). Revision 13 adds D13 by the owner's decision O8
+of 2026-12-28: the backlog read of D9 step 7 failed on the live lake, because the tool reads a discovery query with
+one DuckDB thread (§9, "The stop of the backlog read"). It adds P14 and P15 for the owner, and it records the result
+of D9 step 3 (§9, "The first Dependabot jobs after the merge"). It changes no pin and no other decision. A and B
+approved revision 13 in round 12, A with three points and B with two. Revision 14 answers them (§9, "The stop of
+the backlog read"). A and B approved revision 14 in round 13, with no finding. Revision 15 makes one sentence
+exact, in two places: the removal of `dep2` waits for both reads after a deploy of 0.4.3 (a point of the plan
+round). The owner approved revision 15 on 2026-12-28, with the recommendation for P14 and for P15. Revision 16
+records that approval and those answers (the block of 2026-12-28 below, and §6.1). It changes no decision, no
+pin and no step. Revision 17 records the owner's decision O9 of 2026-12-28: the proof run on Databricks of D5
+and its load probe do not happen (§9, "The proof on Databricks"). It changes no pin. Revision 18 answers the
+review of that record: §5.4 says what a later run of the four tasks proves and what it does not. No pin changed
+since revision 5. The work of D13 is one commit on the branch
+`fix/v2-compare-locks-run-caps` (from `main` at `f649010f`), with a second pull request.
 
 **The owner's request (verbatim, 2026-12-25):** "Yes, i also want to resolve any dependabot prs properly".
 
@@ -45,6 +59,48 @@ revision 5. Branch `chore/dependabot-resolution-2026-12` (from `main` at `170d0e
   tier run again on the new tree. One pull request. Your choice approves this scope; the text comes back to you only
   if a reviewer point needs your decision."
 
+**The owner's decision of 2026-12-28 (by the question dialog; the label is verbatim):**
+
+- O8, the way to the backlog record after the stop of D9 step 7 (D13): "Wrapper now, fix as cycle PR (Recommended)".
+  The text of that option: "I run the backlog read once through a scratch wrapper in the dep2 folder that sets the
+  tool to 4 threads. Read-only, no repo change. The deploy question follows today with those numbers. The tool fix
+  then comes as an amendment of this cycle: spec and plan text, a test first, reviewers A and B, one commit, a second
+  pull request."
+
+**The owner's answers of 2026-12-28 to the amendment of D13 (by the question dialog; each question, label and
+option text is verbatim):**
+
+- The amendment. The question: "Do you approve the amendment for the tool fix of your decision O8: spec revision 15
+  (new decision D13, section 5.6, P14, P15) and plan revision 10 (new Phase C, tasks FX-1 to FX-8) of the Dependabot
+  resolution cycle? Reviewers A and B approved revisions 14 and 9; revisions 15 and 10 add only the three small
+  corrections that the reviewers asked for. The fix: the script v2/scripts/compare_locks.py runs each discovery query
+  with the thread count and memory limit of the lake's saved config (4 threads on the Mac Mini), and each other read
+  keeps one thread. The approval starts the work on the branch fix/v2-compare-locks-run-caps, test first. It approves
+  no commit, no push, no pull request, no merge and no deploy." The answer: "Approve (Recommended)".
+- P14 (§6.1). The question: "P14: which proofs run on the tree of the second commit (the tool fix)? The commit changes
+  eight files: the proof tool, its test file, one runbook sentence, the version (0.4.2 to 0.4.3) in v2/pyproject.toml
+  and v2/uv.lock, TODO.md, the spec and the plan. It changes no file below v2/src, v2/dbt or v2/deploy and no library
+  version." The answer: "Section 5.6 (Recommended)".
+- P15 (§6.1). The question: "P15: what happens on the Mac Mini after the second commit (version 0.4.3) is merged? The
+  Mac Mini runs 0.4.2 since today. 0.4.3 differs only in the proof tool, its tests, one runbook sentence and the
+  version number. The install does not run the tool." The answer: "Deploy 0.4.3 later (Recommended)". The text of that
+  option: "After the merge, and only after you have judged the first nightly of 0.4.2, I ask you for the deploy of
+  0.4.3 as its own question at that time. The order keeps the rollback on 0.4.1 until that nightly is judged. Then the
+  install runs the tree of main."
+- Pull request #703. The question: "What do you want for Dependabot pull request 703 (pyarrow-stubs 26.0.1.20261216 to
+  26.0.1.20261221 in v2, a type-stub package for development only)? Its three v2 checks are green. It changes
+  v2/pyproject.toml and v2/uv.lock, the same two files that the tool fix changes for the version number." The answer:
+  "After the fix (Recommended)". The text of that option: "Pull request 703 stays open until the second commit is
+  merged. Dependabot then rebases it by itself, and I ask you for its merge at that time. main does not move while the
+  fix is in work, so no check and no review has to repeat."
+
+**The owner's decision of 2026-12-28 on the proof on Databricks (a message; verbatim):**
+
+- O9, the proof of mlflow-skinny on Databricks (D5, D9 step 6, P11): "databricks auth is not happening, I am
+  remote, and there is no need to waste compute resources on it either way". The sign-in of the session to
+  Databricks was not valid, and the session had asked the owner to sign in. So the run of the four tasks and
+  the load probe do not happen, and no gate asks for them.
+
 **The owner's answer to P1 to P13 (§6.1), 2026-12-25:** the recommendation for each. The question (verbatim): "Do you
 approve spec revision 9 of the Dependabot resolution cycle, with the recommendation for each of P1 to P13? Your
 approval covers the spec only: no commit, push, pull request, merge, Mac write or Databricks run." The answer
@@ -72,6 +128,8 @@ remove the causes that let them pile up, so that:
   security job of the root (R3);
 - the live HF tiers can run their tests in the job image again, and a guard in the default tier keeps that (D12,
   added by the owner's decision O7 of 2026-12-27);
+- the backlog read of the runbook works at the size of the live lake, and unit tests keep the rule behind it (D13,
+  added by the owner's decision O8 of 2026-12-28);
 - after the cycle, v2 gets one grouped pull request each week for its minor and patch updates, and one pull request
   for each major update (D4). The GitHub Actions keep their grouped pull request (D7). The root gets security updates
   only (D7). Terraform gets no Dependabot update: Dependabot has no security updates for Terraform (R7), and D7
@@ -797,6 +855,12 @@ for the conflict forks of the root lock and for the ADR-046 lockstep. v2 has nei
     of that task from the AI-PC, in the root environment of the new lock, with read access to the registry. Pass: the
     loader returns the model, and the environment reports mlflow-skinny 3.18.2. This proves the library and the
     registry. It does not prove the serverless runtime, and the owner is told so (§5.4).
+  - *The owner's decision O9 (2026-12-28).* This proof does not run: not the four tasks, and not the loader
+    call from the AI-PC. The apply ran on `main` at `f649010f`, with the one change `mlflow-skinny==3.16.1` to
+    `mlflow-skinny==3.18.2`. So the pin is in the `analytics` environment of the job. Inferred: no run has used
+    it, because the dev schedule is paused; the session read no run list. A later run of a task of that
+    environment proves the install by its result, and a model load only by the success line of its loader
+    (§5.4).
 - The merge changes the root `uv.lock`, so Python CI runs on `main`. As for each root change, it builds the wheel
   0.5.125 again, uploads it to the HF Hub and deploys it to Databricks (`python-ci.yml`, the steps "Upload wheel to
   HF Hub" and "Deploy wheel to Databricks"). The wheel sources do not change.
@@ -917,7 +981,8 @@ holds next to `SPACE_REPOS`.
 5. One `workflow_dispatch` run of `cve-blocker-review.yml`: its three jobs are green; the audit lists
    `space-production` in the HELD block with each reported finding; the v2 job reports rapidfuzz and pandas as
    `BLOCKED` and writes the table of the skip-key libraries.
-6. The run of the four Databricks tasks, and the load probe for a task that had no new work (D5, P11).
+6. The run of the four Databricks tasks, and the load probe for a task that had no new work (D5, P11). By the
+   owner's decision O9 this step does not run.
 7. The deploy of the merge commit to the Mac Mini with `lakehouse deploy`.
    - *Before the deploy.* The proofs of §5.2 and §5.3 hold for the merge commit when its `v2` tree is the tree that
      they ran on (the same git tree id). If the tree differs, both are repeated first. Then the backlog of the live
@@ -1092,6 +1157,108 @@ mark. So one test file that cannot be imported in the image stops the tier befor
   names the fix.
 - The rule that follows. A file below `v2/tests/` depends at import on no file outside the work folder of the job
   image. The guard is the check of that rule.
+
+**D13. The tool reads a discovery query with the caps of a run (O8).** D9 step 7 records the backlog of the live lake
+before the deploy, with `compare_locks.py backlog` (D11). On 2026-12-28 that read failed on the live lake of the Mac
+Mini (published version 701): `Out of Memory Error: failed to allocate data of size 16.0 MiB (2.7 GiB/2.7 GiB used)`,
+exit 1, and no file.
+
+- The fault. The tool opens each lake with one DuckDB thread and the default memory limit of 3GB (`_CAPS`,
+  `(PA:one-thread)` of the plan). `backlog` runs the discovery query of each compute step as it is, to find the
+  matches that a step would visit. The discovery query of the tracking steps is
+  `SELECT DISTINCT canonical_match_key, provider FROM lake.main.fct_tracking_frames` (`compute/input_key.py:83`). It
+  has no filter. The view reads `tracking_cross_provider`, the union of the tracking frames of three providers, and
+  the Gradient Sports part has a window over each frame (`stg_gradientsports__tracking_players.sql:36`). A run
+  executes the same query on its working catalog (`compute/tracking_steps.py:156`) with the caps of the saved config
+  (`runs/run.py:1407`, `catalog/working.py:187`): 4 threads and 3GB on the Mac Mini (`config/defaults.yaml:44`).
+- The evidence. A read-only probe ran that query in the session of the tool on the live lake (2026-12-28; 169
+  tracking matches; the Mac Mini has 24 GiB). It changed the settings of the open session with `SET`.
+
+  | Session | Result |
+  |---|---|
+  | one thread, 3GB (the tool) | the error above, after 22.5 s |
+  | one thread, 3GB, `preserve_insertion_order=false` | the same error, after 22.8 s |
+  | 4 threads, 3GB (the caps of the saved config) | 169 rows in 42.7 s |
+  | one thread, 8GB | 169 rows in 89.4 s |
+
+  The peak memory of the probe process was 6018 MiB up to the end of the third read, and 8466 MiB up to the end of
+  the fourth. The discovery query of `line_breaking` passed with the settings of the tool (169 rows in 0.1 s). Then
+  the tool ran with `ResourceCaps(threads=4)` in place of `_CAPS`, through a scratch wrapper (O8): `backlog` gave
+  exit 0, 771 pairs, and 0 in the backlog.
+- What is not found. Why DuckDB needs more than 3GB for this query with one thread, and less with four, is not
+  found. The fix does not depend on it: it gives the query the caps with which the product runs it each night.
+- Why no check saw it. The fixture lake of the unit tests and the rehearsal lake of §5.2 (5 matches) are small.
+  The read-only proofs of §5.3 ran `static-part` and `candidates` on the live lake, and not `backlog`: D9 step 7
+  puts the backlog read after the merge. So the first run of `backlog` on a lake of the live size was the run that
+  failed. The reads of `computed` passed on the live lake with the settings of the tool on 2026-12-28 (the reasons
+  of one visit of each card, and the bronze read of a moved pointer for one record of each provider).
+- The rule. A discovery query of a compute step runs in the tool with the DuckDB thread count and the memory limit
+  of a run of that lake. Each other read of the tool keeps one thread and the limit of the tool.
+- The fix. The caps of a run are those of the saved config of the lake (`ConfigStore(storage).load()`, the field
+  `caps`). A lake with no saved config (a fixture lake of a test) gets the default caps of the model,
+  `ResourceCaps()`, which a reader of the product also uses when it gets none (`catalog/reader.py:95`). The tool sets
+  the two values in its open session before a discovery query, and it sets its own values again after the query,
+  also when the query fails. The third and the fourth read of the probe used this method. Both places that run a
+  discovery query follow the rule: `backlog` (the matches that a step would visit) and `state` (part 1, the matches
+  whose reads it hashes).
+- Why no result changes. The result of a discovery query is a set of rows: `backlog` makes a set of it, and `state`
+  sorts it. Each content read of `state` still runs with one thread, so two `state` files of one published version
+  stay equal (`(PA:one-thread)`).
+- The tests, in `v2/tests/unit/test_compare_locks.py`, in the default tier. The two command tests put a session
+  that records the thread count and the memory limit at each statement in place of the session of the tool. They
+  run on the fixture lake. Its saved config has the default caps (4 threads, 3GB), and those are also the caps
+  that the tool takes for a lake with no saved config. So a fixture saves a config with 3 threads and 2GB for the
+  test, and it saves the first config again after the test. A command that takes the default caps in place of
+  the saved caps then fails its test, and so does a command with one thread.
+  - `backlog`: each discovery query that runs sees 3 threads and 2GB, and the tracking query is one of them. Each
+    other statement sees one thread. The last statement of the command sees the caps of the tool.
+  - `state`: the same for the discovery queries of part 1, and each content read sees one thread.
+  - The read of one discovery query, with caps of 3 threads and 4GB on a plain DuckDB connection: the query sees
+    both values, and after it the connection has the caps of the tool, one thread and 3GB. So the limit goes
+    down after the query. The same holds after a query that fails.
+  - The caps of a run: a lake with a saved config of 3 threads and 2GB gives those, and a lake with no saved config
+    gives the default caps.
+
+  The two command tests must fail on the tree of `f649010f`, because each discovery query sees one thread there. The
+  plan watches both failures. The two other tests fail there because the tool has neither function.
+- The proof at the size of the live lake, on the Mac Mini, read-only, in the folder `dep2` (the Mac gate of §6). On
+  one published version of the live lake:
+  - the tool of `f649010f` fails with the error above;
+  - the tool of the new tree gives exit 0 and the six lines of D9 step 7;
+  - the wrapper of O8 gives a second file, and `diff` finds no difference between the two files;
+  - a scratch reader asks the new tool for the matches that each step would visit now, with the caps of a run,
+    and it reads the pairs that have a visit. It prints both counts for each card.
+
+  The first three show that the read ends at the live size. They do not show its result. The backlog of
+  2026-12-28 has no pair, so the two files hold no record. The number of all pairs counts the pairs with a visit
+  too, so a discovery result of nothing gives the same six lines (reviewer A showed it on a fixture lake). The
+  counts of the reader depend on the discovery result. With a backlog of no pair, each match that a step would
+  visit has a visit. So this part passes when, for each card, the matches that the step would visit are the
+  matches of its pairs with a visit, and the sum is the number of all pairs (771 on 2026-12-28). A difference
+  stops the task. The live config has the default caps, so the proof on the live lake does not show that the tool
+  reads the saved config: the two command tests show that. The Python environment is the one of the branch tree
+  in `dep2`: the second commit changes no file below `v2/src`, and its lock differs from that environment in the
+  version of `lakehouse` alone (P14 holds the check).
+- What the fix does not prove. `state` did not run on a lake of the live size: its content reads keep one thread,
+  and the runbook runs `state` on the rehearsal lake only. The tests cover the two commands that run a discovery
+  query today. A later subcommand that runs one must use the same helper, and no test forces that. A saved limit
+  above 3GB: the tool lowers the limit to 3GB after the query. A unit test does that after a small query. No
+  proof does it after a query that used more than 3GB, because the live config has 3GB. If DuckDB refuses the
+  lower limit there, the command ends with that error and writes no file, as on 2026-12-28. The run itself
+  executes the tracking query each night, in 42.7 s and with about 6 GiB of process memory at 169 matches in this
+  probe. When a larger lake brings a run to the same limit, the run fails and records it (§7).
+- What does not change. `_CAPS` stays one thread, with its reason. No file below `v2/src` changes, and no query of
+  the product changes. `computed`, `candidates`, `run-check`, `paths`, `static-part` and `diff` do not change.
+- The version. The second commit raises `version` in `v2/pyproject.toml` from 0.4.2 to 0.4.3 (`v2/AGENTS.md`: each
+  v2 cycle commit raises it). `uvx uv@0.13.7 lock` writes the new version of `lakehouse` into `v2/uv.lock`. The lock
+  must differ from the lock of `f649010f` in that version alone.
+- The documents. `v2/docs/ops/deploy.md`, "The proofs before a deploy ...": one sentence in "The call" names the
+  rule, and the text of step 3 of "Before the deploy" stays. The "Last updated" line of `TODO.md` names the fix.
+- The second commit and the Mac Mini. P14 decides which proofs run on the tree of the second commit. P15 decides
+  whether the Mac Mini gets 0.4.3 after the merge. The folder `dep2` stays until the proof at the size of the live
+  lake is done, and until the two reads after a deploy of 0.4.3 are done (the install, then its next nightly),
+  because the checks before a Mac step are functions of that folder. Then it is listed and removed on the owner's
+  yes (D9 step 7, "The end").
 
 ## 5. Verification
 
@@ -1295,12 +1462,51 @@ The output files go to the output folder of `dep2`.
 - The input content of the private matches after a run with the new lock. The proofs before the deploy are: equal
   content on the rehearsal lake (§5.2), and equal name matching on every real name (§5.3). The proof after the deploy
   is the rule of D9 step 7 for the first nightly.
-- `mlflow.pyfunc.load_model` on the serverless runtime, for a task that has no new work in the run of D9 step 6 (P11).
+- mlflow-skinny 3.18.2 on the serverless runtime: its install, its import, the registry access and each model
+  load (`MlflowClient` with `download_artifacts`, and `mlflow.pyfunc.load_model`). D9 step 6 does not run (O9),
+  so nothing of P11 is proven on Databricks. The unit tests and the seven checks of the root passed with the
+  new lock (§5.1). A later run of `compute_xg_shot_scores`, `preflight_spadl_vaep`, `compute_spadl_vaep` and
+  `compute_defcon_lite` shows this, and no more:
+  - *The install, by the result of a task.* Inferred, as in D5: a task whose environment cannot install the
+    exact pin fails. 25 tasks of the job use the `analytics` environment, not these four alone
+    (`terraform/modules/workflows/main.tf`), so the first run of any of them shows the install.
+  - *No model load, by a green result.* The xG loader and the DEFCON loader catch a failed import and a failed
+    load, and the task goes on with no model of the registry (`xg_shot_scorer.py:493-519`,
+    `defcon_lite_common.py:49-80`). xG then takes its weights from the UC Volume. DEFCON then trains for each
+    match, so it writes other scores. The VAEP loader and the DEFCON loader run only when their task finds new
+    work (R7). A VAEP preflight with no model fails its task (§7).
+  - *A model load, by the log of the task only.* The success lines are "Loaded xg_model_v3 @Champion from
+    MLflow", "Loaded VAEP @Champion models from MLflow" and "Loaded DEFCON @Champion from MLflow". A line "not
+    found in MLflow registry" or "mlflow not available" in a green task is a failed load.
+
+  So a green run alone is no proof of the pin. The proof is the success line of each of the three loaders.
 - authlib, boto3 and huggingface-hub in the deployed HF Space (§7).
 
 ### 5.5 After the merge
 
-D9 steps 2 to 8, each with its stated result.
+D9 steps 2 to 8, each with its stated result. Step 6 does not run (O9).
+
+### 5.6 The proofs of the second commit (D13)
+
+By the recommendation of P14. The tree is the tree of the branch of D13.
+
+- The scope check. `git diff --name-only f649010f` names no file below `v2/src`, `v2/dbt` or `v2/deploy`, and the
+  lock differs from the lock of `f649010f` in the version of `lakehouse` alone. When this check fails, the owner
+  hears it first, and each proof of §5.1 to §5.3 that reads the changed part runs again.
+- On the AI-PC: `ruff check`, `ruff format --check` and pyright for v2; the test file of the tool with the tests of
+  D13, each command test seen red on the tree of `f649010f` first; the guard of the skip-key hold; each unit
+  test that reads `v2/pyproject.toml` or `v2/uv.lock`; and the guard of the job image (D12,
+  `tests/unit/test_job_image_collects.py`), because the commit changes a test file and the script that it loads,
+  and the image holds both.
+- On the Mac Mini: the proof at the size of the live lake (D13).
+- In the pull request: v2 CI on its three systems. The changed files start no other workflow: the path lists of
+  Python CI and of Terraform Apply name none of them.
+- Reviewers A and B review this amendment with the plan, and then the implementation.
+- Not again: the full tier on the Mac Mini, the rehearsal lake (§5.2), the proofs of §5.3 and the live HF tiers.
+  They prove the libraries of the lock and the code of the product, and the second commit changes neither. The
+  live HF tiers also need a test tree that the job image can collect (O7, D12), and the second commit changes
+  that tree. The guard of D12 is the check of that collection: it runs on the AI-PC before the commit and in v2
+  CI. So no HF tier runs again.
 
 ## 6. Owner gates
 
@@ -1338,13 +1544,24 @@ Each of these needs the owner's yes:
 - the dismissal of the 28 alerts (D9 step 4);
 - the `workflow_dispatch` run of `cve-blocker-review.yml` (D9 step 5);
 - the run of the four Databricks tasks, and the read of the registry from the AI-PC for the load probe (D9 step 6);
+  this gate is not asked, by the owner's decision O9;
 - the deploy to the Mac Mini (D9 step 7); the gate names the number of backlog pairs of each kind, and the state of
-  the newest run.
+  the newest run;
+- for D13 (O8): the commit, the push, the pull request and the squash merge of the second commit, each on its own.
+  The proof at the size of the live lake is a read of the live lake under the Mac gate above, with its files in
+  `dep2`. The removal of `dep2` comes after that proof, after the first nightly is judged, and after the two
+  reads that follow a deploy of 0.4.3 (the install, then its next nightly), on the owner's yes.
+  By P15, the deploy of 0.4.3 to the Mac Mini after that merge is a gate of its own at that time. It comes after
+  the owner has judged the first nightly of 0.4.2 (D9 step 7): after a deploy of 0.4.3, `--rollback` goes to
+  0.4.2 and no longer to 0.4.1. The merge of the second commit starts v2 CI on `main` and no other workflow: no
+  wheel upload, no Terraform Apply and no Lakebase Maintenance.
 
-### 6.1 The decisions P1 to P13
+### 6.1 The decisions P1 to P15
 
 The owner took the recommendation for each of P1 to P13 on 2026-12-25, with the approval of revision 9. Each item
-keeps its text as the record of the choice and of its alternative.
+keeps its text as the record of the choice and of its alternative. Revision 13 added P14 and P15 for D13. The
+owner took the recommendation for each of the two on 2026-12-28, with the approval of revision 15. The text of
+D13, of §5.6 and of the gate bullet of §6 follows the recommendation of each, so the answer changes no other text.
 
 - **P1. pyyaml in the root lock.** O2 closes #680 (pyyaml 6.0.4). The root lock then stays at 6.0.3, which
   CVE-2026-142207 affects (R7). Recommendation: take 6.0.5 in the root relock of D5. The cost is one more package in
@@ -1435,7 +1652,7 @@ keeps its text as the record of the choice and of its alternative.
   task graph and the last run times, and it brings both to the owner at the gate. Alternative 1: the four tasks with
   no load probe. Alternative 2: a one-off run on serverless that calls the two loaders, by the pattern of
   `scripts/submit_psxg_oneshot.py`. It needs a new entry point in the wheel, so a wheel bump, which D5 avoids
-  (`TODO.md` D67).
+  (`TODO.md` D67). By the owner's decision O9 of 2026-12-28, the run and the probe do not happen (§5.4).
 - **P12. The proof tool as a file of the repository.** The rehearsal and the read-only proofs need a tool (D11).
   Recommendation: commit it as `v2/scripts/compare_locks.py` with a unit test, and name it in `v2/docs/ops/deploy.md`
   as the check before a deploy that bumps a name-matching library, dbt-duckdb, cryptography or zstandard. Then no
@@ -1446,6 +1663,22 @@ keeps its text as the record of the choice and of its alternative.
 - **P13. The limit of open version pull requests for `/v2`.** O6 names the limit of 5 as the cause of the blocked
   queue. One group, each open major and the authlib pull request share that limit. Recommendation: 10 (D4). The
   alternative: keep 5; five open pull requests then stop the weekly group again.
+- **P14. The proofs of the second commit (D13).** The tree rule of the plan repeats the proofs of a tree when a file
+  of `v2` changes before the commit. The second commit changes the proof tool, its tests, one sentence of the
+  runbook, the version, and the version of `lakehouse` in the lock. Recommendation: §5.6. The proofs that read what
+  changed run, and the scope check shows that the rest of the tree is the proven tree of `f649010f`. Alternative:
+  each proof of §5.1 to §5.3 again on the new tree, with the full tier on the Mac Mini, the rehearsal lake and the
+  live HF tiers. That needs about one more day and the three HF gates again, and it shows nothing that the scope
+  check does not show. The owner took the recommendation on 2026-12-28.
+- **P15. The Mac Mini after the merge of the second commit.** The install then runs 0.4.2, and `main` holds 0.4.3.
+  The two differ in the proof tool, its tests, the runbook sentence and the version. Recommendation: deploy 0.4.3 to
+  the Mac Mini after that merge and after the owner has judged the first nightly of 0.4.2, on the owner's yes at
+  that time, by "Deploy a release" of the runbook. The order keeps `--rollback` on 0.4.1 until that nightly is
+  judged. No named library moves, so the proofs before a deploy of D11 and the backlog read do not apply. The
+  install then runs the tree of `main`, and the next cycle starts from that state. Alternative: the Mac Mini
+  stays on 0.4.2 until the next cycle deploys. The install does not run the tool, so nothing fails; the build line
+  of `lakehouse status` then names a tree that is not the tree of `main`. The owner took the recommendation on
+  2026-12-28.
 
 ## 7. Out of scope (the owner can change each)
 
@@ -1457,8 +1690,9 @@ given.
 - **`scripts/submit_ac1_oneshot.py`.** Its hand-kept mirror of the environment pins is stale (R7). A correct fix syncs
   every pin and adds a guard. v1 retires within weeks (O2).
 - **The model loaders that return no model without an error** (R7). The xG task and the DEFCON task continue without
-  the model; the VAEP preflight fails its task. The check of D5 reads the success line of each loader that ran (P11).
-  The cycle does not change the loaders.
+  the model; the VAEP preflight fails its task. The check of D5 would read the success line of each loader that
+  ran (P11). By O9 that check does not run, so no check of this cycle reads those lines, and a green task can
+  hide a failed load (§5.4). The cycle does not change the loaders.
 - **The order of the steps in `python-ci.yml`** (deploy before audit, R3). After D5 and D6 the audit on `main` is
   green.
 - **The HF deploy.** The cycle deploys to the Mac Mini only. authlib, boto3 and huggingface-hub run only in HF mode.
@@ -1499,6 +1733,11 @@ given.
   candidates and can change links.
 - **A wheel bump** (D5).
 - **A re-key cycle** for duckdb 2.0.1, numpy 2.5.5, pyarrow 27.0.0, silly-kicks and xxhash 4.1.0.
+- **The cost of the tracking discovery query in a run.** Each nightly runs that query over the whole view
+  `fct_tracking_frames` (D13: 42.7 s and about 6 GiB of process memory at 169 matches, in the probe). A cheaper
+  query is a change of a control query of the product. D13 does not change it.
+- **`state` on a lake of the live size.** The runbook runs `state` on the rehearsal lake only. Its content reads
+  with one thread are not proven at the live size (D13).
 - The DuckDB leak check is the next cycle, with its own spec. Task 20 Steps 8 and 9 and Task 27 of the local-install
   plan stay open.
 
@@ -1531,9 +1770,10 @@ given.
   record that shows a change of visibility of a match in a run (D9 step 7).
 - Whether the VAEP loader and the DEFCON loader run outside Databricks with the sign-in of the session (P11). No code
   under `src/ingestion` sets the registry address, so the probe may need the variable `MLFLOW_REGISTRY_URI`. If a
-  loader cannot run, that task stays unproven until its first run with new work, and the owner is told.
+  loader cannot run, that task stays unproven until its first run with new work, and the owner is told. By O9
+  the probe does not run, so this point was not read.
 - The task graph of the four tasks, whether a run of selected tasks is possible on the dev job, and the run times
-  (P11).
+  (P11). By O9 the job was not read, so this point stays open.
 - The time of `check-blockers` with 115 entries against its limit of 45 minutes (§5.1).
 - Whether a figure of the v1 app renders text that a user controls (P7). The facts of R7 about the compile come from a
   reading of `scripts/manage_space.py`; no compile ran.
@@ -1873,3 +2113,71 @@ the same counts before and after.
   need the owner.
 - A, not a finding: the sentence "Each other proof ... had passed on that tree" was not exact. It now names the
   exception.
+
+### The first Dependabot jobs after the merge (2026-12-28)
+
+D9 steps 3 to 5. The merge `f649010f` started ten Dependabot jobs, and each ended green.
+
+- Dependabot closed eight of the thirteen old pull requests by itself (#701, #684, #682, #677, #681, #679, #680 and
+  #683). The author closed the other five on the owner's yes, each with the comment of its group (#687, #686, #685,
+  #700 and #692).
+- The wait counts 7 times 24 hours from the upload of a release. boto3 1.45.6, types-boto3 1.45.6 and authlib 1.10.0
+  were inside it at the time of the jobs. No job opened a pull request for a held library.
+- One difference from the expectation of D4. The update of pyarrow-stubs from 26.0.1.20261216 to 26.0.1.20261221
+  came as a single pull request (#703), and not in the group `v2-minor-patch`. The job log says
+  `Nothing to update for Dependency Group: 'v2-minor-patch'` in the group phase, and then
+  `Submitting pyarrow-stubs pull request for creation`. The cause is inferred and not verified: a change in the
+  fourth part of a version alone is no `minor` and no `patch` update for the `update-types` of the group. The owner's
+  answer (the label is verbatim): "Accept single PRs (Recommended)". The policy does not change. Such an update
+  comes as a single pull request, and it counts toward the limit of 10.
+- The 28 alerts are dismissed, each with the comment of its entry. Alert 205 is `fixed`, and no alert is open (D9
+  step 4). The run of the weekly review on `main` was green in its three jobs (D9 step 5).
+
+### The stop of the backlog read (2026-12-28)
+
+D9 step 7. The newest run had an end, and no failure record waited. Then `backlog` failed on the live lake with the
+error of D13, and it wrote no file. The task stopped there, and the author made no fix. A read-only probe gave the
+evidence of D13.
+
+- The owner chose O8. The author ran the tool one time through a scratch wrapper in `dep2` that puts
+  `ResourceCaps(threads=4)` in place of `_CAPS`. The result: 0 of 771 pairs are in the backlog. The deploy gate of D9
+  step 7 named those numbers, and the owner approved the deploy of `f649010f`. The deploy ran on 2026-12-28 at
+  15:52Z, after v2 CI of `main` ended green. The Mac Mini runs release `89780a94` (0.4.2), `doctor` passes each
+  check, and no task or service definition is stale.
+- Revision 16 records the owner's approval of revision 15 and the answers to P14 and P15, of 2026-12-28 (the
+  header block of that day, and §6.1). The owner also decided that pull request #703 stays open until the
+  second commit is merged. Revision 16 changes no decision, no pin and no step.
+- Revision 15, after round 13 (A: `APPROVE`, B: `APPROVE`, no finding in the spec). It makes one sentence exact in
+  D13 and in §6: the removal of `dep2` waits for both reads after a deploy of 0.4.3, the install and its next
+  nightly (plan round 8, A DEP2-PLAN-16).
+- Revision 14 answers review round 12 (A: `APPROVE`, B: `APPROVE`). A DEP2-SPEC-29 and B DEP2-SPEC-29: the command
+  tests run with a saved config of 3 threads and 2GB. A DEP2-SPEC-30: D13 says what the live comparison shows, and
+  a reader records counts that depend on the discovery result. A DEP2-SPEC-31: §5.6 names the guard of the job
+  image. B DEP2-SPEC-30: §6.1 says that P14 and P15 are open. From the plan round: the second commit starts v2 CI
+  alone, and the deploy of 0.4.3 waits for the judged first nightly of 0.4.2 (§6, P15). D13 also names the limit
+  of a saved memory limit above 3GB.
+- Revision 13 adds O8, D13, §5.6, P14, P15, one gate bullet of §6 and two items of §7. It changes no pin and no
+  other decision.
+- A fault of the author's process. D11 gave `backlog` to the runbook for the live lake, and no step of §5.3 ran it
+  there before the merge. The repository asks for a check at the size of production (`AGENTS.md`, "Benchmark with
+  production-scale data"). D13 has that proof for the fix.
+- Not in this cycle: a change of the discovery query of the product (§7).
+
+### The proof on Databricks (2026-12-28)
+
+- The owner's decision O9, word for word: "databricks auth is not happening, I am remote, and there is no need to
+  waste compute resources on it either way".
+- Before it: the sign-in of the session to Databricks was not valid (the refresh token), and only the owner can
+  sign in. The session asked the owner for it on 2026-12-28. No read of the job and no run happened.
+- What the cycle did on Databricks: the Terraform Apply of `f649010f` put `mlflow-skinny==3.18.2` into the
+  `analytics` environment of the job, and Python CI deployed the wheel 0.5.125 again. Both runs ended green.
+- What stays unproven: §5.4. The dev schedule is paused, so no run uses the pin until a person starts one.
+- This is the owner's change of scope. D5, D9 step 6, P11 and the gate list of §6 keep their text as the record
+  of the design, each with a line on O9. Revision 17 changes no pin and no other decision.
+- The review of this record (round 2 of the implementation review of D13; A: `APPROVE`, B: `APPROVE`, no code
+  finding). A DEP2-SPEC-32 and B DEP2-IMPL-05: the record called the first run of one of the four tasks "the
+  first proof". That was false for a model load: the xG loader and the DEFCON loader go on without the model,
+  and the task stays green. Revision 18 says in §5.4 what a run proves, which failed load stays green, and which
+  log line shows a real load; D5, §7 and `TODO.md` agree with it. The install is not a matter of the four tasks
+  alone: 25 tasks use the environment (A). A DEP2-SPEC-33 and B DEP2-IMPL-06: D5 marks "no run has used it" as
+  inferred. A DEP2-PLAN-17 and B DEP2-IMPL-06: the plan's paragraph "Architecture", §5.5 and §8 name O9.
