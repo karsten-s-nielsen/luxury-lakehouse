@@ -42,7 +42,7 @@ lakehouse = "lakehouse.cli:main"
 dev = [
     "import-linter==2.18",
     "pip-audit==2.10.1",
-    "pyarrow-stubs==26.0.1.20261216",
+    "pyarrow-stubs==26.0.1.20261221",
     "pyright==1.1.414",
     "pytest==9.2.0",
     "pytest-benchmark==5.3.1",

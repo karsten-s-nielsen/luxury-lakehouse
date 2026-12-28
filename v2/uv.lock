@@ -1029,7 +1029,7 @@ requires-dist = [
 dev = [
     { name = "import-linter", specifier = "==2.18" },
     { name = "pip-audit", specifier = "==2.10.1" },
-    { name = "pyarrow-stubs", specifier = "==26.0.1.20261216" },
+    { name = "pyarrow-stubs", specifier = "==26.0.1.20261221" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-benchmark", specifier = "==5.3.1" },
@@ -1504,14 +1504,14 @@ wheels = [
 
 [[package]]
 name = "pyarrow-stubs"
-version = "26.0.1.20261216"
+version = "26.0.1.20261221"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pyarrow" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/df/01/28685accd893329c37bf15d4b9051c8811ce2440625567893aca78d30c28/pyarrow_stubs-26.0.1.20261216.tar.gz", hash = "sha256:68ca5f68514014f8f6812e293682d57635371335054c7105bc3dcc39a30130cd", size = 379497, upload-time = "2026-12-16T05:57:05.421Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6f/e7/fbbfa6e00c964cb467e6bb6772b1a320658bfadbae6673b0b53e5507627e/pyarrow_stubs-26.0.1.20261221.tar.gz", hash = "sha256:ac843ab21b0d38d3e7c463710cae5bc43a40222d9789c5a649845ada02495f52", size = 379829, upload-time = "2026-12-21T02:36:26.356Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fb/14/07bad3aca13521c710c02443dbf10b7d7fbbde6680a0e6d68b8e2d2888cb/pyarrow_stubs-26.0.1.20261216-py3-none-any.whl", hash = "sha256:dcdb437a3f012472c62fb902da229ee08a30b3ef008fd018a48e2408fd5016f4", size = 247062, upload-time = "2026-12-16T05:57:04.055Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/5d/4429ef69e05c332822ecbb92bf9b3a7303c266dcc23d33f7659ae3888df7/pyarrow_stubs-26.0.1.20261221-py3-none-any.whl", hash = "sha256:f915ce9e2ee9ed6f8fb5d8af51c613688a8ab1c25b01db9f73044a4edf21440c", size = 247073, upload-time = "2026-12-21T02:36:24.608Z" },
 ]
 
 [[package]]
