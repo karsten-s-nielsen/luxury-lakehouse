@@ -12,7 +12,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 from lakekit import Clock, FakeLedger, LedgerStorage, lake_roots
+from ledgerkit import REPO, FakeApi
 
 from lakehouse.errors import IntegrityError, LeaseLedgerError, LeaseLostError, LeaseMarkerError
 from lakehouse.storage.lease import (
@@ -25,7 +27,7 @@ from lakehouse.storage.lease import (
     lease_key,
     marker_key,
 )
-from lakehouse.storage.ledger import LedgerEntry
+from lakehouse.storage.ledger import HubLedger, LedgerEntry
 
 T = datetime(2026, 11, 1, 4, 0, tzinfo=UTC)
 
@@ -225,4 +227,36 @@ def test_assert_held_fails_closed_on_a_ledger_outage(tmp_path: Path) -> None:
     assert lease is not None
     ledger.head_error = ConnectionError("hub down")
     with pytest.raises(LeaseLostError, match="cannot confirm"):
+        lease.assert_held()
+
+
+def _hub_storage(tmp_path: Path, api: FakeApi) -> LedgerStorage:
+    """A storage that fences its lease on the real `HubLedger`, over the fake Hub client."""
+    api.tmp.mkdir(parents=True, exist_ok=True)
+    return _storage(tmp_path, HubLedger(api, REPO))  # type: ignore[arg-type]
+
+
+def test_a_network_failure_of_the_ledger_read_stops_the_acquisition(tmp_path: Path) -> None:
+    """A ledger file that the Hub did not send is not a fresh ledger: the acquisition stops before any commit."""
+    api = FakeApi(tmp_path / "hub", download_error=LocalEntryNotFoundError("planted: the Hub did not answer"))
+    storage = _hub_storage(tmp_path, api)
+    with pytest.raises(LeaseLedgerError, match="LocalEntryNotFoundError"):
+        Lease.acquire(storage, holder_id="h", run_id="r1", clock=Clock(T))
+    assert _lease_objects(storage) == []
+    assert _skips(storage) == []
+
+
+def test_a_network_failure_of_the_ledger_read_stops_a_held_lease(tmp_path: Path) -> None:
+    """A held lease reads the ledger again at each check. A read that the Hub did not answer is an unreadable
+    ledger, and not a ledger that names no generation."""
+    api = FakeApi(tmp_path / "hub")
+    storage = _hub_storage(tmp_path, api)
+    lease = Lease.acquire(storage, holder_id="h", run_id="r1", clock=Clock(T))
+    assert lease is not None
+    api.files["c8"] = api.files[api.head_sha]  # a new head commit with the same entry
+    api.head_sha = "c8"
+    lease.assert_held()
+    api.head_sha = "c9"  # one more new head, and the Hub does not send its file
+    api.download_error = LocalEntryNotFoundError("planted: the Hub did not answer")
+    with pytest.raises(LeaseLostError, match="unreadable: LocalEntryNotFoundError"):
         lease.assert_held()

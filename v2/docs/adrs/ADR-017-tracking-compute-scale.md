@@ -8,6 +8,8 @@ pending the owner's commit approval. Item 8 (line_breaking) records the Mac e2e 
 2026-11-23). Amended 2026-11-23 (item 9): pitch_control and shape_graphs are excluded from the default run. Amended 2026-11-23 (item 4): the key reads push the match filter down.
 Amended 2026-11-26 (see the amendment at the end): the two scorers are in the default run again, the frame has one
 row order, the run checks its budget against the job's own limit, and the calibration reads from the lake.
+Amended 2026-12-25 (see the second amendment at the end): a skip-key library moves only in a re-key cycle, and the
+weekly review reports its age.
 
 ## Context
 
@@ -238,3 +240,59 @@ starts no visit in the last 1 950 s before a hard deadline. So a run that reache
 tracking match fewer (in each of the six runs, one written visit started in that window), and it abandons no
 visit. One value serves both layers: line_breaking can start new matches for about 5 250 s of its reserve (7 200
 less 1 950), about 220 matches at its median.
+
+## Amendment (2026-12-25, Dependabot resolution cycle)
+
+Spec `docs/superpowers/specs/2026-12-25-dependabot-resolution-design.md` of the repository root (D2, R4; owner
+decisions O1, O4 and P6 of 2026-12-25). This amendment extends item 4. The library versions are a part of the skip
+key. Until now no rule said when one of them can change. Now a rule does.
+
+**Why.** A change of one library version changes the key of every tracking match, so each match computes again.
+Dependabot pull request #672 (pyarrow 26.0.0 to 26.0.1, a patch release) re-keyed the 169 tracking matches of the Mac
+lake. The work took nine long nightlies. A new re-key costs about 13.5 h on the Mac lake, which is about 4 nightlies
+at the layer budget of 12,300 s. For the 91 tracking matches of the HF lake it costs about 21.3 h. Both numbers are
+inferred from one measured run (44 matches in 3 h 31 min) and from the calibration of this ADR. A rollback of such a
+release re-keys back, so it costs the same time again.
+
+**The hold.** `TRACKING_LIBRARIES` names ten libraries.
+
+- Six are direct pins of `pyproject.toml`: defusedxml, duckdb, numpy, pyarrow, silly-kicks and xxhash. The `/v2`
+  entry of `.github/dependabot.yml` has one `ignore` item for each, with the three version update types (major,
+  minor and patch). So Dependabot opens no version pull request for them. A security update still arrives, because
+  an item of that form does not stop it.
+- Four are transitive: numba, llvmlite, scipy and pandas. Dependabot opens no version pull request for them. Only a
+  relock can move them, for example when another package raises a requirement.
+
+**The two guards** are in `tests/unit/test_skip_key_hold.py`.
+
+- Guard 1 (`test_the_hold_list_equals_the_direct_skip_key_libraries`): the hold list equals the direct skip-key
+  libraries, and each item has the one form that keeps the security updates. It fails when a library joins the key
+  with no hold, and when a hold stays for a library that left the key.
+- Guard 2 (`test_the_lock_holds_exactly_the_recorded_versions`): `uv.lock` holds exactly the one version that
+  `skip-key-hold.toml` records for each of the ten. So each change of one of the ten in the lock turns v2 CI red: a
+  security update, a grouped pull request that moves a transitive library, or a manual relock. The pull request
+  stays red until a commit changes the record.
+
+**The re-key cycle** is the only way a skip-key library moves. It moves all outdated skip-key libraries together,
+and it changes the record in the same commit. Four conditions start one: a security update on one of the ten that
+the owner accepts; a fix that v2 needs; a cycle that changes the code digest of every step in any case; or the bound
+below. The procedure is in `docs/ops/deploy.md`, "The re-key cycle of the skip-key libraries".
+
+**The weekly table.** The job `check-v2-blockers` of the weekly review (ADR-020) runs `scripts/held_versions.py`.
+The script writes one row for each of the ten libraries: the locked version, the newest release, and the days
+behind. The days behind are the whole days since the upload of the oldest release that counts and is newer than the
+locked version. Only a final release counts. A pre-release, a dev release and a yanked release do not count. A
+release at or above a version that `dependency-caps.toml` records as capped does not count while that record
+stands. The table shows such a release in a column of its own, with its age. pandas 3 is such a release: taipy-gui
+caps pandas below 3.
+
+**The bound (P6).** The step is red when a library is more than 180 days behind. On 2026-12-25 the largest number
+was 45 before 13:46Z and 46 after it: the lock holds xxhash 4.0.2, and xxhash 4.1.0 is from 2026-11-09T13:46Z. The
+number of xxhash is 180 on 2027-05-08, a Saturday, and the scheduled review runs on Mondays. So the first red
+scheduled run is that of Monday 2027-05-10, if no re-key cycle runs before.
+
+**Rejected.**
+
+- *duckdb 2.0.1 and xxhash 4.1.0 in this cycle* (O1). Each of them re-keys every match, so the owner holds both.
+- *A hold with no notice.* A hold that nothing reports becomes permanent, and nobody decides that. The weekly table
+  and the bound make the age of the hold visible.

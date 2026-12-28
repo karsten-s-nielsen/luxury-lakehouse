@@ -100,7 +100,7 @@ class S3Client(Protocol):
 
 
 class BucketApi(Protocol):
-    """The part of `huggingface_hub.HfApi` (2.3.0) that `HfStorage` uses, with the same signatures."""
+    """The part of `huggingface_hub.HfApi` (2.8.0) that `HfStorage` uses, with the same signatures."""
 
     def batch_bucket_files(
         self,

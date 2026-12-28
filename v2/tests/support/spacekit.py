@@ -29,8 +29,10 @@ class FakeSpaceApi:
         runtimes: Mapping[str, Sequence[tuple[str, str | None]]] | None = None,
         variables: Mapping[str, Mapping[str, str]] | None = None,
         events: list[str] | None = None,
+        download_error: BaseException | None = None,
     ) -> None:
         self.stamps = dict(stamps or {})
+        self.download_error = download_error  # `hf_hub_download` raises it, after the call is recorded
         self.runtimes = {repo: list(stages) for repo, stages in (runtimes or {}).items()}
         self.variables = dict(variables or {})
         self.events = events if events is not None else []
@@ -44,6 +46,8 @@ class FakeSpaceApi:
 
     def hf_hub_download(self, repo_id: str, filename: str, *, repo_type: str, token: str | None, cache_dir: str) -> str:
         self._call("download", repo_id, token)
+        if self.download_error is not None:
+            raise self.download_error
         stamp = self.stamps.get(repo_id)
         if stamp is None or filename != BUILD_FILE:
             # the error reads the response's headers and request: a 404 with neither is enough

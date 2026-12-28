@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-__all__ = ["V2_ROOT", "docstring_nodes", "load_script"]
+__all__ = ["V2_ROOT", "docstring_nodes", "load_script", "third_party_imports"]
 
 V2_ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,6 +27,36 @@ def load_script(name: str) -> ModuleType:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _import_module_name(node: ast.AST) -> str | None:
+    """The literal name that a call of `import_module` loads; the call is by the name or by an attribute. None for
+    another node, for a name that is no literal, and for a relative name (it starts with a dot)."""
+    if not isinstance(node, ast.Call) or not node.args:
+        return None
+    called = node.func
+    name = called.id if isinstance(called, ast.Name) else called.attr if isinstance(called, ast.Attribute) else None
+    first = node.args[0]
+    if name != "import_module" or not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+        return None
+    return None if first.value.startswith(".") else first.value
+
+
+def third_party_imports(source: str) -> set[str]:
+    """Each top-level module that `source` imports and that the standard library does not hold. An import is an
+    import statement, or a call of `import_module` with a literal name that is not relative."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            roots = {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
+            roots = {node.module.split(".")[0]}
+        elif (loaded := _import_module_name(node)) is not None:
+            roots = {loaded.split(".")[0]}
+        else:
+            continue
+        found |= roots - set(sys.stdlib_module_names)
+    return found
 
 
 def docstring_nodes(tree: ast.AST) -> set[int]:

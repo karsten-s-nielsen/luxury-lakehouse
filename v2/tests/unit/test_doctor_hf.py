@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from clikit import Cli, refused_commands
+from huggingface_hub.errors import LocalEntryNotFoundError
 from lakekit import LakeKit
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 from spacekit import FakeJobs, FakeSpaceApi
@@ -175,6 +176,16 @@ def test_doctor_hf_warns_when_the_spaces_run_different_builds(kit: LakeKit) -> N
     api.stamps[TARGET.job_space] = _stamp("8" * 40)
     result = _results(_context(_lake(kit), api, FakeJobs()))["hf.space"]
     assert result.result == "warn" and result.fix is not None and "lakehouse deploy hf-job" in result.fix
+
+
+def test_doctor_hf_names_a_network_failure_and_no_missing_file(kit: LakeKit) -> None:
+    """A stamp read that the Hub did not answer is a failed check. It is not a Space that has no stamp."""
+    api = _api()
+    api.download_error = LocalEntryNotFoundError("planted: the Hub did not answer")
+    result = _results(_context(_lake(kit), api, FakeJobs()))["hf.space"]
+    assert result.result == "fail"
+    assert "LocalEntryNotFoundError" in result.detail and "planted: the Hub did not answer" in result.detail
+    assert "has no BUILD.json" not in result.detail
 
 
 def test_doctor_hf_warns_on_a_suspended_job(kit: LakeKit) -> None:

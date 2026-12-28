@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from huggingface_hub import CommitOperationAdd
-from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError, RemoteEntryNotFoundError, RepositoryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, RemoteEntryNotFoundError, RepositoryNotFoundError
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from lakehouse.errors import ConfigError, IntegrityError, LedgerConflictError, LedgerUnavailableError
@@ -66,7 +66,7 @@ class LeaseLedger(Protocol):
 
 
 class LedgerApi(Protocol):
-    """The part of `huggingface_hub.HfApi` (2.3.0) that `HubLedger` uses, with the same signatures."""
+    """The part of `huggingface_hub.HfApi` (2.8.0) that `HubLedger` uses, with the same signatures."""
 
     def repo_info(self, repo_id: str, *, repo_type: str | None = ...) -> Any: ...
 
@@ -124,8 +124,11 @@ class HubLedger:
     def _read(self, sha: str) -> LedgerEntry | None:
         try:
             path = self._api.hf_hub_download(self._repo, LEDGER_FILE, repo_type=REPO_TYPE, revision=sha)
-        except (EntryNotFoundError, RemoteEntryNotFoundError):
-            return None  # a fresh ledger: no generation committed yet
+        except RemoteEntryNotFoundError:
+            # The Hub answered, and the file is absent: a fresh ledger, with no generation committed yet.
+            # `LocalEntryNotFoundError` is a network failure (the Hub did not answer and no cache holds the file). It
+            # must raise: a ledger that could not be read is never a fresh ledger.
+            return None
         try:
             return LedgerEntry.model_validate_json(Path(str(path)).read_bytes())
         except ValidationError as exc:

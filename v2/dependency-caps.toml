@@ -1,0 +1,21 @@
+# The version caps of v2: a package whose newer versions another dependency refuses (Dependabot spec of 2026-12-25).
+# The weekly job check-v2-blockers reads this file. scripts/cve_blockers.py fails when a capped version resolves:
+# then remove its record here, and the major-only `ignore` item in .github/dependabot.yml of a direct dependency.
+# scripts/held_versions.py does not count a capped release as days behind while its record stands (D2 item 8).
+# The probe fails when this file is absent or has no record. The commit that ends the last cap changes that rule.
+# The commit that ends a cap also changes test_dependency_caps.py and the tests that the comment of its record names.
+
+# tests/unit/test_dependabot_policy.py names rapidfuzz in test_the_major_only_items_equal_the_direct_caps, in
+# test_a_cap_without_its_item_is_found and in test_the_probe_plans_each_recorded_cap_on_the_real_project.
+[[cap]]
+package = "rapidfuzz"
+first_capped = "4.0.0"
+requirement = "metricflow requires rapidfuzz<4.0,>=3.0, and dbt-core requires metricflow"
+ends_when = "v2 takes a dbt-core whose metricflow allows rapidfuzz 4"
+
+# tests/unit/test_dependabot_policy.py names pandas in test_the_probe_plans_each_recorded_cap_on_the_real_project.
+[[cap]]
+package = "pandas"
+first_capped = "3.0.0"
+requirement = "taipy-gui requires pandas<3"
+ends_when = "v2 takes a taipy-gui that allows pandas 3; pandas is a skip-key library, so it moves in a re-key cycle"

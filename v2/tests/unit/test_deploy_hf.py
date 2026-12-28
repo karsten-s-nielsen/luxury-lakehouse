@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from gitkit import VERSION, commit_v2, git, make_space_repo
+from huggingface_hub.errors import LocalEntryNotFoundError
 from pydantic import SecretStr
 from spacekit import FakeJobs, FakeSpaceApi
 
@@ -271,3 +272,20 @@ def test_rollback_deploys_previous_and_stops_when_previous_is_empty(repo: Path) 
     result = _deploy(repo, "ops", api, rollback=True)
     back = api.uploaded[TARGET.ops_space]
     assert result.ok and back.commit == first and back.previous == second.build_ref()
+
+
+def test_a_network_failure_of_the_stamp_is_not_a_first_deploy(repo: Path) -> None:
+    """`hf_hub_download` raises `LocalEntryNotFoundError` when the Hub does not answer. A deploy must not take that
+    for a Space with no stamp: it would record no earlier build, and the rollback floor would be wrong."""
+    planted = "planted: the Hub did not answer"
+    api = FakeSpaceApi(download_error=LocalEntryNotFoundError(planted))
+    with pytest.raises(LocalEntryNotFoundError, match=planted):
+        hf.space_stamp(api, TARGET.ops_space, TOKEN)
+    with pytest.raises(LocalEntryNotFoundError, match=planted):
+        _deploy(repo, "ops", api)
+    assert api.uploads == {}
+
+
+def test_a_space_without_a_stamp_has_none() -> None:
+    """The Hub answered, and the Space's repo has no `BUILD.json`: the first deploy with this command."""
+    assert hf.space_stamp(FakeSpaceApi(), TARGET.ops_space, TOKEN) is None

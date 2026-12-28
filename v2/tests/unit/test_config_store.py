@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+from filelock import FileLock
 
+from lakehouse.config import store as store_module
 from lakehouse.config.model import Settings, load_defaults
 from lakehouse.config.store import CONFIG_KEY, ConfigLock, ConfigStore
-from lakehouse.errors import StaleSaveError
+from lakehouse.errors import ConflictError, StaleSaveError
 from lakehouse.storage.keys import RootMap, StorageRootInfo
 from lakehouse.storage.local import LocalStorage
 from lakehouse.storage.roots import ResolvedRoots, init_lake
@@ -153,3 +155,17 @@ def test_config_lock_is_shared_per_lake(tmp_path: Path) -> None:
     with first:
         assert second.locked()
     assert not second.locked()
+
+
+def test_a_held_config_lock_gives_a_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another process holds the lock file for longer than the timeout: the save is a `ConflictError` (CLI exit 3)
+    and writes nothing. The raw `FileLock` stands for the other process. After the release the same save succeeds."""
+    settings, version = _seeded(tmp_path).load()
+    monkeypatch.setattr(store_module, "_LOCK_TIMEOUT_S", 0.05)  # the store reads it when it builds its lock
+    store = _store(tmp_path)
+    with FileLock(tmp_path / "lake" / ".locks" / "config.lock"):
+        with pytest.raises(ConflictError, match="another process holds the config lock"):
+            store.save(_toggled(settings, False), expected_version=version, operator="alice")
+        assert store.load()[1] == 1
+    assert store.save(_toggled(settings, False), expected_version=version, operator="alice") == 2
+    assert store.load()[1] == 2

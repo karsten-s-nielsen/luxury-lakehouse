@@ -9,80 +9,16 @@ error propagates.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
-import httpx2
 import pytest
-from huggingface_hub.errors import HfHubHTTPError, RemoteEntryNotFoundError, RepositoryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+from ledgerkit import REPO, FakeApi, T, http_error
 
 from lakehouse.errors import ConfigError, IntegrityError, LedgerConflictError, LedgerUnavailableError
 from lakehouse.storage import hf
-from lakehouse.storage import ledger as ledger_module
 from lakehouse.storage.ledger import HubLedger, LedgerEntry
 from lakehouse.storage.roots import open_storage, resolve_roots
-
-REPO = "ns/lake-test-control"
-T = datetime(2026, 11, 1, 2, 0, tzinfo=UTC)
-
-
-def _http_error(cls: type[HfHubHTTPError], status: int) -> HfHubHTTPError:
-    request = httpx2.Request("POST", "https://huggingface.co/api/datasets/ns/lake-test-control/commit/main")
-    return cls(f"HTTP {status}", response=httpx2.Response(status, request=request))
-
-
-@dataclass
-class _Info:
-    sha: str | None
-    last_modified: datetime | None
-
-
-@dataclass
-class _Commit:
-    oid: str
-
-
-@dataclass
-class FakeApi:
-    tmp: Path
-    files: dict[str, bytes] = field(default_factory=dict[str, bytes])  # sha -> lease.json bytes
-    head_sha: str = "c0"
-    calls: list[str] = field(default_factory=list[str])
-    commit_error: BaseException | None = None
-    missing_repo: bool = False
-
-    def repo_info(self, repo_id: str, *, repo_type: str) -> _Info:
-        self.calls.append("repo_info")
-        assert (repo_id, repo_type) == (REPO, "dataset")
-        if self.missing_repo:
-            raise _http_error(RepositoryNotFoundError, 404)
-        return _Info(sha=self.head_sha, last_modified=T)
-
-    def hf_hub_download(self, repo_id: str, filename: str, *, repo_type: str, revision: str) -> str:
-        self.calls.append("hf_hub_download")
-        assert (repo_id, filename, repo_type) == (REPO, "lease.json", "dataset")
-        if revision not in self.files:
-            raise _http_error(RemoteEntryNotFoundError, 404)
-        path = self.tmp / f"{revision}.json"
-        path.write_bytes(self.files[revision])
-        return str(path)
-
-    def create_commit(self, repo_id: str, **kw: Any) -> _Commit:
-        self.calls.append("create_commit")
-        if self.commit_error is not None:
-            raise self.commit_error
-        if kw["parent_commit"] != self.head_sha:
-            raise _http_error(HfHubHTTPError, min(ledger_module.PARENT_CHECK_STATUS))
-        new = f"c{len(self.files) + 1}"
-        [operation] = kw["operations"]
-        self.files[new] = operation.path_or_fileobj
-        self.head_sha = new
-        return _Commit(oid=new)
-
-    def list_repo_commits(self, *args: Any, **kw: Any) -> list[Any]:
-        raise AssertionError("head() must never page the commit history")
 
 
 def _entry(generation: int = 1) -> LedgerEntry:
@@ -126,7 +62,7 @@ def test_parent_check_failure_is_a_conflict(tmp_path: Path) -> None:
 
 
 def test_rate_limit_is_unavailable(tmp_path: Path) -> None:
-    api = FakeApi(tmp_path, commit_error=_http_error(HfHubHTTPError, 429))
+    api = FakeApi(tmp_path, commit_error=http_error(HfHubHTTPError, 429))
     with pytest.raises(LedgerUnavailableError, match="429"):
         HubLedger(api, REPO).claim(_entry(1), parent="c0")  # type: ignore[arg-type]
 
@@ -135,7 +71,7 @@ def test_rate_limit_is_unavailable(tmp_path: Path) -> None:
 def test_other_errors_propagate(tmp_path: Path, status: int) -> None:
     """Only the parent-check status the Task 1 probe measured (409, 40 of 40 losers) is a conflict; any other status,
     412 included, propagates and the lease decides the outcome by reading the head."""
-    api = FakeApi(tmp_path, commit_error=_http_error(HfHubHTTPError, status))
+    api = FakeApi(tmp_path, commit_error=http_error(HfHubHTTPError, status))
     with pytest.raises(HfHubHTTPError):
         HubLedger(api, REPO).claim(_entry(1), parent="c0")  # type: ignore[arg-type]
 
@@ -160,7 +96,7 @@ def test_missing_control_repo_fails_at_open(tmp_path: Path, monkeypatch: pytest.
     env = {
         "HF_TOKEN": "hf_faketoken",
         "HF_S3_ACCESS_KEY_ID": "AKIAEXAMPLEKEY",
-        "HF_S3_SECRET_ACCESS_KEY": "example-secret-value",
+        "HF_S3_SECRET_ACCESS_KEY": "example-secret-value",  # pragma: allowlist secret
         "LAKEHOUSE_LAKE_ROOT": "hf://buckets/ns/lake-test",
         "LAKEHOUSE_RESTRICTED_ROOT": "hf://buckets/ns/restricted-test",
         "LAKEHOUSE_LAKE_S3_PATH": "s3://ns/lake-test",
@@ -174,3 +110,12 @@ def test_missing_control_repo_fails_at_open(tmp_path: Path, monkeypatch: pytest.
 
 def test_entry_round_trips_as_json() -> None:
     assert LedgerEntry.model_validate_json(json.dumps(json.loads(_entry(2).model_dump_json()))) == _entry(2)
+
+
+def test_a_network_failure_is_not_a_fresh_ledger(tmp_path: Path) -> None:
+    """`hf_hub_download` raises `LocalEntryNotFoundError` when the Hub does not answer and no cache holds the file.
+    That is not the Hub's answer "the file is absent", so the head is not that of a fresh ledger: the error
+    propagates."""
+    api = FakeApi(tmp_path, download_error=LocalEntryNotFoundError("planted: the Hub did not answer"))
+    with pytest.raises(LocalEntryNotFoundError, match="planted: the Hub did not answer"):
+        HubLedger(api, REPO).head()  # type: ignore[arg-type]

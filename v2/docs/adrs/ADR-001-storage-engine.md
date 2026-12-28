@@ -174,11 +174,12 @@ Decision: `HfStorage` keeps the bytes of each content hash that it downloaded on
 - The key is the Xet hash of the object with its size. A Xet hash names the content, so the bytes of a hash never
   change. Every read still makes the metadata request and so sees the object's present hash: a kept entry is never
   stale, and a change of the object is read at the next read.
-- The download gets the `BucketFile` of that metadata reply, not the key. `download_bucket_files` (huggingface_hub
-  2.3.0) then skips its paths-info request and fetches that content hash. It still makes one HEAD request for the
-  object's download route. So a read that downloads makes the metadata request, that HEAD, and the requests of the
-  transfer itself. The bytes and the version tag of `get_versioned` are of one version, also when a writer replaces
-  the object in between. This assumes that the bucket still serves the content of the earlier hash at that moment.
+- The download gets the `BucketFile` of that metadata reply, not the key. `download_bucket_files` (observed with
+  huggingface_hub 2.3.0) then skips its paths-info request and fetches that content hash. It still makes one HEAD
+  request for the object's download route. So a read that downloads makes the metadata request, that HEAD, and the
+  requests of the transfer itself. The bytes and the version tag of `get_versioned` are of one version, also when a
+  writer replaces the object in between. This assumes that the bucket still serves the content of the earlier hash
+  at that moment.
   That is not verified; if it does not, the read fails with the library's error, and the next read gets the new hash.
 - A download whose size is not the object's size raises `IntegrityError` and is not kept. An object that a writer
   deleted in between reads as `FileNotFoundError`, as before: the HEAD request fails with `RemoteEntryNotFoundError`

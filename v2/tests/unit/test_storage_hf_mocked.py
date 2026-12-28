@@ -22,7 +22,7 @@ from lakehouse.storage.hf import HfStorage, S3Credentials
 from lakehouse.storage.keys import RootMap, StorageRootInfo
 from lakehouse.storage.roots import ResolvedRoots, open_storage
 
-SECRET_KEY = "hf-gateway-secret-value-123"  # noqa: S105 - fake test value
+SECRET_KEY = "hf-gateway-secret-value-123"  # noqa: S105 - fake test value  # pragma: allowlist secret
 TOKEN = "hf_faketokenvalue12345"  # noqa: S105 - fake test value
 ROOTS = RootMap(
     lake=StorageRootInfo(local_path=None, hf_bucket="ns/v2-lake", s3_bucket_path="s3://ns/v2-lake"),
@@ -133,7 +133,7 @@ def _bucket_file(path: str, data: bytes, *, uploaded: bool = True) -> BucketFile
 
 
 class FakeApi:
-    """An in-memory `BucketApi` with the huggingface_hub 2.3.0 signatures and return types."""
+    """An in-memory `BucketApi` with the huggingface_hub 2.8.0 signatures and return types."""
 
     def __init__(self) -> None:
         self.files: dict[tuple[str, str], bytes] = {}
@@ -191,10 +191,10 @@ class FakeApi:
         *,
         raise_on_missing_files: bool = False,
     ) -> None:
-        # as in huggingface_hub 2.3.0: a path is resolved to the object's present content, and a missing file is
-        # skipped unless raise_on_missing_files is True. A `BucketFile` skips that step and names its content hash;
-        # the request for the download route then fails for a key that is gone (seen on the real bucket,
-        # 2026-11-26: `RemoteEntryNotFoundError`, a kind of `EntryNotFoundError`).
+        # as observed with huggingface_hub 2.3.0: a path is resolved to the object's present content, and a missing file
+        # is skipped unless raise_on_missing_files is True. A `BucketFile` skips that step and names its content hash;
+        # the request for the download route then fails for a key that is gone (seen on the real bucket, 2026-11-26:
+        # `RemoteEntryNotFoundError`, a kind of `EntryNotFoundError`).
         for remote, local in files:
             name = remote if isinstance(remote, str) else remote.path
             self.calls.append(("download_bucket_files", {"bucket_id": bucket_id, "path": name}))

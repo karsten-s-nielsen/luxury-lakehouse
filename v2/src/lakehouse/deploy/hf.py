@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, Protocol, cast
 
 from huggingface_hub import HfApi
-from huggingface_hub.errors import EntryNotFoundError
+from huggingface_hub.errors import RemoteEntryNotFoundError
 from pydantic import SecretStr, ValidationError
 
 from lakehouse.clock import utc_now
@@ -156,7 +156,10 @@ def space_stamp(api: SpaceApi, space: str, token: str) -> BuildStamp | None:
     with tempfile.TemporaryDirectory(prefix="lakehouse-space-") as folder:
         try:
             path = api.hf_hub_download(space, BUILD_FILE, repo_type="space", token=token, cache_dir=folder)
-        except EntryNotFoundError:
+        except RemoteEntryNotFoundError:
+            # The Hub answered, and the file is absent: the Space has no stamp. `LocalEntryNotFoundError` is a
+            # network failure (the Hub did not answer and no cache holds the file). It must raise: a stamp that
+            # could not be read is never a first deploy.
             return None
         try:
             return BuildStamp.model_validate_json(Path(path).read_text(encoding="utf-8"))

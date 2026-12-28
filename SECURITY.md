@@ -89,7 +89,7 @@ All actionable findings from the February 2026 audit have been resolved. The 3 a
 - CycloneDX SBOM generation in CI — `cyclonedx-py` produces JSON SBOM on every build
 - `uv.lock` committed with SHA-256 content hashes
 - `uv sync --frozen` in Python CI and dbt CI
-- Dependabot configured for pip, GitHub Actions, and Terraform
+- Dependabot (`.github/dependabot.yml`): v2 gets one grouped pull request each week for minor and patch updates (authlib gets its own), one pull request for each major update (the rapidfuzz major is held), and security updates; its six direct skip-key pins get security updates only; GitHub Actions get grouped version updates and security updates (`aws-actions/configure-aws-credentials` gets security updates only); the root gets security updates only; Terraform gets no update, because its version updates are off and Dependabot has no security updates for Terraform; a dependency with a whole-dependency `ignore` item gets no update
 
 ### Secrets — Clean
 

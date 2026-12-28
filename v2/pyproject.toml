@@ -1,35 +1,38 @@
 [project]
 name = "lakehouse"
-version = "0.4.1"
+version = "0.4.2"
 description = "Lakehouse v2: ingestion of open soccer data into a DuckLake catalog with typed bronze and conformed dimensions."
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "argon2-cffi==25.1.0",
-    "authlib==1.9.1",
-    "boto3==1.44.10",
-    "cryptography==50.0.2",  # raw AEAD (raw/encryption.py); a direct import, pinned not transitive (audit S1-IMPL-06)
-    "dbt-core==1.12.6",
-    "dbt-duckdb==1.11.1",
+    "authlib==1.9.12",
+    "boto3==1.45.5",
+    "cryptography==51.0.1",  # raw AEAD (raw/encryption.py); a direct import, pinned not transitive (audit S1-IMPL-06)
+    "dbt-core==1.12.8",
+    "dbt-duckdb==1.12.0",
     "defusedxml==0.7.1",
     "duckdb==2.0.0",
-    "filelock==4.3.3",
+    "filelock==4.7.0",
     "flask==3.1.3",
-    "huggingface-hub==2.4.0",
+    "huggingface-hub==2.8.0",
     "numpy==2.5.4",
-    "opentelemetry-api==1.45.2",
+    "opentelemetry-api==1.46.2",
+    # The one pin that is not exact (v2/AGENTS.md): the sdk requires the api of its own version, and Dependabot
+    # moves one package at a time, so two exact pins could never move. The lock fixes the installed version.
     "opentelemetry-sdk>=1.45.1",
+    "psutil==7.2.2",
     "pyarrow==26.0.1",
     "pydantic==2.14.4",
-    "pyyaml==6.0.3",
-    "rapidfuzz==3.14.6",
+    "pyyaml==6.0.5",
+    "rapidfuzz==3.14.7",
     "requests==2.34.2",
-    "scikit-learn==1.9.1",
+    "scikit-learn==1.10.0",
     "silly-kicks[parse-dfl]==4.145.0",
-    "sparse-dot-topn==1.2.0",
+    "sparse-dot-topn==1.2.1",
     "taipy-gui==4.1.2",
     "unidecode==1.4.0",
     "xxhash==4.0.2",
-    "zstandard==0.25.0",
+    "zstandard==0.26.0",
 ]
 
 [project.scripts]
@@ -37,15 +40,15 @@ lakehouse = "lakehouse.cli:main"
 
 [dependency-groups]
 dev = [
-    "import-linter==2.17",
+    "import-linter==2.18",
     "pip-audit==2.10.1",
-    "psutil==7.2.2",
-    "pyarrow-stubs==20.0.0.20260819",
+    "pyarrow-stubs==26.0.1.20261216",
     "pyright==1.1.414",
     "pytest==9.2.0",
     "pytest-benchmark==5.3.1",
-    "ruff==0.17.6",
-    "types-boto3[s3]==1.44.10",
+    "ruff==0.17.8",
+    "types-boto3==1.45.5",
+    "types-boto3-s3==1.44.6",
     "types-requests==2.33.0.20261030",
 ]
 
@@ -62,7 +65,7 @@ packages = ["src/lakehouse"]
 
 [tool.uv]
 # v1 ADR-083: taipy 4.1.1 pins flask-socketio below 5.5.1; the override lifts it.
-# taipy-gui 4.1.x pins python-dotenv<=1.0.1, while dbt-core 1.12.6 needs python-dotenv>=1.2; taipy-gui uses only
+# taipy-gui 4.1.x pins python-dotenv<=1.0.1, while dbt-core 1.12.8 needs python-dotenv>=1.2; taipy-gui uses only
 # the stable load_dotenv/dotenv_values API, so the override lifts it. Task 28 re-checks both overrides.
 override-dependencies = ["flask-socketio>=5.5.1", "python-dotenv>=1.2"]
 
@@ -141,7 +144,7 @@ name = "Only the UI and web packages import Taipy and Flask"
 type = "forbidden"
 source_modules = ["lakehouse"]
 forbidden_modules = ["taipy", "flask"]
-ignore_imports = [
+ignored_imports = [
     "lakehouse.ui -> taipy",
     "lakehouse.ui.** -> taipy",
     "lakehouse.ui -> flask",
@@ -151,28 +154,28 @@ ignore_imports = [
     "lakehouse.web -> taipy",
     "lakehouse.web.** -> taipy",
 ]
-unmatched_ignore_imports_alerting = "none"
+unmatched_ignored_imports_alerting = "none"
 
 [[tool.importlinter.contracts]]
 name = "Only the storage package imports boto3"
 type = "forbidden"
 source_modules = ["lakehouse"]
 forbidden_modules = ["boto3"]
-ignore_imports = ["lakehouse.storage.** -> boto3"]
-unmatched_ignore_imports_alerting = "none"
+ignored_imports = ["lakehouse.storage.** -> boto3"]
+unmatched_ignored_imports_alerting = "none"
 
 [[tool.importlinter.contracts]]
 name = "Only storage and the HF Jobs scheduler import huggingface_hub"
 type = "forbidden"
 source_modules = ["lakehouse"]
 forbidden_modules = ["huggingface_hub"]
-ignore_imports = [
+ignored_imports = [
     "lakehouse.storage.** -> huggingface_hub",
     "lakehouse.schedule.hf_jobs -> huggingface_hub",
     "lakehouse.deploy.hf -> huggingface_hub",
     "lakehouse.ops.doctor_hf -> huggingface_hub",
 ]
-unmatched_ignore_imports_alerting = "none"
+unmatched_ignored_imports_alerting = "none"
 
 [[tool.importlinter.contracts]]
 name = "Channel adapters and provider parsers are independent (spec section 6)"

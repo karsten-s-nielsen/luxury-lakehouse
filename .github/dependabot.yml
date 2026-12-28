@@ -24,6 +24,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # No version update for v1 (owner decision O2, 2026-12-25). A limit of 0 stops version updates only; security
+    # updates still arrive. The groups and the ignore list below stay: they shape the security updates, and
+    # test_dependabot_only_dev_deps_grouped reads them. Ends with the v1 retirement: remove this whole entry then.
+    open-pull-requests-limit: 0
     allow:
       - dependency-type: "direct"
     # Wait a few days after a release before opening a version PR, so we don't
@@ -132,26 +136,58 @@ updates:
   # repo-wide security scan mis-fire `security_update_not_needed` jobs on v2/uv.lock (the failing
   # "uv in /v2 for filelock/Twisted" runs). v2 is NOT on the 3.10 pin, so the pillow/filelock fixes
   # resolve on 3.12 and are deliberately NOT ignored here (hiding a fixable CVE would be wrong);
-  # only structurally-capped twisted is ignored, same as the "/" entry.
+  # the whole-dependency ignore is for structurally-capped twisted only, same as the "/" entry. Each other
+  # ignore item below names its update types, so it stops version updates and keeps security updates.
   - package-ecosystem: "uv"
     directory: "/v2"
     schedule:
       interval: "weekly"
+    # 10, not the default of 5 (owner decision P13, 2026-12-25): the group, each open major and the authlib pull
+    # request share it, and 5 blocked the v2 queue in 2026-12. Ends when the owner sets another limit.
+    open-pull-requests-limit: 10
     cooldown:
       default-days: 7
     allow:
       - dependency-type: "direct"
     groups:
-      v2-dev-tooling:
+      # One pull request each week for every minor and patch update (owner decision O6, 2026-12-25; guarded by
+      # v2/tests/unit/test_dependabot_policy.py). No dependency-type: Dependabot's development and production classes
+      # are unreliable for uv (see the "/" entry). A major stays an individual pull request. authlib is left out (owner
+      # decision P2, 2026-12-25): 1.10 needs the check of v2/docs/ops/deploy.md, "Before a deploy that brings authlib
+      # 1.10 or newer". The exclusion ends with the authlib line test of v2/tests/unit/test_web_auth.py, in one commit.
+      v2-minor-patch:
         applies-to: version-updates
-        dependency-type: development
         patterns: ["*"]
+        exclude-patterns: ["authlib"]
         update-types: ["minor", "patch"]
       v2-python-security:
         applies-to: security-updates
         patterns: ["*"]
     ignore:
       - dependency-name: "twisted"        # taipy-gui 4.1.2 caps twisted>=24.7.0,<24.8.0 (same cap as the "/" entry)
+      # The skip-key hold (owner decisions O1 and O4, 2026-12-25). The version of each of these six is in the skip key
+      # of every compute step, so a bump computes every match again (about 13.5 h on the Mac lake). They move only in a
+      # re-key cycle: v2/docs/ops/deploy.md, "The re-key cycle of the skip-key libraries". The update-types keep the
+      # security updates; a `versions` key or an item without update-types would stop them. An item ends when its
+      # library leaves TRACKING_LIBRARIES. Guarded by v2/tests/unit/test_skip_key_hold.py; the weekly review reports
+      # the age of each library and fails past 180 days.
+      - dependency-name: "defusedxml"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "duckdb"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "numpy"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "pyarrow"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "silly-kicks"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      - dependency-name: "xxhash"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
+      # The major of rapidfuzz does not resolve: metricflow, which dbt-core requires, needs rapidfuzz<4.0 (owner
+      # decision P5, 2026-12-25). Ends when the weekly probe reports that the cap in v2/dependency-caps.toml ended:
+      # remove this item and that record in one commit. The comment of the record names the tests that change too.
+      - dependency-name: "rapidfuzz"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -161,8 +197,17 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+    ignore:
+      # Only terraform-plan.yml and terraform-apply.yml use this action, and they serve the v1 infrastructure (owner
+      # decision O5, 2026-12-25). Ends with the v1 retirement, or with the first Terraform change that the owner wants.
+      - dependency-name: "aws-actions/configure-aws-credentials"
+        update-types: ["version-update:semver-major", "version-update:semver-minor", "version-update:semver-patch"]
 
   - package-ecosystem: "terraform"
     directory: "/terraform/environments/dev"
     schedule:
       interval: "weekly"
+    # No version update of a provider: they serve the v1 infrastructure only (owner decision O5, 2026-12-25). This
+    # entry then gives no update of any kind, because Dependabot has no security updates for Terraform. Ends with the
+    # v1 retirement, or with the first Terraform change that the owner wants.
+    open-pull-requests-limit: 0
