@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -91,13 +92,22 @@ def test_macos_asks_sysctl_with_an_argument_list_and_a_timeout(monkeypatch: pyte
     assert not kwargs.get("shell", False)
 
 
+# Each case makes its own exception. An exception object in the `parametrize` list keeps its traceback after the
+# test, and with it the frames of the test and of the product code, to the end of the session (ADR-022).
 @pytest.mark.parametrize(
-    "failure",
-    [OSError("no sysctl"), subprocess.TimeoutExpired("sysctl", 5), subprocess.CalledProcessError(1, "sysctl")],
+    "make_failure",
+    [
+        lambda: OSError("no sysctl"),
+        lambda: subprocess.TimeoutExpired("sysctl", 5),
+        lambda: subprocess.CalledProcessError(1, "sysctl"),
+    ],
+    ids=["OSError", "TimeoutExpired", "CalledProcessError"],
 )
-def test_a_sysctl_failure_gives_no_model(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+def test_a_sysctl_failure_gives_no_model(
+    monkeypatch: pytest.MonkeyPatch, make_failure: Callable[[], Exception]
+) -> None:
     def run(args: Any, **kwargs: Any) -> Any:
-        raise failure
+        raise make_failure()
 
     monkeypatch.setattr(platform_info.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(platform_info.subprocess, "run", run)
