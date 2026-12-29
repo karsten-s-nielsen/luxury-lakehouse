@@ -62,6 +62,10 @@ def recording(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[Recording]]:
     Recording.instances = []
     monkeypatch.setattr(run_module, "CheckpointPolicy", Recording)
     yield Recording
+    # Each policy holds the working catalog of its run, and that catalog holds a DuckDB connection. So the lists
+    # must not keep the policies of the last test to the end of the session (ADR-022, the live-connection gate).
+    Recording.calls = []
+    Recording.instances = []
 
 
 def _adapter(

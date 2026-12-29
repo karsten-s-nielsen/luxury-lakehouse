@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
+import connectiongate
 import pytest
 from lakekit import LakeKit, lake_roots
 
@@ -76,6 +77,16 @@ def sessions(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         return 1
 
     return _reader_calls(monkeypatch, "session", one)
+
+
+# The live-connection gate (spec 2026-12-28-v2-live-connection-gate D6, ADR-022): no DuckDB connection is alive when a
+# session ends. These two hooks are its whole registration; the gate has no allowlist and no switch.
+def pytest_addoption(parser: pytest.Parser) -> None:
+    connectiongate.add_option(parser)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    connectiongate.register(config)
 
 
 _OS_MARKERS: Final = {"windows": "win32", "macos": "darwin", "linux": "linux"}
