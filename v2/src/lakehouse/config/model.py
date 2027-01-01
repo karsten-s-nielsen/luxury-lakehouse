@@ -42,6 +42,8 @@ InstallKind = Literal["laptop", "hf", "staging"]
 _CLAUSE_ID: Final = re.compile(r"^[A-Za-z0-9_:\-/.]+$")
 _MEMORY_LIMIT: Final = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:KB|MB|GB|TB)$")
 _CRON_FIELD: Final = re.compile(r"^[0-9*/,\-]+$")
+#: A namespace or a bucket name of HF: the form of a part of an HF root (`storage/roots.py`).
+_HF_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _CRON_MACROS: Final = frozenset({"@hourly", "@daily", "@weekly", "@monthly", "@yearly", "@annually"})
 
 
@@ -208,6 +210,68 @@ class ComputeConfig(_Frozen):
         return self
 
 
+class DelegateHfConfig(_Frozen):
+    """The HF side of the compute delegation (delegation spec D13, D14, D18): the staging bucket of the lake and the
+    limits of a fan-out. `lakehouse config set delegate.hf.<key> <value>` changes each one, so no limit needs a code
+    change (owner, P8: 12 jobs for a fan-out and 40 for the account to start; 25 and 49 are the values to test
+    later). `delegate/limits.py` names the evidence of each default (`EVIDENCE`).
+
+    `namespace` runs the jobs and owns the bucket; `bucket` is the one private staging bucket of this lake.
+    `max_jobs` is the most jobs of one fan-out, and `account_jobs_cap` the most active jobs of the account, with the
+    jobs of others. A job has a timeout of at most `job_timeout_seconds`, and it must start within
+    `scheduling_timeout_seconds`. `stage_seconds` is the upload budget of an opening. `api_outage_seconds` is the
+    longest time with no answer of the job API or the store before the fan-out ends. `storage_limit_bytes` is the
+    storage of the account. A fan-out has `layer_time_share` of the time that its layer has left, and at most
+    `fanout_seconds`."""
+
+    namespace: str | None = None
+    bucket: str | None = None
+    flavor: Literal["cpu-basic", "cpu-upgrade"] = "cpu-upgrade"
+    max_jobs: int = Field(default=12, ge=1)
+    account_jobs_cap: int = Field(default=40, ge=1)
+    job_timeout_seconds: int = Field(default=7200, ge=1200)
+    scheduling_timeout_seconds: int = Field(default=600, ge=60)
+    stage_seconds: int = Field(default=1800, ge=0)
+    api_outage_seconds: int = Field(default=600, ge=30)
+    storage_limit_bytes: int = Field(default=1_000_000_000_000, ge=0)
+    layer_time_share: float = Field(default=0.5, gt=0, le=1)
+    fanout_seconds: int = Field(default=7200, ge=0)
+
+    @field_validator("namespace", "bucket")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        if value is not None and not _HF_NAME.fullmatch(value):
+            raise ValueError(
+                f"invalid name {value!r}: a letter or a digit, then letters, digits, '.', '_' and '-' (no '/')"
+            )
+        return value
+
+    @property
+    def bucket_id(self) -> str | None:
+        """The id of the staging bucket on the Hub, or None when the namespace or the bucket has no value."""
+        return None if self.namespace is None or self.bucket is None else f"{self.namespace}/{self.bucket}"
+
+
+class DelegateConfig(_Frozen):
+    """The compute delegation (delegation spec D18). `mode` is `off` for every install kind: a run then computes each
+    match itself. With `hf`, a run gives its stale tracking matches to HF Jobs when at least `min_matches` matches
+    need a job (spec D5), and it still computes locally whatever the jobs do not give."""
+
+    mode: Literal["off", "hf"] = "off"
+    min_matches: int = Field(default=4, ge=1)
+    hf: DelegateHfConfig = Field(default_factory=DelegateHfConfig)
+
+    @model_validator(mode="after")
+    def _target(self) -> DelegateConfig:
+        if self.mode == "hf":
+            missing = [f"delegate.hf.{key}" for key in ("namespace", "bucket") if getattr(self.hf, key) is None]
+            if missing:
+                raise ValueError(
+                    f"delegate.mode 'hf' needs {' and '.join(missing)}: set them first with `lakehouse config set`"
+                )
+        return self
+
+
 class Settings(_Frozen):
     schema_version: Literal[1]
     modules: list[ModuleConfig]
@@ -217,6 +281,7 @@ class Settings(_Frozen):
     checkpoint: CheckpointConfig = Field(default_factory=CheckpointConfig)  # a pre-T3 saved config has no block
     maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)  # nor has a pre-T12 one
     compute: ComputeConfig = Field(default_factory=ComputeConfig)  # nor a pre-perf-plan one (safe defaults)
+    delegate: DelegateConfig = Field(default_factory=DelegateConfig)  # nor one of before the delegation (off)
     raw_archive: bool
     auto_accept_recommended: bool
     sweep_max_fraction: float = Field(default=0.10, gt=0, le=1)

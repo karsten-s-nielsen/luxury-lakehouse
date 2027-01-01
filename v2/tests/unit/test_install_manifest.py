@@ -8,7 +8,6 @@ there); an `init` over SSH that cannot take the tools' paths; an `init` that gue
 
 from __future__ import annotations
 
-import hashlib
 import io
 import sys
 from datetime import UTC, datetime
@@ -17,6 +16,7 @@ from pathlib import Path
 import pytest
 from clikit import Cli
 from credkit import write_credentials
+from diskkit import file_hashes
 from pydantic import ValidationError
 
 import lakehouse.cli as cli_module
@@ -54,15 +54,6 @@ def _manifest(**changes: object) -> InstallManifest:
 def _found_nothing(name: str) -> str | None:
     """The minimal PATH of a scheduled task or an SSH command: no tool is found on it."""
     return None
-
-
-def _hashes(*folders: Path) -> dict[str, str]:
-    return {
-        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-        for folder in folders
-        for path in sorted(folder.rglob("*"))
-        if path.is_file()
-    }
 
 
 def test_manifest_round_trips_and_refuses_secret_names(tmp_path: Path) -> None:
@@ -166,8 +157,8 @@ def test_init_on_an_existing_lake_writes_only_the_manifest(tmp_path: Path, env: 
     lake = tmp_path / "lake"
     assert Cli(env)("init", "--lake", str(lake))[0] == 0
     manifest_path(env).unlink()
-    before = _hashes(lake, tmp_path / "lake-restricted")
+    before = file_hashes(lake, tmp_path / "lake-restricted")
     code, [line] = Cli(env)("init", "--lake", str(lake))
     assert (code, line["config"]) == (0, "kept")
-    assert _hashes(lake, tmp_path / "lake-restricted") == before
+    assert file_hashes(lake, tmp_path / "lake-restricted") == before
     assert read_manifest(manifest_path(env)) is not None

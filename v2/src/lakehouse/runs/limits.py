@@ -21,6 +21,11 @@ the run. It decides only; the run records each breach as a warning.
 The check asks a fixed number of queries (at most four), whatever the number of cards: one for each card table, for
 all cards together. A query opens the data files of its table again, and on Windows and on a bucket that is not free
 (measured on 2026-11-26: the page's checks of eight cards took 1.1 s with five queries for a card).
+
+The timing measures leave out each visit whose rows a job of the compute delegation computed (delegation spec D17):
+the run wrote those rows and did not compute them. The source rows of the delegation say which visits these are. A
+lake that the release before the delegation wrote has no such table. There every visit counts, and the check asks
+the catalog one question more, which opens no data file.
 """
 
 from __future__ import annotations
@@ -80,7 +85,7 @@ class LimitReport:
 
 @dataclass(frozen=True)
 class _Timing:
-    """One timing measure: its name, and what the value is, for the message of a breach. `_TIMING_SQL` gives its
+    """One timing measure: its name, and what the value is, for the message of a breach. The timing query gives its
     two columns: the matches of its outcome, and the median time of one such match."""
 
     measure: str
@@ -100,7 +105,11 @@ _Measured = tuple[float | None, list[float]]
 # For each asked card: its run of every run that finished its step, the two timing values of each, and whether the
 # run is this run or a comparable earlier one. For a card the newest run comes first. An earlier run is a baseline
 # run of a measure only with `BASELINE_MIN_MATCHES` matches of the measure's kind; `_timings` applies that part.
-_TIMING_SQL: Final = """
+#
+# The text has two marks, which `_timing_sql` fills. `/*computed*/` is in the filter of each count and each median of
+# a timing measure, and `/*served*/` is after the table of the visits. The count of the failed visits has no mark:
+# a failed visit keeps its run out of the baselines, also when a job computed its rows.
+_TIMING_TEMPLATE: Final = """
 WITH unit AS (
     SELECT
         card,
@@ -122,17 +131,17 @@ WITH unit AS (
 ),
 visits AS (
     SELECT
-        card,
-        run_id,
-        count(*) FILTER (WHERE outcome = 'done') AS done_matches,
-        quantile_cont(check_ms / 1000.0, 0.5) FILTER (WHERE outcome = 'done') AS done_seconds,
-        count(*) FILTER (WHERE outcome = 'written') AS written_matches,
+        m.card,
+        m.run_id,
+        count(*) FILTER (WHERE outcome = 'done'/*computed*/) AS done_matches,
+        quantile_cont(check_ms / 1000.0, 0.5) FILTER (WHERE outcome = 'done'/*computed*/) AS done_seconds,
+        count(*) FILTER (WHERE outcome = 'written'/*computed*/) AS written_matches,
         quantile_cont((check_ms + build_ms + score_ms + write_ms) / 1000.0, 0.5)
-            FILTER (WHERE outcome = 'written') AS written_seconds,
+            FILTER (WHERE outcome = 'written'/*computed*/) AS written_seconds,
         count(*) FILTER (WHERE outcome = 'failed') AS failed
-    FROM lake.main.ops_card_matches
-    WHERE list_contains($cards, card)
-    GROUP BY card, run_id
+    FROM lake.main.ops_card_matches AS m/*served*/
+    WHERE list_contains($cards, m.card)
+    GROUP BY m.card, m.run_id
 )
 SELECT
     u.card,
@@ -166,6 +175,26 @@ WHERE u.run_id = t.run_id
     )
 ORDER BY u.card, u.started_at DESC, u.run_id DESC
 """
+# The visits whose rows a job computed (delegation spec D17): one row for a run, a card and a match.
+_SERVED_JOIN: Final = """
+    LEFT JOIN (
+        SELECT DISTINCT run_id, card, match_key
+        FROM lake.main.ops_delegate_matches
+        WHERE source = 'served'
+    ) AS s ON s.run_id = m.run_id AND s.card = m.card AND s.match_key = m.match_key"""
+_COMPUTED: Final = " AND s.match_key IS NULL"
+#: The table that says which visits were served. A lake that an older release wrote does not have it.
+_SOURCE_TABLE: Final = "ops_delegate_matches"
+
+
+def _timing_sql(*, with_sources: bool) -> str:
+    """The timing query. With the source rows of the delegation in the lake, the timing measures leave out each
+    visit that has a `served` row: the run wrote its rows, and a job computed them (delegation spec D17). Without
+    that table every visit counts, as before the delegation (delegation plan decision 30)."""
+    served, computed = (_SERVED_JOIN, _COMPUTED) if with_sources else ("", "")
+    return _TIMING_TEMPLATE.replace("/*served*/", served).replace("/*computed*/", computed)
+
+
 _COUNTS_SQL: Final = """
 SELECT card, kind, reason, sum(items)
 FROM lake.main.ops_card_counts
@@ -186,12 +215,14 @@ def check_limits(conn: duckdb.DuckDBPyConnection, *, run_id: str, limits: Mappin
     an empty report. The result for a card does not depend on the other cards that are asked for."""
     breaches: list[LimitBreach] = []
     notes: dict[tuple[str, str], str] = {}
-    if limits and table_exists(conn, *CARD_TABLES):
+    # A lake of this release answers the first question with yes, so it gets one question to the catalog.
+    with_sources = bool(limits) and table_exists(conn, *CARD_TABLES, _SOURCE_TABLE)
+    if limits and (with_sources or table_exists(conn, *CARD_TABLES)):
         cards = _finished(conn, run_id, sorted(limits))
         with_shares = [card for card in cards if limits[card].rejected_share]
         with_timings = [card for card in cards if _factors(limits[card])]
         shares = _rejected_shares(conn, run_id, with_shares) if with_shares else {}
-        timings = _timings(conn, run_id, with_timings) if with_timings else {}
+        timings = _timings(conn, run_id, with_timings, with_sources=with_sources) if with_timings else {}
         for card in cards:
             _check_shares(card, limits[card], shares.get(card), breaches, notes)
             _check_timings(card, limits[card], timings.get(card, {}), breaches, notes)
@@ -280,13 +311,17 @@ def _rejected_shares(
     }
 
 
-def _timings(conn: duckdb.DuckDBPyConnection, run_id: str, cards: Sequence[str]) -> dict[str, dict[str, _Measured]]:
+def _timings(
+    conn: duckdb.DuckDBPyConnection, run_id: str, cards: Sequence[str], *, with_sources: bool
+) -> dict[str, dict[str, _Measured]]:
     """For each of `cards` and each timing measure: the run's value (None with too few matches of the kind), and the
-    values of its comparable earlier runs, the newest `BASELINE_RUNS` of them."""
+    values of its comparable earlier runs, the newest `BASELINE_RUNS` of them. `with_sources` says that the lake has
+    the source rows of the delegation: a served visit is then in no value."""
     measured: dict[str, dict[str, _Measured]] = {
         card: {timing.measure: (None, []) for timing in _TIMINGS.values()} for card in cards
     }
-    rows = conn.execute(_TIMING_SQL, {"cards": list(cards), "run_id": run_id}).fetchall()
+    sql = _timing_sql(with_sources=with_sources)
+    rows = conn.execute(sql, {"cards": list(cards), "run_id": run_id}).fetchall()
     for card, is_this_run, done_matches, done_seconds, written_matches, written_seconds in rows:
         for timing, matches, seconds in (
             (_DONE_CHECK, done_matches, done_seconds),

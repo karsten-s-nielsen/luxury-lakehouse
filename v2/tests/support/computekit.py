@@ -15,8 +15,9 @@ from typing import Any
 
 import pytest
 from lakekit import LakeKit, lake_roots
-from runkit import FakeAdapter, ListingAdapter, entry
+from runkit import NOW, FakeAdapter, FakeParser, ListingAdapter, active, entry, fake_table, save_settings
 
+from lakehouse.catalog.reader import CatalogReader
 from lakehouse.config.model import ModuleId
 from lakehouse.ids.native import Provider
 from lakehouse.parsers.gradientsports import GradientSportsParser
@@ -24,6 +25,7 @@ from lakehouse.parsers.idsse import IdsseParser
 from lakehouse.parsers.skillcorner import SkillCornerParser
 from lakehouse.parsers.statsbomb import StatsBombParser
 from lakehouse.parsers.wyscout import WyscoutParser
+from lakehouse.runs.run import RunResult, run_ingestion
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 PARSERS: dict[Provider, Any] = {
@@ -156,13 +158,41 @@ def fixture_adapters(
     return {a.module_id: a for a in (statsbomb, idsse, skillcorner, wyscout, gradientsports)}
 
 
-def lake_with_one_run(tmp_path_factory: pytest.TempPathFactory, modules: Sequence[ModuleId]) -> LakeKit:
-    """A lake with one run of `modules` over the fixture adapters, with the default compute steps. The lake of a
-    test file of the calculation layer: its `lake` fixture of the module scope calls this."""
-    from runkit import NOW, active, save_settings
+def run_fake(kit: LakeKit, **kwargs: Any) -> RunResult:
+    """One run of the public IDSSE module over two fake matches, with a fake parser. `kwargs` go to the run."""
+    module: ModuleId = "idsse_public"
+    natives = ("J03WPY", "J03WMX")
+    files = {(native, "events"): f"{native}-a\n{native}-b".encode() for native in natives}
+    save_settings(kit.storage, [active(module)])
+    return run_ingestion(
+        storage=kit.storage,
+        trigger="cli",
+        adapters={module: FakeAdapter(module, "idsse", "public", [entry(module, n) for n in natives], files)},
+        parsers={"idsse": FakeParser("idsse")},
+        now=lambda: NOW,
+        work_dir=kit.base / "work",
+        **kwargs,
+    )
 
+
+def fake_bronze(kit: LakeKit, provider: str) -> list[tuple[Any, ...]]:
+    """The rows that the fake parser of a provider wrote to the published lake."""
+    with CatalogReader(kit.storage).session() as conn:
+        return conn.execute(
+            f'SELECT match_key, artifact, line, _source_hash FROM lake.main."{fake_table(provider)}" ORDER BY ALL'  # noqa: S608 - a checked bronze table name
+        ).fetchall()
+
+
+def lake_with_one_run(
+    tmp_path_factory: pytest.TempPathFactory,
+    modules: Sequence[ModuleId],
+    *,
+    adapters: Mapping[ModuleId, FakeAdapter] | None = None,
+) -> LakeKit:
+    """A lake with one run of `modules` over the fixture adapters, with the default compute steps. The lake of a
+    test file of the calculation layer: its `lake` fixture of the module scope calls this. `adapters` replaces the
+    fixture adapter of each module that it names."""
     from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
-    from lakehouse.runs.run import run_ingestion
     from lakehouse.storage.local import LocalStorage
     from lakehouse.storage.roots import ResolvedRoots, init_lake
 
@@ -171,11 +201,11 @@ def lake_with_one_run(tmp_path_factory: pytest.TempPathFactory, modules: Sequenc
     init_lake(ResolvedRoots(roots=roots, source="cli"), bootstrap_file=root / "boot.json")
     kit = LakeKit(base=root, roots=roots, storage=LocalStorage(roots))
     save_settings(kit.storage, [active(module) for module in modules])
-    adapters = fixture_adapters()
+    used = {**fixture_adapters(), **(adapters or {})}
     result = run_ingestion(
         storage=kit.storage,
         trigger="cli",
-        adapters={module: adapters[module] for module in modules},
+        adapters={module: used[module] for module in modules},
         parsers=PARSERS,
         now=lambda: NOW,
         work_dir=kit.base / "work",

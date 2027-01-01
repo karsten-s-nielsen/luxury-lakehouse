@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lakekit import StubLease
+from lakekit import StubLease, local_storage
 
 from lakehouse.bronze.writers import (
     LocalNativeWriter,
@@ -25,19 +25,8 @@ from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import load_defaults
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
 from lakehouse.storage.keys import RootMap, StorageRootInfo
-from lakehouse.storage.local import LocalStorage
 
-_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-
-def _local_storage(base: Path) -> LocalStorage:
-    roots = RootMap(
-        lake=StorageRootInfo(local_path=base / "lake", hf_bucket=None, s3_bucket_path=None),
-        restricted=StorageRootInfo(local_path=base / "lake-restricted", hf_bucket=None, s3_bucket_path=None),
-    )
-    (base / "lake").mkdir(parents=True, exist_ok=True)
-    (base / "lake-restricted").mkdir(parents=True, exist_ok=True)
-    return LocalStorage(roots)
+_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
 
 
 def _hf_roots() -> RootMap:
@@ -48,7 +37,7 @@ def _hf_roots() -> RootMap:
 
 
 def test_encrypted_local_selects_the_native_writers(tmp_path: Path) -> None:
-    storage = _local_storage(tmp_path)
+    storage = local_storage(tmp_path)
     cat = WorkingCatalog.open(
         storage, load_defaults("laptop"), StubLease(), work_dir=tmp_path / "w", env={ENCRYPTION_KEY_ENV: _KEY}
     )
@@ -60,7 +49,7 @@ def test_encrypted_local_selects_the_native_writers(tmp_path: Path) -> None:
 
 
 def test_unencrypted_local_selects_the_register_writers(tmp_path: Path) -> None:
-    storage = _local_storage(tmp_path)
+    storage = local_storage(tmp_path)
     cat = WorkingCatalog.open(storage, load_defaults("laptop"), StubLease(), work_dir=tmp_path / "w", env={})
     try:
         assert isinstance(select_writer(cat, storage), RegisterWriter)

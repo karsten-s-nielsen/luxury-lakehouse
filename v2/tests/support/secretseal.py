@@ -45,7 +45,7 @@ __all__ = [
     "secret_for_session",
 ]
 
-OPT_IN_MARKERS: Final = frozenset({"live", "hf", "hf_job", "hf_space", "bench", "heavy", "install"})
+OPT_IN_MARKERS: Final = frozenset({"live", "hf", "hf_job", "hf_space", "hf_launch", "bench", "heavy", "install"})
 # The secrets of the hf_job tier, which runs inside an owner-launched HF Job with the Job's secrets: the HF token, and
 # the gateway key and the pining token that the run path reads from the environment when a test needs them.
 HF_JOB_SECRETS: Final = pytest.mark.secrets(

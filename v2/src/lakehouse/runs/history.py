@@ -22,6 +22,7 @@ from lakehouse.parsers.base import CoordinateSystem
 
 __all__ = [
     "CARD_TABLES",
+    "DELEGATE_TABLES",
     "TABLES",
     "ErrorRow",
     "MatchFile",
@@ -217,9 +218,92 @@ TABLES: Final[dict[str, tuple[tuple[str, str], ...]]] = {
         ("trace_id", "VARCHAR NOT NULL"),
         ("span_id", "VARCHAR NOT NULL"),
     ),
+    # --- the tables of the compute delegation (delegation spec D17). Append-only; `card_rows.py` makes the rows
+    # from the spans of `delegate/records.py`.
+    "ops_delegate_fanouts": (  # one row for each opening of a fan-out
+        ("run_id", "VARCHAR NOT NULL"),
+        ("step", "VARCHAR NOT NULL"),
+        ("code_id", "VARCHAR"),  # null: the fan-out ended before it made its code archive
+        ("opened_at", "TIMESTAMPTZ NOT NULL"),
+        ("budget_seconds", "DOUBLE"),  # null: the fan-out ended before it read its budget
+        ("stale_matches", "BIGINT NOT NULL"),
+        ("job_matches", "BIGINT NOT NULL"),  # the matches that needed a job
+        ("units", "BIGINT NOT NULL"),  # in the jobs of this opening
+        ("jobs", "BIGINT NOT NULL"),  # each launch, also a new launch of a job
+        ("served_matches", "BIGINT NOT NULL"),
+        ("compared_matches", "BIGINT NOT NULL"),
+        ("local_matches", "BIGINT NOT NULL"),
+        ("no_plan_matches", "BIGINT NOT NULL"),
+        ("plan_seconds", "DOUBLE NOT NULL"),
+        ("stage_seconds", "DOUBLE NOT NULL"),
+        ("wait_seconds", "DOUBLE NOT NULL"),
+        ("uploaded_bytes", "BIGINT NOT NULL"),
+        ("comparisons", "BIGINT NOT NULL"),
+        ("largest_difference", "DOUBLE"),  # null: no comparison was made
+        ("differences", "VARCHAR NOT NULL"),  # JSON: the match, the card and the largest difference of each comparison
+        ("end_state", "VARCHAR NOT NULL"),  # the first that applies of `delegate.records.END_STATES`
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
+    "ops_delegate_matches": (  # where the rows of one stale card of one reached match came from
+        ("run_id", "VARCHAR NOT NULL"),
+        ("step", "VARCHAR NOT NULL"),
+        ("card", "VARCHAR NOT NULL"),
+        ("match_key", "BIGINT NOT NULL"),
+        ("source", "VARCHAR NOT NULL"),  # served | compared | local
+        ("reason", "VARCHAR"),  # of `local`: one of the nine reasons of the delegation spec D17
+        ("unit_seconds", "DOUBLE"),  # of `served`: the check, build and score seconds of the units of the card
+        ("cpu_model", "VARCHAR"),  # of `served`: each CPU model of those units, with a comma between
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
+    "ops_delegate_units": (  # one row for each unit and card whose result a run read
+        ("run_id", "VARCHAR NOT NULL"),
+        ("step", "VARCHAR NOT NULL"),
+        ("card", "VARCHAR NOT NULL"),
+        ("match_key", "BIGINT NOT NULL"),
+        ("period", "BIGINT"),  # null: the unit is the whole match
+        ("attempt", "BIGINT NOT NULL"),
+        ("job_id", "VARCHAR NOT NULL"),
+        ("outcome", "VARCHAR NOT NULL"),  # rows | empty | raised | no_visit
+        ("rows", "BIGINT NOT NULL"),
+        ("check_seconds", "DOUBLE NOT NULL"),
+        ("build_seconds", "DOUBLE NOT NULL"),
+        ("score_seconds", "DOUBLE NOT NULL"),
+        ("peak_bytes", "BIGINT"),  # null: the host of the unit gives no peak
+        ("cpu_model", "VARCHAR NOT NULL"),
+        ("error_type", "VARCHAR"),  # the class name of the error of a `raised` unit; never its message
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
+    "ops_delegate_jobs": (  # two kinds of row for a job: at its launch, and from the run that first reads its end
+        ("run_id", "VARCHAR NOT NULL"),
+        ("row_kind", "VARCHAR NOT NULL"),  # launched | ended
+        ("job_id", "VARCHAR NOT NULL"),
+        ("launched_run_id", "VARCHAR"),  # null: a job with no run label that no `launched` row names
+        ("step", "VARCHAR"),
+        ("flavor", "VARCHAR"),
+        ("timeout_seconds", "BIGINT"),
+        ("created_at", "TIMESTAMPTZ"),
+        ("started_at", "TIMESTAMPTZ"),  # null in an `ended` row: the job never ran, or its end class is `unknown`
+        ("ended_at", "TIMESTAMPTZ"),
+        ("end_class", "VARCHAR"),  # of an `ended` row: `delegate.ports.EndClass`
+        ("rate_usd_per_hour", "DOUBLE"),  # null: the dated rate table does not hold the flavour
+        ("rate_table_date", "VARCHAR NOT NULL"),
+        ("trace_id", "VARCHAR NOT NULL"),
+        ("span_id", "VARCHAR NOT NULL"),
+    ),
 }
 #: The tables of the calc-layer telemetry (telemetry spec B7).
 CARD_TABLES: Final[tuple[str, ...]] = ("ops_card_matches", "ops_card_counts", "ops_card_runs")
+#: The tables of the compute delegation (delegation spec D17). They are not in `CARD_TABLES`: a reader of that list
+#: checks a lake that an older release wrote, and such a lake has no delegate table (plan decisions 7 and 30).
+DELEGATE_TABLES: Final[tuple[str, ...]] = (
+    "ops_delegate_fanouts",
+    "ops_delegate_matches",
+    "ops_delegate_units",
+    "ops_delegate_jobs",
+)
 
 
 @dataclass(frozen=True)
@@ -346,16 +430,19 @@ def _insert(conn: duckdb.DuckDBPyConnection, table: str, rows: Sequence[Mapping[
 
 
 def create_card_tables(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create the three card tables when they are absent. A run calls it before its first dbt build, so the views
-    over them always find their tables (telemetry spec B7)."""
-    for table in CARD_TABLES:
+    """Create the three card tables and the four delegate tables when they are absent. A run calls it before its
+    first dbt build, so the views over them always find their tables (telemetry spec B7, delegation spec D17)."""
+    for table in (*CARD_TABLES, *DELEGATE_TABLES):
         _create(conn, table)
 
 
 def write_card_rows(conn: duckdb.DuckDBPyConnection, table: str, rows: Sequence[Mapping[str, Any]]) -> None:
-    """Append `rows` to one card table, with one statement. The table is created when it is absent."""
-    if table not in CARD_TABLES:
-        raise ValueError(f"{table!r} is not a card table ({', '.join(CARD_TABLES)})")
+    """Append `rows` to one card table or delegate table, with one statement. The table is created when it is
+    absent."""
+    if table not in CARD_TABLES and table not in DELEGATE_TABLES:
+        raise ValueError(
+            f"{table!r} is not a card table or a delegate table ({', '.join((*CARD_TABLES, *DELEGATE_TABLES))})"
+        )
     _insert(conn, table, rows)
 
 

@@ -35,6 +35,7 @@ from lakehouse.credentials import (
     default_credentials_path,
     read_credentials,
 )
+from lakehouse.delegate.health import LAUNCH_TOKEN_NAME, STAGING_TOKEN_NAME
 from lakehouse.errors import LakehouseError
 from lakehouse.install.manifest import InstallManifest
 from lakehouse.install.stamp import BUILD_FILE, read_stamp, release_digest
@@ -71,6 +72,7 @@ from lakehouse.wrapper.release import CURRENT_LINK, SAFE_PATH, resolve_release
 from lakehouse.wrapper.supervise import HEALTHY_S, RESTART_BACKOFF_S, restart_delay
 
 __all__ = [
+    "CHECKS",
     "CHECK_IDS",
     "CheckResult",
     "CheckState",
@@ -762,6 +764,37 @@ def _service_hold(probe: _Probe) -> Finding:
     return "fail", detail, f"when no deploy or restart runs (lakehouse service status), remove {hold}"
 
 
+def _delegate_config(probe: _Probe) -> Finding:
+    """Delegation spec D19: the mode, the settings and the presence of the two secret names agree. The saved config
+    refuses `delegate.mode: hf` with no namespace or no bucket at its load, so the check reads the names only. A
+    credentials file that does not load is the finding of `secrets.file`."""
+    settings = probe.settings
+    if settings is None:
+        raise _Skip("the lake has no saved config")
+    config = settings.delegate
+    if config.mode == "off":
+        return "ok", "delegate.mode is off: this install computes each match itself, and it needs no token", None
+    path = probe.credentials_path()
+    try:
+        loaded = probe.ctx.read_credentials(probe.credentials_env(), Path(probe.manifest().lake_root))
+    except CredentialsError:
+        raise _Skip("the credentials file does not load: secrets.file reports it, with its fix") from None
+    missing = [name for name in (LAUNCH_TOKEN_NAME, STAGING_TOKEN_NAME) if name not in loaded.names]
+    if missing:
+        detail = (
+            f"delegate.mode is hf, and the credentials file holds no {' and no '.join(missing)}: each fan-out ends "
+            "with delegate_unavailable, and the run computes each match itself"
+        )
+        fix = f"add {' and '.join(missing)} to {path} in the form of deploy/credentials.example, then lakehouse doctor"
+        return "fail", detail, fix
+    held = f"{LAUNCH_TOKEN_NAME} and {STAGING_TOKEN_NAME}"
+    return (
+        "ok",
+        f"delegate.mode is hf with the staging bucket {config.hf.bucket_id}; the credentials file holds {held}",
+        None,
+    )
+
+
 class _Check(NamedTuple):
     id: str
     proves: str
@@ -794,6 +827,11 @@ CHECKS: Final[tuple[_Check, ...]] = (
         "root.helper",
         "macOS system mode: the root helper is this release's, root-only, and sudo allows it",
         _root_helper,
+    ),
+    _Check(
+        "delegate.config",
+        "the mode of the compute delegation and the two token names of the credentials file agree",
+        _delegate_config,
     ),
 )
 CHECK_IDS: Final = tuple(check.id for check in CHECKS)

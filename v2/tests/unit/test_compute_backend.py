@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from silly_kicks.backends import NumbaUnavailableError  # pyright: ignore[reportMissingTypeStubs]
+from silly_kicks.tracking.pitch_control import SpearmanParams  # pyright: ignore[reportMissingTypeStubs]
 from trackingkit import AWAY, HOME, canonical_frame
 
 from lakehouse.compute import backend, tuning
@@ -65,3 +66,17 @@ def test_numba_matches_numpy_within_tolerance(monkeypatch: pytest.MonkeyPatch) -
     fallback = fallback.sort_values(_KEYS).reset_index(drop=True)
     assert compiled[_KEYS].equals(fallback[_KEYS])
     assert float((compiled["control_fraction"] - fallback["control_fraction"]).abs().max()) <= BACKEND_TOLERANCE
+
+
+def test_cpu_model_tolerance() -> None:
+    """The tolerance between two CPU models (delegation spec P6) is wider than the one between two backends."""
+    assert backend.CPU_MODEL_TOLERANCE == 1e-6
+    assert BACKEND_TOLERANCE == 1e-9
+
+
+def test_the_cell_tolerance_is_one_cell_of_the_grid() -> None:
+    """P22: a player that reaches a cell at the time of the ball has all or no influence on it, so the cell moves the
+    grid mean of its frame by at most its share. The scorer uses the grid of the library. The break: a release with
+    another grid, for which the tolerance is too small or too large."""
+    grid = SpearmanParams()
+    assert backend.CPU_MODEL_CELL_TOLERANCE == 1 / (grid.grid_cells_x * grid.grid_cells_y)

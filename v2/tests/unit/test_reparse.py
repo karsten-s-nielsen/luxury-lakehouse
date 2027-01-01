@@ -5,8 +5,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from computekit import fake_bronze
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings, with_entry
 
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.ids.keys import match_key
@@ -39,13 +40,6 @@ def _reparse(kit: LakeKit, parsers: dict[str, FakeParser], target: Any) -> RunRe
     )
 
 
-def _bronze(kit: LakeKit, provider: str) -> list[tuple[Any, ...]]:
-    with CatalogReader(kit.storage).session() as conn:
-        return conn.execute(
-            f'SELECT match_key, artifact, line, _source_hash FROM lake.main."{fake_table(provider)}" ORDER BY ALL'  # noqa: S608 - a checked bronze table name
-        ).fetchall()
-
-
 def _rows(kit: LakeKit, table: str) -> list[dict[str, Any]]:
     with CatalogReader(kit.storage).session() as conn:
         return read_table(conn, table)
@@ -73,7 +67,7 @@ def _two_modules(kit: LakeKit) -> list[FakeAdapter]:
 def test_reparse_from_archive_offline(kit: LakeKit) -> None:
     adapters = _two_modules(kit)
     assert _run(kit, adapters, {"idsse": FakeParser("idsse"), "skillcorner": FakeParser("skillcorner")}).status == "ok"
-    before = {p: _bronze(kit, p) for p in ("idsse", "skillcorner")}
+    before = {p: fake_bronze(kit, p) for p in ("idsse", "skillcorner")}
     lineage_before = _lineage(kit)
     # every match is at the current parser version: nothing to re-parse
     current = {"idsse": FakeParser("idsse"), "skillcorner": FakeParser("skillcorner")}
@@ -89,7 +83,7 @@ def test_reparse_from_archive_offline(kit: LakeKit) -> None:
     assert [a.fetched for a in adapters] == fetched  # no source call: the re-parse takes no adapter at all
     versions = {(m["provider"], m["native_match_id"]): m["parser_version"] for m in _rows(kit, "ops_matches")}
     assert versions == {("idsse", "J03WPY"): "2", ("idsse", "J03WMX"): "2", ("skillcorner", "1899585"): "1"}
-    assert {p: _bronze(kit, p) for p in ("idsse", "skillcorner")} == before  # the same bytes give the same bronze
+    assert {p: fake_bronze(kit, p) for p in ("idsse", "skillcorner")} == before  # the same bytes give the same bronze
     assert _lineage(kit) == lineage_before  # the recorded deliveries (wrapper, hashes) stay
 
 
@@ -132,11 +126,11 @@ def test_reparse_after_private_move(kit: LakeKit) -> None:
     [row] = [r for r in _lineage(kit) if r[0] == match_key("gradientsports", "3812")]
     raw = raw_key(row[3])
     assert kit.storage.exists("restricted", raw) and not kit.storage.exists("lake", raw)
-    before = _bronze(kit, "gradientsports")
+    before = fake_bronze(kit, "gradientsports")
     again = {"gradientsports": FakeParser("gradientsports")}
     result = _reparse(kit, again, ("gradientsports", "3812"))
     assert (result.status, result.counts.changed) == ("ok", 1) and again["gradientsports"].parsed == ["3812"]
-    assert _bronze(kit, "gradientsports") == before
+    assert fake_bronze(kit, "gradientsports") == before
     key = match_key("gradientsports", "3812")
     assert not [
         i.key for i in kit.storage.list("lake", "data/bronze/") if i.key.rsplit("/", 1)[-1].startswith(f"{key}-")

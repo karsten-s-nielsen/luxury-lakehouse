@@ -28,6 +28,8 @@ __all__ = [
     "RUN_LAYER_ORDER",
     "DependencyView",
     "InMemorySink",
+    "JobSpend",
+    "JobSpendUnknownError",
     "LogRecord",
     "ObservabilityWriter",
     "SpanSink",
@@ -59,6 +61,25 @@ RATES_USD_PER_HOUR: Final[dict[tuple[str, str], float]] = {
     (HF_JOBS, "cpu-upgrade"): 0.03,
 }
 RATE_TABLE_DATE: Final = "2026-10-26"
+
+
+@dataclass(frozen=True)
+class JobSpend:
+    """The spend of the jobs that one run launched for the compute delegation (delegation spec D17), by the rates of
+    the table above. `final` is False while a job has no recorded run time: `usd` is then the most that the jobs can
+    cost, and a reader shows it as "at most". `delegate/report.py` has the one SQL text that gives it."""
+
+    usd: float
+    final: bool
+    jobs: int  # the jobs that the run launched
+
+
+class JobSpendUnknownError(ValueError):
+    """A job of a run has no spend: its row has no rate or no timeout. A read of the job spend raises it, so a
+    spend that is not known is never shown as 0 and never as a sum of the other jobs. A page that shows the spend
+    of a run catches this class only, and says in words that the spend is not known."""
+
+
 #: The values of the run span's `execution_context` that a run can have a spend for (ADR-012).
 _PRICED_CONTEXTS: Final = (LOCAL, HF_JOB_CONTEXT)
 

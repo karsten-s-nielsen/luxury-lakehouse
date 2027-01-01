@@ -46,9 +46,11 @@ from lakehouse.compute.base import (
     COMPUTE_MART_SELECT,
     ComputeStep,
     ComputeStepGroup,
+    Delegation,
     run_compute,
 )
 from lakehouse.compute.control import ComputeControl
+from lakehouse.compute.input_key import kept_hashes
 from lakehouse.config.model import ModuleId, ResourceCaps, Settings
 from lakehouse.config.store import ConfigStore
 from lakehouse.entries import ArtifactRef, SourceEntry
@@ -244,10 +246,12 @@ class _Run:
         card_rows: CardRowBuffer | None = None,
         write_failures: Callable[[], Mapping[str, str]] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        delegation: Delegation | None = None,
     ) -> None:
         self.storage, self.trigger, self.adapters, self.parsers = storage, trigger, adapters, parsers
         self.now, self.run_id, self.lease, self.settings, self.cat = now, run_id, lease, settings, cat
         self.work_dir, self.stop, self.sleep = work_dir, stop, sleep
+        self.delegation = delegation  # what opens the fan-out of a compute step (delegation spec D2); None: no job
         self.archive = RawArchive(storage, enabled=settings.raw_archive, key=self.cat.encryption_key)
         self.checkpoints = CheckpointPolicy(
             self.cat,
@@ -888,12 +892,20 @@ class _Run:
                         "compute backend",
                         extra={"run_id": self.run_id, "numba": numba_active(), "backends": backend_report()},
                     )
-                    self._compute_layer(compute, layer=1)
-                    if not self._halt_if_stopped():
-                        # Middle build: `+fct_actions` materialises the one layer-1 output view layer 2 reads.
-                        self._dbt_build(dbt, select=COMPUTE_L1_SELECT)
-                    if not self._halt_if_stopped():
-                        self._compute_layer(compute, layer=2)
+                    # The frame module loads pandas and the silly-kicks tracking parsers. Only a run that has compute
+                    # steps needs it, so the services and the deploy switch, which import this module, do not load it.
+                    from lakehouse.compute.frames import FRAME_INPUT_READS
+
+                    # One hash pass (delegation spec D16): the content hash of a frame read of a match is kept from
+                    # the first layer to the end of the second. Nothing between them writes a table that a frame
+                    # read uses: not a compute step, and not the middle build.
+                    with kept_hashes(FRAME_INPUT_READS):
+                        self._compute_layer(compute, layer=1)
+                        if not self._halt_if_stopped():
+                            # Middle build: `+fct_actions` materialises the one layer-1 output view layer 2 reads.
+                            self._dbt_build(dbt, select=COMPUTE_L1_SELECT)
+                        if not self._halt_if_stopped():
+                            self._compute_layer(compute, layer=2)
                     if not self._halt_if_stopped():
                         # Final build: `+fct_tracking_metrics` rebuilds the pitch/shape/line_breaking staging views +
                         # the mart, now the bronze exists, so they pick up the compute's rows (spec D2/D9).
@@ -1029,8 +1041,16 @@ class _Run:
                 error=self._error,
                 control_for=self._compute_control,
                 sleep=self.sleep,
+                delegation=self.delegation,
+                record_now=self._record_now,
             )
             step.set("lakehouse.rows", sum(outcome.rows for outcome in result.outcomes))
+
+    def _record_now(self) -> None:
+        """Store the card rows of the finished spans and publish them at once (delegation spec D17). A fan-out calls
+        it after its launches, so the `launched` row of a job is in the published lake also when the run is killed
+        in its first wait. It is a barrier site: it publishes whether or not a match was written."""
+        self.checkpoints.now("delegate_launch")
 
     def _halt_if_stopped(self) -> bool:
         """True when the run must skip its remaining phases: it was already terminated, or a stop was requested now
@@ -1232,11 +1252,12 @@ def reparse_matches(
     card_rows: CardRowBuffer | None = None,
     write_failures: Callable[[], Mapping[str, str]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    delegation: Delegation | None = None,
 ) -> RunResult:
     """The offline re-parse (§13.2): one run that re-parses, from the raw archive, every match whose parser version
     is older than its parser's (`"all"`), or the one match named, and then resolves, builds dbt and cleans up like
-    any run. No source is called. A match whose raw copy is missing fails visibly. `card_rows` and `write_failures`
-    are as in `run_ingestion`."""
+    any run. No source is called. A match whose raw copy is missing fails visibly. `card_rows`, `write_failures` and
+    `delegation` are as in `run_ingestion`: a reparse runs the compute layers too, so it delegates as a run does."""
 
     def work(run: _Run) -> None:
         run.force_parse = True
@@ -1264,6 +1285,7 @@ def reparse_matches(
         card_rows=card_rows,
         write_failures=write_failures,
         sleep=sleep,
+        delegation=delegation,
     )
 
 
@@ -1317,13 +1339,15 @@ def run_ingestion(
     card_rows: CardRowBuffer | None = None,
     write_failures: Callable[[], Mapping[str, str]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    delegation: Delegation | None = None,
 ) -> RunResult:
     """One run (see the module docstring). A held lease gives `skipped` (exit code 3) after a skip record. `settings`
     is the saved config the caller already read (the CLI builds the adapters from it), so the run reads it once.
     `card_rows` is the buffer that the run's span exporter fills (telemetry spec B7): the run drains it into the
     card tables before each catalog publish. With None the run stores no card row. `write_failures` gives the
     per-run objects whose last write failed, each with its cause (spec B9): the run records one warning for each.
-    With None the run asks for none."""
+    With None the run asks for none. `delegation` opens the fan-out of each compute step (delegation spec D2). With
+    None the run computes each match itself."""
 
     def work(run: _Run) -> None:
         listings = run.visibility_pass()
@@ -1347,6 +1371,7 @@ def run_ingestion(
         card_rows=card_rows,
         write_failures=write_failures,
         sleep=sleep,
+        delegation=delegation,
     )
 
 
@@ -1369,12 +1394,13 @@ def _one_run(
     card_rows: CardRowBuffer | None,
     write_failures: Callable[[], Mapping[str, str]] | None,
     sleep: Callable[[float], None],
+    delegation: Delegation | None,
 ) -> RunResult:
     """What every run does around its own work (telemetry spec O13): the key check, the lease with its heartbeat,
-    the run span, the config, the working catalog, the run object with its card rows and its compute budget, the
-    folded skip records and the settled moves; then `work`; then the finish (resolve, dbt, compute, cleanup), and
-    the release of the lease. `run_ingestion` and `reparse_matches` give their `work` and nothing else, so a change
-    of the shared part is made one time.
+    the run span, the config, the working catalog, the run object with its card rows, its delegation object and its
+    compute budget, the folded skip records and the settled moves; then `work`; then the finish (resolve, dbt,
+    compute, cleanup), and the release of the lease. `run_ingestion` and `reparse_matches` give their `work` and
+    nothing else, so a change of the shared part is made one time.
 
     A held lease gives `skipped`. `work` can stop at a safe point (`_Stop`): the run then finishes what it has.
     `settings` is the config that the caller read already; with None the run reads it, once.
@@ -1422,6 +1448,7 @@ def _one_run(
                             card_rows=card_rows,
                             write_failures=write_failures,
                             sleep=sleep,
+                            delegation=delegation,
                         )
                         run.fit_compute_budget(env)
                         run.fold_skips()

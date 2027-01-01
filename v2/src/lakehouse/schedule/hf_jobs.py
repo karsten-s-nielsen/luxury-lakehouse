@@ -7,8 +7,9 @@ secret. The scheduled job id comes from the Space variable `LAKEHOUSE_HF_SCHEDUL
 Separation of duties (two-token design). A scheduled job under a personal namespace can only be managed by a classic
 `read`/`write`-role token — HF's fine-grained Jobs permission is organisation-only, and HF OAuth has no jobs scope. A
 role token also reads every repo the owner can read, including the restricted bucket, so it must NEVER touch the lake
-data path. This module is the ONLY reader of `LAKEHOUSE_HF_JOBS_TOKEN` (the job-control token); the storage and page
-reads use the lake-only `HF_TOKEN`. The confinement is enforced by `test_jobs_token_is_confined_to_the_schedule_seam`.
+data path. Two modules read `LAKEHOUSE_HF_JOBS_TOKEN` (the job-control token): this one, and `delegate/hf.py`, whose
+launch client starts the jobs of the compute delegation (ADR-023). The storage and page reads use the lake-only
+`HF_TOKEN`. The confinement is enforced by `tests/unit/test_jobs_token_confinement.py`.
 When `LAKEHOUSE_HF_JOBS_TOKEN` is unset the token falls back to `HF_TOKEN` (the single-token case: an org job managed by
 a fine-grained org token, or a lake-only setup with no restricted bucket).
 """
@@ -29,8 +30,8 @@ from lakehouse.storage.roots import HF_TOKEN_ENV
 __all__ = ["JOBS_TOKEN_ENV", "SCHEDULED_JOB_ID_ENV", "HfJobsSchedule", "ScheduledJobSpec", "jobs_token_set"]
 
 SCHEDULED_JOB_ID_ENV: Final = "LAKEHOUSE_HF_SCHEDULED_JOB_ID"
-# The job-control token (classic read/write role). Read ONLY here; it must never reach the lake data path (see the
-# module docstring). Falls back to HF_TOKEN when unset (the single-token org / lake-only case).
+# The job-control token (classic read/write role). It must never reach the lake data path (see the module docstring).
+# Falls back to HF_TOKEN when unset (the single-token org / lake-only case).
 JOBS_TOKEN_ENV: Final = "LAKEHOUSE_HF_JOBS_TOKEN"  # noqa: S105 - an environment variable name, not a secret
 
 
@@ -59,9 +60,9 @@ class HfJobsSchedule:
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> HfJobsSchedule:
         """Build the schedule from the environment: the job-control token and the owner-created job id. This is the
-        one place the Jobs-API client is built and the ONLY reader of `LAKEHOUSE_HF_JOBS_TOKEN`, so the job-control
-        token never reaches the lake data path (the confinement the two-token design relies on). The token falls back
-        to `HF_TOKEN` when `LAKEHOUSE_HF_JOBS_TOKEN` is unset (the single-token case)."""
+        place where the client of the scheduled job is built. The job-control token never reaches the lake data path
+        (the confinement the two-token design relies on). The token falls back to `HF_TOKEN` when
+        `LAKEHOUSE_HF_JOBS_TOKEN` is unset (the single-token case)."""
         token = env.get(JOBS_TOKEN_ENV) or env.get(HF_TOKEN_ENV)
         return cls(HfApi(token=token), env.get(SCHEDULED_JOB_ID_ENV, ""))
 

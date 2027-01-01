@@ -7,6 +7,7 @@ through the real services on a lake that `lakehouse init` made. The two re-parse
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import shlex
 import sys
@@ -18,21 +19,23 @@ from typing import Any
 
 import pytest
 from clikit import Cli, FakeBackend, FakeHelperBackend, Recorder, backend_factory, refused_commands
+from computekit import fake_bronze
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, fake_table, save_settings, with_entry
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings, with_entry
 
 from lakehouse import cli
 from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.cleanup import CleanupPreview, CleanupReport
-from lakehouse.catalog.reader import CatalogReader
 from lakehouse.catalog.restore import RestoreRecord
 from lakehouse.catalog.verify import VerifyReport
 from lakehouse.catalog.working import VersionInfo
 from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
-from lakehouse.config.model import load_defaults
-from lakehouse.errors import GuardStopError, LeaseMarkerError
+from lakehouse.config.model import DelegateConfig, DelegateHfConfig, load_defaults
+from lakehouse.config.store import CONFIG_KEY
+from lakehouse.errors import ConflictError, GuardStopError, LeaseMarkerError
 from lakehouse.ids.keys import match_key
 from lakehouse.install.manifest import InstallManifest, TaskRecord, manifest_path, read_manifest, write_manifest
+from lakehouse.limits import OpenFileLimit
 from lakehouse.resolve.decisions import DecisionStore, MustLink
 from lakehouse.resolve.model import RecordRef
 from lakehouse.runs.run import RunCounts, RunError, RunResult, reparse_matches, run_ingestion
@@ -44,7 +47,7 @@ from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.local import LocalStorage
 from lakehouse.storage.roots import ResolvedRoots, default_bootstrap_file, resolve_roots
 
-PASSWORD = "correct horse battery staple"  # noqa: S105 - a test value
+PASSWORD = "correct horse battery staple"  # noqa: S105 - a test value  # pragma: allowlist secret
 
 
 @pytest.fixture
@@ -203,6 +206,31 @@ def test_run_builds_the_run_from_the_saved_config(tmp_path: Path, env: dict[str,
     assert adapters.calls[0]["args"] == (load_defaults("laptop"),)
     assert Cli(env, run=run, adapters=adapters, parsers=dict)("run")[0] == 0
     assert run.calls[-1]["trigger"] == "cli"
+
+
+def test_run_and_reparse_give_the_delegation_of_the_deps(tmp_path: Path, env: dict[str, str]) -> None:
+    """Delegation plan decision 29: `lakehouse run` and `lakehouse reparse` give the run the delegation object of
+    `Deps.open_delegation`, which gets the saved config, the storage and the environment. With `delegate.mode: off`,
+    the default, the real function gives None."""
+    _init(env, tmp_path / "lake")
+    result = RunResult("run-1", "ok", RunCounts(), [])
+    run, reparse = Recorder(result), Recorder(result)
+    c = Cli(env, run=run, reparse=reparse, adapters=Recorder({}), parsers=dict)
+    assert (c("run")[0], c("reparse", "--all")[0]) == (0, 0)
+    assert run.calls[0]["delegation"] is None
+    assert reparse.calls[0]["delegation"] is None
+    made = object()
+    opener = Recorder(made)
+    c = Cli(env, run=run, reparse=reparse, adapters=Recorder({}), parsers=dict, open_delegation=opener)
+    assert (c("run")[0], c("reparse", "--all")[0]) == (0, 0)
+    assert run.calls[1]["delegation"] is made
+    assert reparse.calls[1]["delegation"] is made
+    assert len(opener.calls) == 2
+    for call, given in zip(opener.calls, (run.calls[1], reparse.calls[1]), strict=True):
+        settings, storage, call_env = call["args"]
+        assert settings == load_defaults("laptop")
+        assert storage is given["storage"]
+        assert call_env is given["env"]
 
 
 @pytest.mark.parametrize(("status", "exit_code"), [("failed", 1), ("skipped", 3)])
@@ -503,7 +531,17 @@ def test_hf_catalog_commands_need_gateway(env: dict[str, str]) -> None:
         raise AssertionError("the command opened the lake")
 
     restore, relocate, sweep, preview = Recorder(None), Recorder(None), Recorder(None), Recorder(None)
-    c = Cli(hf, open_storage=open_storage, restore=restore, relocate=relocate, sweep=sweep, sweep_preview=preview)
+    prove, purge = Recorder(0), Recorder(0)
+    c = Cli(
+        hf,
+        open_storage=open_storage,
+        restore=restore,
+        relocate=relocate,
+        sweep=sweep,
+        sweep_preview=preview,
+        prove=prove,
+        purge=purge,
+    )
     commands = (
         ["restore", "--to", "2"],
         [
@@ -519,12 +557,226 @@ def test_hf_catalog_commands_need_gateway(env: dict[str, str]) -> None:
         ],
         ["sweep", "--allow-large"],
         ["sweep", "--dry-run"],  # it holds the lease and opens a working catalog like the sweep
+        ["delegate", "prove", "--all", "--namespace", "owner", "--bucket", "staging"],  # the same two things
+        ["delegate", "purge"],  # it holds the lease
+        ["delegate", "purge", "--blocks"],
     )
     for argv in commands:
         code, [line] = c(*argv)
         assert (code, line["status"]) == (2, "error"), argv
         assert "HF Job" in line["message"] and "HF_S3_ACCESS_KEY_ID" in line["message"], argv
     assert opened == [] and restore.calls == relocate.calls == sweep.calls == preview.calls == []
+    assert prove.calls == purge.calls == []
+
+
+# --- delegate prove, delegate purge (delegation spec D19; delegation plan Task 12) -----------------------------------
+
+#: A value for the option of each key of `delegate.hf` that is not the default of the key.
+_HF_OPTIONS = {
+    "namespace": "owner",
+    "bucket": "lake-staging",
+    "flavor": "cpu-basic",
+    "max_jobs": "3",
+    "account_jobs_cap": "9",
+    "job_timeout_seconds": "1300",
+    "scheduling_timeout_seconds": "61",
+    "stage_seconds": "7",
+    "api_outage_seconds": "31",
+    "storage_limit_bytes": "12345",
+    "layer_time_share": "0.25",
+    "fanout_seconds": "99",
+}
+_TARGET = ("--namespace", "owner", "--bucket", "lake-staging")
+
+
+def _option(key: str) -> str:
+    return "--" + key.replace("_", "-")
+
+
+def test_cli_delegate_options(tmp_path: Path, env: dict[str, str]) -> None:
+    """Spec D19: each setting of the `delegate` block has an option of `prove` with the name of its key, and `prove`
+    saves no setting. So a proof runs on a lake whose saved config has no `delegate` block."""
+    lake = tmp_path / "lake"
+    _init(env, lake)
+    assert set(_HF_OPTIONS) == set(DelegateHfConfig.model_fields)  # a new key of the block needs its option
+    saved = _storage(lake).get("lake", CONFIG_KEY)
+    prove = Recorder(0)
+    argv = [part for key, value in _HF_OPTIONS.items() for part in (_option(key), value)]
+    code, lines = Cli(env, prove=prove)("delegate", "prove", "--sample", "--min-matches", "2", *argv)
+    assert (code, lines) == (0, [])
+    [call] = prove.calls
+    storage, settings, config = call["args"]
+    expected = DelegateConfig.model_validate({"mode": "hf", "min_matches": 2, "hf": _HF_OPTIONS})
+    assert config == expected and config.hf != DelegateHfConfig(namespace="owner", bucket="lake-staging")
+    assert all(getattr(config.hf, key) != getattr(DelegateHfConfig(), key) for key in _HF_OPTIONS)
+    assert isinstance(storage, LocalStorage) and settings == load_defaults("laptop")
+    assert (call["matches"], call["env"]) == ("sample", env)
+    assert _storage(lake).get("lake", CONFIG_KEY) == saved  # the command saves no setting
+
+
+@pytest.mark.parametrize(
+    ("chosen", "matches"),
+    [(["--sample"], "sample"), (["--all"], "all"), (["--match", "5"], [5]), (["--match", "7", "--match", "5"], [7, 5])],
+)
+def test_cli_prove_takes_one_choice_of_matches(
+    tmp_path: Path, env: dict[str, str], chosen: list[str], matches: object
+) -> None:
+    _init(env, tmp_path / "lake")
+    prove = Recorder(0)
+    assert Cli(env, prove=prove)("delegate", "prove", *chosen, *_TARGET)[0] == 0
+    assert prove.calls[0]["matches"] == matches
+
+
+@pytest.mark.parametrize(
+    "chosen", [[], ["--sample", "--all"], ["--match", "5", "--all"], ["--match", "5", "--sample"], ["--match", "x"]]
+)
+def test_cli_prove_with_no_choice_or_two_choices_of_matches_is_a_usage_error(
+    tmp_path: Path, env: dict[str, str], chosen: list[str]
+) -> None:
+    _init(env, tmp_path / "lake")
+    prove = Recorder(0)
+    code, lines = Cli(env, prove=prove)("delegate", "prove", *chosen, *_TARGET)
+    assert code == 2 and prove.calls == []
+    assert all("--match" in line["message"] and "--sample" in line["message"] for line in lines)
+
+
+def test_cli_prove_takes_the_saved_block_for_an_option_that_is_not_given(tmp_path: Path, env: dict[str, str]) -> None:
+    """After the deploy the block is saved: a proof then needs no option, and an option still wins."""
+    _init(env, tmp_path / "lake")
+    c = Cli(env, prove=(prove := Recorder(0)))
+    for key, value in (("namespace", "owner"), ("bucket", "lake-staging"), ("max_jobs", "5")):
+        assert c("config", "set", f"delegate.hf.{key}", value)[0] == 0
+    assert c("config", "set", "delegate.min_matches", "6")[0] == 0
+    assert c("delegate", "prove", "--all", "--bucket", "another")[0] == 0
+    config = prove.calls[0]["args"][2]
+    assert (config.mode, config.min_matches) == ("hf", 6)  # the saved mode is `off`: a proof always uses the jobs
+    assert (config.hf.namespace, config.hf.bucket, config.hf.max_jobs) == ("owner", "another", 5)
+
+
+def test_cli_prove_needs_the_namespace_and_the_bucket(tmp_path: Path, env: dict[str, str]) -> None:
+    _init(env, tmp_path / "lake")
+    prove = Recorder(0)
+    for given in ([], ["--namespace", "owner"], ["--bucket", "lake-staging"]):
+        code, [line] = Cli(env, prove=prove)("delegate", "prove", "--all", *given)
+        assert (code, line["status"]) == (2, "error"), given
+        assert "--namespace" in line["message"] and "--bucket" in line["message"], given
+    assert prove.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ["--max-jobs", "0"],
+        ["--max-jobs", "many"],
+        ["--flavor", "a-gpu"],
+        ["--layer-time-share", "1.5"],
+        ["--bucket", "owner/lake-staging"],
+        ["--min-matches", "0"],
+    ],
+)
+def test_cli_prove_refuses_a_value_that_the_block_refuses(tmp_path: Path, env: dict[str, str], bad: list[str]) -> None:
+    _init(env, tmp_path / "lake")
+    prove = Recorder(0)
+    code, [line] = Cli(env, prove=prove)("delegate", "prove", "--all", *_TARGET, *bad)
+    assert (code, line["status"], prove.calls) == (2, "error", [])
+    assert bad[0].lstrip("-").replace("-", "_") in line["message"]  # the key that the block names
+
+
+def test_cli_prove_gives_the_lines_and_the_exit_code_of_the_proof(tmp_path: Path, env: dict[str, str]) -> None:
+    _init(env, tmp_path / "lake")
+    work: list[Path] = []
+
+    def prove(*_: object, out: Callable[[str], None], work_dir: Path, **__: object) -> int:
+        work.append(work_dir)
+        assert work_dir.is_dir()
+        out('{"event": "card", "result": "different"}')
+        out('{"event": "summary", "result": "different"}')
+        return 1
+
+    code, lines = Cli(env, prove=prove)("delegate", "prove", "--all", *_TARGET)
+    assert code == 1
+    assert [line["event"] for line in lines] == ["card", "summary"]
+    assert len(work) == 1 and not work[0].exists()  # a scratch folder of the proof: it is gone at the end
+
+
+def test_cli_a_command_of_the_delegation_beside_a_run_is_skipped(tmp_path: Path, env: dict[str, str]) -> None:
+    """T34, T35: a run holds the lease. The exit code is 3, as that of a run beside a run."""
+    _init(env, tmp_path / "lake")
+
+    def held(*_: object, **__: object) -> int:
+        raise ConflictError("delegate prove needs the lease, and a run holds it: try again after that run")
+
+    for argv in (["delegate", "prove", "--all", *_TARGET], ["delegate", "purge"], ["delegate", "purge", "--blocks"]):
+        code, [line] = Cli(env, prove=held, purge=held)(*argv)
+        assert (code, line["status"]) == (3, "skipped"), argv
+        assert "lease" in line["message"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "blocks_only"), [(["delegate", "purge"], False), (["delegate", "purge", "--blocks"], True)]
+)
+def test_cli_purge(
+    tmp_path: Path, env: dict[str, str], capsys: pytest.CaptureFixture[str], argv: list[str], blocks_only: bool
+) -> None:
+    """T35: `purge --blocks` reaches `purge(blocks_only=True)`. The question of the confirmation goes to the error
+    stream, because each line of the output is a JSON document, and the answer is one line of the input."""
+    _init(env, tmp_path / "lake")
+    answers: list[str] = []
+
+    def purge(
+        *args: object, blocks_only: bool, confirm: Callable[[str], str], out: Callable[[str], None], **_: object
+    ) -> int:
+        storage, settings = args
+        assert isinstance(storage, LocalStorage) and settings == load_defaults("laptop")
+        answers.append(confirm("Type the name of the bucket: "))
+        out(json.dumps({"event": "purged", "blocks_only": blocks_only}))
+        return 0
+
+    code, [line] = Cli(env, stdin="lake-staging\nmore\n", purge=purge)(*argv)
+    assert (code, line) == (0, {"event": "purged", "blocks_only": blocks_only})
+    assert answers == ["lake-staging"]
+    assert capsys.readouterr().err == "Type the name of the bucket: "
+
+
+def test_cli_purge_with_no_input_gives_an_empty_answer(tmp_path: Path, env: dict[str, str]) -> None:
+    """A command with no terminal (a script) gets no answer: the empty answer confirms nothing."""
+    _init(env, tmp_path / "lake")
+    answers: list[str] = []
+
+    def purge(*_: object, confirm: Callable[[str], str], **__: object) -> int:
+        answers.append(confirm("?"))
+        return 1
+
+    assert Cli(env, purge=purge)("delegate", "purge")[0] == 1
+    assert answers == [""]
+
+
+def test_cli_delegate_stops_below_the_open_file_minimum(
+    tmp_path: Path, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T12 spec D1: `delegate prove` and `delegate purge` open a catalog. Below the open-file minimum each stops
+    with the configuration error, before its command starts. The break: a proof that fails in its middle on "too
+    many open files", after it paid for its jobs."""
+    _init(env, tmp_path / "lake")
+    monkeypatch.setattr(cli, "raise_open_file_limit", lambda: OpenFileLimit(256, 1024, 1024))
+    started: list[str] = []
+
+    def command(*_: object, **__: object) -> int:
+        started.append("started")
+        return 0
+
+    for argv in (["delegate", "prove", "--all", *_TARGET], ["delegate", "purge"]):
+        code, [line] = Cli(env, prove=command, purge=command)(*argv)
+        assert (code, line["status"]) == (2, "error"), argv
+        assert "open-file limit" in line["message"], argv
+    assert started == []
+
+
+def test_cli_the_commands_of_the_delegation_are_real_by_default() -> None:
+    """The defaults of `Deps` are the two commands, loaded at their call (they load the step modules)."""
+    deps = cli.Deps(env={}, stdout=sys.stdout, stdin=sys.stdin)
+    assert {deps.prove.__name__, deps.purge.__name__} == {"_prove", "_purge"}
+    assert "delegate" in cli._CATALOG_COMMANDS  # pyright: ignore[reportPrivateUsage] - `prove` opens a catalog
 
 
 # --- schedule, config, decisions, account ----------------------------------------------------------------------------
@@ -643,6 +895,27 @@ def test_config_set_checkpoint_minutes(tmp_path: Path, env: dict[str, str]) -> N
     assert c("config", "set", "checkpoint.grace_minutes", "0")[0] == 2
 
 
+def test_config_set_changes_a_limit(tmp_path: Path, env: dict[str, str]) -> None:
+    """Delegation spec D18 and the owner's choice P8 (T36, review focus 3): the two job limits are plain settings.
+    On a config that was saved before this release, with no `delegate` block, `config set` saves each of them."""
+    lake = tmp_path / "lake"
+    _init(env, lake)
+    storage = _storage(lake)
+    document = json.loads(storage.get("lake", CONFIG_KEY))
+    del document["settings"]["delegate"]
+    storage.put("lake", CONFIG_KEY, json.dumps(document).encode())
+    c = Cli(env)
+    assert c("config", "set", "delegate.hf.max_jobs", "25")[0] == 0
+    assert c("config", "set", "delegate.hf.account_jobs_cap", "49")[0] == 0
+    saved, _ = _settings(lake).load()
+    assert (saved.delegate.hf.max_jobs, saved.delegate.hf.account_jobs_cap) == (25, 49)
+    assert json.loads(storage.get("lake", CONFIG_KEY))["settings"]["delegate"]["hf"]["max_jobs"] == 25
+    assert c("config", "set", "delegate.hf.max_jobs", "0")[0] == 2  # below the floor
+    assert c("config", "set", "delegate.mode", "hf")[0] == 2  # no namespace and no bucket yet
+    assert c("config", "set", "delegate.hf.jobs", "1")[0] == 2  # no such setting
+    assert _settings(lake).load()[0] == saved  # a refused value saves nothing
+
+
 def test_decisions_export_import(tmp_path: Path, env: dict[str, str]) -> None:
     a, b = tmp_path / "a", tmp_path / "b"
     _init(env, a)
@@ -706,13 +979,6 @@ def _first_run(kit: LakeKit, adapters: list[FakeAdapter], parsers: Mapping[str, 
     assert result.status == "ok"
 
 
-def _bronze(kit: LakeKit, provider: str) -> list[tuple[Any, ...]]:
-    with CatalogReader(kit.storage).session() as conn:
-        return conn.execute(
-            f'SELECT match_key, artifact, line, _source_hash FROM lake.main."{fake_table(provider)}" ORDER BY ALL'  # noqa: S608 - a checked bronze table name
-        ).fetchall()
-
-
 def _no_adapter(*args: Any, **kwargs: Any) -> Any:
     raise AssertionError("the re-parse built an adapter")
 
@@ -740,14 +1006,14 @@ def test_reparse_from_archive_offline(kit: LakeKit, env: dict[str, str]) -> None
         {("1899585", "events"): b"s"},
     )
     _first_run(kit, [idsse, skillcorner], {"idsse": FakeParser("idsse"), "skillcorner": FakeParser("skillcorner")})
-    before = {p: _bronze(kit, p) for p in ("idsse", "skillcorner")}
+    before = {p: fake_bronze(kit, p) for p in ("idsse", "skillcorner")}
     fetched = [list(idsse.fetched), list(skillcorner.fetched)]
     newer = {"idsse": FakeParser("idsse", version="2"), "skillcorner": FakeParser("skillcorner")}
     code, [line] = _reparse_cli(kit, env, newer)("reparse", "--all")
     assert (code, line["status"], line["counts"]["changed"], line["counts"]["unchanged"]) == (0, "ok", 2, 1)
     assert sorted(newer["idsse"].parsed) == ["J03WMX", "J03WPY"] and newer["skillcorner"].parsed == []
     assert [idsse.fetched, skillcorner.fetched] == fetched  # no source call
-    assert {p: _bronze(kit, p) for p in ("idsse", "skillcorner")} == before
+    assert {p: fake_bronze(kit, p) for p in ("idsse", "skillcorner")} == before
 
 
 def test_reparse_after_private_move(kit: LakeKit, env: dict[str, str]) -> None:
@@ -763,11 +1029,11 @@ def test_reparse_after_private_move(kit: LakeKit, env: dict[str, str]) -> None:
     _first_run(kit, [adapter], parsers)
     with_entry(adapter, "3812", visibility="private")
     _first_run(kit, [adapter], parsers)  # the move to the restricted root
-    before = _bronze(kit, "gradientsports")
+    before = fake_bronze(kit, "gradientsports")
     again = {"gradientsports": FakeParser("gradientsports")}
     code, [line] = _reparse_cli(kit, env, again)("reparse", "--match", "gradientsports:3812")
     assert (code, line["counts"]["changed"]) == (0, 1) and again["gradientsports"].parsed == ["3812"]
-    assert _bronze(kit, "gradientsports") == before
+    assert fake_bronze(kit, "gradientsports") == before
     prefix = f"{match_key('gradientsports', '3812')}-"
 
     def names(root: str) -> list[str]:

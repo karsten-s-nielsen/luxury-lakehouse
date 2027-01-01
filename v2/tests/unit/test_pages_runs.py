@@ -12,10 +12,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from lakekit import LakeKit
+from pagekit import SpendReads, run_row
+from workflowkit import publish_release_before
 
-from lakehouse.observability import DependencyView, LogRecord, TaskRow
+from lakehouse.observability import DependencyView, JobSpend, LogRecord
 from lakehouse.runs.run import RunCounts
-from lakehouse.services.runs import RunSummary
+from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
 from lakehouse.ui.pages import runs
 from lakehouse.ui.pages._monitoring_data import DBT_MODELS_TITLE, STEP_HEADERS, STEPS_NOTE
 from lakehouse.ui.template import Prose, Section, Table, action_names, iter_elements
@@ -40,8 +43,9 @@ def _log(level: str, msg: str) -> LogRecord:
     )
 
 
-class _Runs:
-    def __init__(self, logs: list[LogRecord]) -> None:
+class _Runs(SpendReads):
+    def __init__(self, logs: list[LogRecord], *, jobs: JobSpend | None = None) -> None:
+        super().__init__(jobs)
         self._logs = logs
 
     def history(self, limit: int = 500) -> list[RunSummary]:
@@ -159,26 +163,6 @@ def _section(title: str) -> Section:
     return found
 
 
-def _task_row(**over: Any) -> TaskRow:
-    base: dict[str, Any] = {
-        "run_id": "r1",
-        "task": "lakehouse.run",
-        "parent_task": None,
-        "layer": None,
-        "started_at": "2026-10-28T09:00:00+00:00",
-        "duration_seconds": 12.5,
-        "row_count": None,
-        "state": "ok",
-        "visibility": None,
-        "execution_context": "hf_job",
-        "flavour": "cpu-basic",
-        "cost_usd": 0.02,
-        "cost_error": None,
-    }
-    base.update(over)
-    return TaskRow(**base)
-
-
 def test_a_run_has_the_one_form_of_a_time_and_of_a_duration() -> None:
     """Spec O9. The page had "2026-10-28 04:00" for this run (the hour of the zone of the lake session, with no zone
     named) and "9m 36s"."""
@@ -247,7 +231,7 @@ def test_the_spend_line_is_a_plain_paragraph() -> None:
 
     class _Priced(_Runs):
         def task_rows(self, run_id: str) -> list[Any]:
-            return [_task_row()]
+            return [run_row()]
 
     runs.refresh(state, cast("Any", SimpleNamespace(runs=_Priced([]))))
     assert state.runs_detail_header == (
@@ -261,7 +245,7 @@ def test_text_from_the_lake_shows_as_it_is_written() -> None:
 
     class _Marked(_Runs):
         def task_rows(self, run_id: str) -> list[Any]:
-            return [_task_row(cost_usd=None, cost_error="no rate for *cpu_x*")]
+            return [run_row(cost_usd=None, cost_error="no rate for *cpu_x*")]
 
         def dependency(self, run_id: str) -> DependencyView:
             return DependencyView(
@@ -409,3 +393,31 @@ def test_the_words_cover_every_error_kind_that_the_source_writes() -> None:
     assert {"compute_failed", "dbt_failed", "unmapped_field", "maintenance_guard"} <= found  # the reader finds them
     assert found == set(runs.KIND_WORDS)
     assert all(words and words[0].islower() and not words.endswith(".") for words in runs.KIND_WORDS.values())
+
+
+def test_runs_page_gives_the_job_spend() -> None:
+    """T40: the detail of a run reads the job spend of that run, and its spend line names it."""
+
+    class _Priced(_Runs):
+        def task_rows(self, run_id: str) -> list[Any]:
+            return [run_row()]
+
+    service = _Priced([], jobs=JobSpend(usd=0.11, final=True, jobs=2))
+    state = _state()
+    runs.refresh(state, cast("Any", SimpleNamespace(runs=service)))
+    assert service.spend_asked == ["r1"]
+    line = "Spend: est. 0.0200 USD at 2026-10-26 rates (process time) + 0.1100 USD of jobs"
+    assert state.runs_detail_header == f"Started 2026-10-28 09:00 UTC.\n\n{line}"
+
+
+def test_page_on_a_lake_of_the_release_before(kit: LakeKit) -> None:
+    """Plan decision 30: on a lake that the release before wrote, the detail of a run gives the spend line of
+    before, with the real run service."""
+    publish_release_before(kit)
+    service = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+    state = _state()
+    runs.refresh(state, cast("Any", SimpleNamespace(runs=service)))
+    assert (
+        state.runs_detail_header
+        == "Started 2026-11-25 03:00 UTC.\n\nSpend: est. 0.0200 USD at 2026-10-26 rates (process time)"
+    )

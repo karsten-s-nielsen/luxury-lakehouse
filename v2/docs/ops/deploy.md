@@ -76,7 +76,7 @@ the owner can do: it holds a secret or needs `sudo`. A session never writes, rea
    window.
 6. **(owner) The operator account.** `lakehouse account create <name>` prompts for the password. Proves:
    `account.operator`.
-7. **The check.** `lakehouse doctor` runs the 18 local checks (`--json` gives one object per check; exit 1 when one
+7. **The check.** `lakehouse doctor` runs the 19 local checks (`--json` gives one object per check; exit 1 when one
    fails). `lakehouse status` shows the last runs with their reasons, the compute completeness per step and provider,
    the lease, the next scheduled run and the deployed build. `lakehouse run --preflight` checks every step of a run up
    to the lease and writes nothing.
@@ -258,10 +258,12 @@ per bucket and per repository; an S3 gateway key inherits the token's scope.
 | Credential | Where it is set | Token type and scope |
 | --- | --- | --- |
 | Ops Space `HF_TOKEN` | `karstenskyt/ops` Space secret | fine-grained, **Write on the `luxury-lakehouse/lake` bucket only** (bucket-level Write covers the Space's config-side writes through `HfApi`; without the gateway key the Space still cannot write catalog or data). No `restricted`, no `lake-control`. The **data** credential: every bucket and page read uses it. |
-| Ops Space `LAKEHOUSE_HF_JOBS_TOKEN` | `karstenskyt/ops` Space secret | the **job-control** credential, read ONLY by `HfJobsSchedule.from_env` (the Settings schedule: status, reschedule, suspend, resume, trigger). A scheduled job under a **personal** namespace can only be managed by a classic **`write`-role** token (HF's fine-grained Jobs permission is organisation-only; HF OAuth has no jobs scope). That token can also read the owner's other repos, so it is kept SEPARATE from the lake-only `HF_TOKEN` and is wired only into the Jobs-API seam, enforced by `test_jobs_token_confinement.py`. If the job is under an **org**, use a fine-grained token with org **Jobs** read+write instead, and this secret may be omitted (`from_env` then falls back to `HF_TOKEN`). |
+| Ops Space `LAKEHOUSE_HF_JOBS_TOKEN` | `karstenskyt/ops` Space secret | the **job-control** credential. In the Space it is read ONLY by `HfJobsSchedule.from_env` (the Settings schedule: status, reschedule, suspend, resume, trigger). A scheduled job under a **personal** namespace can only be managed by a classic **`write`-role** token (HF's fine-grained Jobs permission is organisation-only; HF OAuth has no jobs scope). That token can also read the owner's other repos, so it is kept SEPARATE from the lake-only `HF_TOKEN` and is wired only into the two job seams (`schedule/hf_jobs.py`, and `delegate/hf.py` for a run that delegates computes), enforced by `test_jobs_token_confinement.py`. If the job is under an **org**, use a fine-grained token with org **Jobs** read+write instead, and this secret may be omitted (`from_env` then falls back to `HF_TOKEN`). |
 | Job `HF_TOKEN` | the Job's `--secrets` | **Write** on `luxury-lakehouse/lake`, `luxury-lakehouse/restricted` and the `luxury-lakehouse/lake-control` dataset repo. A `write`-role token is enough; a fine-grained token lists the three with Write. |
 | Job `HF_S3_ACCESS_KEY_ID` / `HF_S3_SECRET_ACCESS_KEY` | the Job's `--secrets-file` | the S3 gateway key generated from the Job token; it inherits Write. |
 | Job `PINING_FOR_THE_DATA_TOKEN` | the Job's `--secrets` | the pining API token (not an HF token). |
+| Delegation `LAKEHOUSE_HF_JOBS_TOKEN` | the credentials file of an install that delegates computes (`delegate.mode: hf`); for the HF install a secret of the scheduled job, from its next deploy | the **launch token** of the compute delegation (ADR-023), read by `delegate/hf.py`: it starts, reads and cancels the worker jobs, counts the active jobs of the namespace and reads its storage use. It reads no object of a bucket. In a personal namespace it is a classic **`write`-role** token; that is the interim until a fine-grained Jobs token is proven (owner decisions P9 and P15). The delegation has no fallback to `HF_TOKEN`. No worker job gets a token. |
+| Delegation `LAKEHOUSE_HF_STAGING_TOKEN` | the same places | fine-grained, **Write on the one staging bucket of the lake only**. Read ONLY by `delegate/hf.py`: it uploads, lists, reads and deletes staged files. In the interim it can hold the value of the classic `write` token; `lakehouse doctor --hf` then warns (`hf.staging`). A release before 0.5.0 refuses this name: see "Delegation: the deploy order". |
 | Workstation `LAKEHOUSE_HF_DEPLOY_TOKEN` | the workstation's credentials file | fine-grained, **Write on the two Space repos** (`karstenskyt/ops`, `karstenskyt/jobs`) only. Read ONLY by `lakehouse.deploy.hf`, which passes it as `token=` to every Space call (`test_deploy_token_confinement.py`), so neither the environment's `HF_TOKEN` nor the cached login is used. `lakehouse doctor --hf` reads the Space repos with it. |
 | hf_space test `HF_TOKEN` | the `jobs-test` hf_space Job `--secrets` | fine-grained, **Write on the `luxury-lakehouse/lake-test` bucket only**. No `restricted-test`, no `lake-test-control`. The mirror of the Ops Space token. |
 | hf_job test `HF_TOKEN` + S3 key | the `jobs-test` hf_job Job | Write on `lake-test`, `restricted-test` and `lake-test-control`, plus an S3 key generated from it. |
@@ -274,10 +276,12 @@ the lease ledger (§29.9, T6). Two tests enforce it on the `HF_TOKEN` data crede
 repository. That failure is correct, not a test defect.
 
 **Why the job-control token can be broad, and how it is contained.** A personal-namespace scheduled job forces a
-classic role token (see the credential table). That token could read restricted, so it never touches the data path:
-`HfJobsSchedule.from_env` is its only reader, and `tests/unit/test_jobs_token_confinement.py` fails if any other module
-reads `LAKEHOUSE_HF_JOBS_TOKEN`. The lake-only guarantee above is unaffected, because every page and bucket read still
-uses the `HF_TOKEN` data credential — the restricted-bucket tests above run against that token and stay green.
+classic role token (see the credential table). That token could read restricted, so it never touches the data path.
+It has two reader modules: `schedule/hf_jobs.py` (`HfJobsSchedule.from_env`) and, since ADR-023, `delegate/hf.py`,
+which uses it as the launch token of a compute delegation and gives it to no job and to no bucket read.
+`tests/unit/test_jobs_token_confinement.py` fails if any other module reads `LAKEHOUSE_HF_JOBS_TOKEN`. The lake-only
+guarantee above is unaffected, because every page and bucket read still uses the `HF_TOKEN` data credential — the
+restricted-bucket tests above run against that token and stay green.
 
 **Create a fine-grained token.** Settings, then Access Tokens, then **Create new token**, then **Fine-grained**. Add
 the one **bucket** `luxury-lakehouse/lake` (or, for the Job token, the three resources) to the permission list and set
@@ -1074,6 +1078,185 @@ it is in this view alone.
 **The end.** A step that does not pass stops the rehearsal, and the result goes to the owner before any fix. `<proof>`
 is removed when the first nightly is judged, after a listing and with the owner's yes.
 
+## Compute delegation to HF Jobs (ADR-023)
+
+A run can compute its stale tracking matches in parallel HF Jobs (`delegate.mode: hf`). The default is `off` on
+every install kind: a run then computes each match itself, as before. The delegation changes where a match is
+computed, never what a lake holds. The run that holds the lease is the only writer, a job holds no token, and a
+result is served only under a passed comparison of its class. ADR-023 has the decision; the delegation spec
+(`docs/specs/2026-12-29-v2-compute-delegation-design.md`) has the design.
+
+**What a run with `mode: hf` does.** For the frame group (`pitch_control`, `shape_graphs`) in layer 1 and for
+`line_breaking` in layer 2 the run opens one fan-out. It plans the stale matches, uploads the stored input of each
+match that the bucket does not hold yet, starts jobs, and takes the results back. It computes the smallest match of
+each provider and unit form itself and compares the rows. A match that the jobs did not give in time is computed by
+the run, as with `mode: off`. With fewer than `delegate.min_matches` matches that need a job, no job starts and
+nothing is uploaded: that is the state of a quiet night. `lakehouse reparse` delegates as a run does: it runs the
+calc layer with the same settings, so a reparse that makes many matches stale starts jobs.
+
+**The settings** are the block `delegate` of the saved config. `lakehouse config set <key> <value>` changes each one,
+and a lake keeps the values of its saved config.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `delegate.mode` | `off` | `off`: the run computes each match. `hf`: the run delegates; the namespace and the bucket must be set first. |
+| `delegate.min_matches` | 4 | A fan-out starts jobs only when at least this many matches need a job. |
+| `delegate.hf.namespace` | none | The HF namespace that runs the jobs and owns the staging bucket. |
+| `delegate.hf.bucket` | none | The one private staging bucket of this lake, without the namespace. |
+| `delegate.hf.flavor` | `cpu-upgrade` | The hardware of a job. `cpu-upgrade` has 8 cores and 32 GB. |
+| `delegate.hf.max_jobs` | 12 | The most jobs of one fan-out (owner decision P8; 25 is the value to test later). |
+| `delegate.hf.account_jobs_cap` | 40 | A launch counts every active job of the namespace, of any program, and stays at or below this number (49 goes with 25 jobs). |
+| `delegate.hf.job_timeout_seconds` | 7200 | The longest time limit of a job. A job gets twice its predicted time plus 10 minutes, and at least 20 minutes. |
+| `delegate.hf.scheduling_timeout_seconds` | 600 | A job that does not start in this time ends, and the run computes its units. |
+| `delegate.hf.stage_seconds` | 1800 | The upload budget of one fan-out. The run computes the matches that are not staged then, and the next run goes on with the upload. |
+| `delegate.hf.api_outage_seconds` | 600 | A job API or a store that gives no answer for this time ends the fan-out. |
+| `delegate.hf.storage_limit_bytes` | 1000000000000 | The storage of the account. A fan-out stops when the use, the planned upload and 20 GB are above it. |
+| `delegate.hf.layer_time_share` | 0.5 | The share of the time to the soft deadline of a layer that a fan-out can use. The run keeps the other share. |
+| `delegate.hf.fanout_seconds` | 7200 | The longest time of one fan-out. When it ends, the fan-out waits no more; its jobs go on, and the next run takes their results. |
+
+**What the operator sees.** `lakehouse status` has a part "Delegation" for the newest run: the mode, and for each
+fan-out its counts, its job spend, each error kind with its count, and a block if one is set. A spend that is not
+final reads "at most": a job has no recorded end yet, so its cost counts up to its time limit. A spend reads "not
+known" when a job has no recorded rate or time limit. The AI/ML Workflows
+page shows "in a job" for a match whose rows came from jobs. That page, and the spend line of a run on Monitoring,
+Runs and the public page, name the job spend beside the process cost. `docs/ops/troubleshooting.md` has one row for
+each error kind of the delegation.
+
+**After a deploy of this release, the new cells of the pages read `not recorded` until the first run of the new
+release.** The web process reads the views that the run of the release before built, and those views have no column
+for the new cells. The first run of the new release builds the views again. That text is no fault.
+
+**The staging bucket.** Each lake has one private bucket in the namespace that runs the jobs. It holds the stored
+input of each tracking match (bronze rows, with names of persons and native ids, for public and for private
+matches), the code archive of the release, and the results of the jobs. Before every upload and every launch the
+run reads the privacy of the bucket, and it stops when the bucket is not private. The bucket root holds an owner
+mark with the id of its lake (`delegate/identity.json` in the lake root). A run of another lake stops there. The
+mark does not tell a lake from its copy, because a copy has the id of its source: **a copy of a lake needs its own
+bucket.** Two lakes on one bucket delete the files of each other and cancel the jobs of each other. A stored input
+stays while it is current, so a match is uploaded one time; each fan-out deletes what is not current.
+
+**`lakehouse delegate prove`** is the acceptance tool. It computes chosen matches in jobs and compares the joined
+rows with the rows that the lake holds: `--sample` takes the match with the fewest and the match with the most
+player rows of each provider, `--all` takes every match, and `--match <key>` takes one match (repeatable). It
+holds the run lease for its time, so a scheduled run that starts then is skipped, and with a run in progress it
+ends with exit code 3. It writes no row to the lake. At its end it cancels each job that has not ended, waits for
+the ends, and deletes its own folder of the bucket. It makes
+the lake id when the lake has none, and it writes the owner mark. Each setting of the block has an option of the
+command (`--namespace`, `--bucket`, `--max-jobs` and so on), and the command saves no setting. Its first line is
+`planning`: it hashes the inputs of every match first, which takes 8 to 9 minutes for 169 matches on the Mac Mini.
+
+**`lakehouse delegate purge`** deletes every staged object of the lake's bucket, with the blocks and the owner
+mark, after the operator types the name of the bucket. It cancels the active jobs of the lake first and waits for their
+ends, because a job can write into the bucket until it has ended. The next
+fan-out uploads each stored input again. **`lakehouse delegate purge --blocks`** deletes only the blocks. A block
+stops the delegation of one step for one release after a failed comparison or a refused key, so the run computes
+that step itself. Correct the cause that `lakehouse status` shows, then delete the block. A bucket whose owner mark
+names another lake stops both commands, and nothing is deleted.
+
+Both commands ask a port that gives no answer again, for at most `delegate.hf.api_outage_seconds`, and each wait
+prints a line `waiting`. They wait the same time at most for the end of a cancelled job. The line `left` names what
+is still there, and a job whose end was not seen: such a job can still write. It also names a launch of a proof that
+had no answer, because its job can still start. The command fails then (exit code 1). Run `lakehouse delegate purge`
+after that job has ended.
+
+### Delegation: a first use
+
+The install runs a release with the delegation (0.5.0 or later). Each bucket, token and job is the owner's: see
+"Secrets are owner-only" and "Deploy is an outward action" below.
+
+1. **(owner) The bucket.** Make one private bucket for this lake in the namespace that runs the jobs, with the
+   owner's HF login: `HfApi().create_bucket("<namespace>/<bucket>", private=True)`. Use a bucket of its own for each
+   lake, and never a bucket of a lake (`lake`, `restricted`).
+2. **(owner) The two tokens.** Add two names to the credentials file of the install, in the form of
+   `deploy/credentials.example`. `LAKEHOUSE_HF_JOBS_TOKEN` is the launch token: it starts, reads and cancels the
+   jobs, and it reads the storage use of the namespace. In a personal namespace only a classic `write` token manages
+   jobs. `LAKEHOUSE_HF_STAGING_TOKEN` is the staging token: a fine-grained token with Write on the one staging
+   bucket. In the interim the same classic value can stand under both names; `doctor --hf` then warns.
+3. **The settings.** `lakehouse config set delegate.hf.namespace <namespace>`, then
+   `lakehouse config set delegate.hf.bucket <bucket>`, then `lakehouse config set delegate.mode hf`. The last one is
+   refused while the namespace or the bucket is not set.
+4. **The checks.** `lakehouse doctor` runs `delegate.config`: the mode, the settings and the two secret names
+   agree. `lakehouse doctor --hf` runs `hf.staging`: the bucket exists and is private, its owner mark names this
+   lake or is absent, no step is blocked, the staging token writes, lists and deletes a probe object, and the
+   launch token reads the job list.
+5. **The proof.** `lakehouse delegate prove --sample` computes the smallest and the largest match of each provider
+   in jobs and compares them with the rows of the lake. It starts jobs and uploads match data, so it needs the
+   owner's go. Exit code 0 says that each row is equal by the rule of ADR-023.
+
+The next scheduled run delegates. A run never depends on the proof: it compares each class of result in each
+fan-out before it serves one.
+
+### Delegation: the deploy order
+
+A release reads its credentials file at every start and refuses a name that it does not know, and it refuses a
+saved config with a key that it does not know. So the order matters for an install that runs a release before
+0.5.0.
+
+1. **The release.** `lakehouse deploy <host>` brings a release with the delegation, and `doctor` passes on the
+   install. The saved config and the credentials file do not change in this step.
+2. **(owner) The staging token.** Only now add `LAKEHOUSE_HF_STAGING_TOKEN` to the credentials file of the install.
+   `LAKEHOUSE_HF_JOBS_TOKEN` is a name that each release knows, so it can be there earlier. The same rule holds for
+   the credentials file of a workstation: each `lakehouse` command of each checkout loads it.
+3. **The settings.** Save the keys of the block as in "Delegation: a first use", and last
+   `lakehouse config set delegate.mode hf`.
+
+A proof before the deploy (the runs of the delegation spec §5.3) changes neither file of the install. It runs the
+code of the branch from a scratch folder, takes each setting as an option, and reads a credentials file of its own
+that `LAKEHOUSE_CREDENTIALS_FILE` names for the proof command only.
+
+### Delegation: the rollback order
+
+A rollback to a release before 0.5.0 needs these steps first, in this order. Without them the older release does
+not start: it refuses the saved config or the credentials file.
+
+1. **The mode.** `lakehouse config set delegate.mode off`. The next run starts no job. Jobs that still run end at
+   their own time limits. If nothing of the bucket is to stay, `lakehouse delegate purge` cancels them and empties
+   the bucket. Run it in this step: it reads the name of the bucket from the saved config.
+2. **The config without the block.** `lakehouse config prune --block delegate` saves the config without the
+   `delegate` block, as a new version. It is refused while the mode is `hf`. The values of the block stay in the
+   config history (`config/history/` in the lake root). Save no config after this step, on the command line or on
+   a page, until the older release runs: each save of this release writes the block again.
+3. **(owner) The credentials file without the staging token.** Take the line `LAKEHOUSE_HF_STAGING_TOKEN` out of
+   the credentials file of the install.
+4. **The older release.** `lakehouse deploy <host> --rollback`.
+
+The lake keeps what the release wrote: the four `ops_delegate_*` tables, the lake id, and the rows that the jobs
+computed, which are the rows of a local run. An older release reads none of the four tables and not the lake id.
+The bucket keeps its objects until a purge. Tests hold the two refusals and the prune
+(`tests/unit/test_config_prune_block.py`). This rollback has no rehearsal on a real install.
+
+### Delegation: the HF install
+
+The HF install runs with `mode: off` until its next deploy, which the owner schedules (owner decision P14). Its
+scheduled job is then the coordinator of the HF lake, with the same code and the same settings as a local install.
+The steps for that deploy:
+
+1. **(owner) Test a fine-grained Jobs token first.** A fine-grained token has a Jobs permission only for an
+   organisation ("HF credentials and token scopes"). If such a token can launch, read and cancel the jobs of the
+   delegation, it is the launch token of every install. Until that is proven, the classic `write` token is the
+   interim (owner decisions P9 and P15).
+2. **(owner) The bucket**, as in "Delegation: a first use": one private staging bucket for the HF lake.
+3. **(owner) The scheduled job again.** A job gets its secrets when it is made, so the owner makes the scheduled
+   job again with two more secrets, `LAKEHOUSE_HF_JOBS_TOKEN` and `LAKEHOUSE_HF_STAGING_TOKEN` ("Job image and
+   scheduled job"). No worker job of a fan-out gets a secret.
+4. **The settings**, with a one-off job on the Job image: the namespace, the bucket, then `delegate.mode hf`.
+5. **The checks.** `lakehouse doctor --hf` from a workstation whose hosts file names the HF install. Its check
+   `hf.staging` reads the saved config of the HF lake and proves the bucket with the two tokens of the workstation's
+   credentials file.
+6. **The proof.** `lakehouse delegate prove --sample` as a one-off job on the Job image, with the gateway key and the
+   two tokens among its secrets. The command holds the run lease and opens a working catalog, so on HF it stops with
+   exit code 2 outside such a job.
+
+A purge of the HF install is a one-off job too, for the same reason. A job has no keyboard, so the name of the
+bucket comes from a pipe:
+
+```sh
+sh -c "echo <bucket> | python -m lakehouse.mask -- lakehouse delegate purge"
+```
+
+A comparison computes one small match of each provider on the coordinator. On `cpu-basic` that can take about an
+hour for the three providers, in each fan-out that has work for all three.
+
 ## Live HF test tiers (`tests/hf`)
 
 The session runs the live HF tier itself, with the owner's go for the jobs; read "HF credentials and token scopes"
@@ -1122,6 +1305,16 @@ outward action with its own go), against the test buckets.
 - **Rebuild the test lake** after a bronze-shape change (ADR-018), with the owner's go: delete every file of the two
   test buckets (`HfApi.batch_bucket_files(bucket, delete=[...])`) and keep `lake-test-control`. The symptom is a dbt
   failure of the run test (2026-11-30: a Binder Error on `frame_rate` in `fct_match_params`).
+- **The `hf_launch` tier** (`tests/hf/test_delegate_job_hf_live.py`, ADR-023) does not run in a job. It launches two
+  real worker jobs of the compute delegation from the machine that runs it, with synthetic data, in a scratch
+  bucket: the first job runs to its end, and the second is cancelled at once. It needs the owner's go for the two
+  jobs and for the bucket, each time. It reads `LAKEHOUSE_HF_JOBS_TOKEN` and `LAKEHOUSE_HF_STAGING_TOKEN`, and the
+  variables `LAKEHOUSE_DELEGATE_TEST_NAMESPACE` and `LAKEHOUSE_DELEGATE_TEST_BUCKET` name the scratch bucket, which
+  must be private and must hold no owner mark. Set the variables for that one command only. The command is
+  `pytest tests/hf/test_delegate_job_hf_live.py -m "hf and hf_launch"`. The test deletes each object that it wrote
+  and writes one record file, `delegate-two-real-jobs.json`, in the base folder of the pytest session, or in the
+  file that `LAKEHOUSE_DELEGATE_TEST_RECORD` names. The record holds the states of the jobs, the log lines of the
+  worker, and each file that the Hub client wrote to the disk of the machine during an upload and a read.
 
 ## Secrets are owner-only
 

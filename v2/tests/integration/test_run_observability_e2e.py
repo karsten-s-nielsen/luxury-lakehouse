@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import bz2
 import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+from computekit import fixture_adapter
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, ListingAdapter, active, entry, save_settings
+from runkit import NOW, FakeAdapter, active, save_settings
 
 from lakehouse.cli import observe_run
 from lakehouse.config.model import ModuleId
@@ -29,6 +29,7 @@ from lakehouse.runs.run import new_run_id, run_ingestion
 pytestmark = pytest.mark.integration
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+# pragma: allowlist nextline secret
 SECRET = "hf_secret_token_value_123456"  # noqa: S105 - a test value carried by a known secret var
 PARSERS: dict[Provider, Any] = {
     "statsbomb": StatsBombParser(),
@@ -51,23 +52,8 @@ def _read(folder: str, name: str) -> bytes:
     return (FIXTURES / folder / name).read_bytes()
 
 
-def _adapter(
-    module: ModuleId,
-    provider: Provider,
-    native: str,
-    files: Mapping[str, bytes],
-    *,
-    competition: tuple[str, str],
-    listings: Mapping[str, bytes],
-    has_360: bool | None = None,
-) -> ListingAdapter:
-    listed = entry(module, native, signals=dict.fromkeys(files, "s1"), competition=competition, has_360=has_360)  # type: ignore[arg-type]
-    raw = {(native, artifact): data for artifact, data in files.items()}
-    return ListingAdapter(module, provider, "public", [listed], raw, listings=listings)
-
-
 def _adapters() -> dict[ModuleId, FakeAdapter]:
-    statsbomb = _adapter(
+    statsbomb = fixture_adapter(
         "statsbomb_public",
         "statsbomb",
         "9100001",
@@ -83,7 +69,7 @@ def _adapters() -> dict[ModuleId, FakeAdapter]:
         },
         has_360=True,
     )
-    idsse = _adapter(
+    idsse = fixture_adapter(
         "idsse_public",
         "idsse",
         "J03WPY",
@@ -95,7 +81,7 @@ def _adapters() -> dict[ModuleId, FakeAdapter]:
         competition=("DFL-COM-000002", "DFL-SEA-0001K6"),
         listings={},
     )
-    skillcorner = _adapter(
+    skillcorner = fixture_adapter(
         "skillcorner_public",
         "skillcorner",
         "1899585",
@@ -108,7 +94,7 @@ def _adapters() -> dict[ModuleId, FakeAdapter]:
         competition=("61", "95"),
         listings={"matches": _read("skillcorner", "matches.json")},
     )
-    wyscout = _adapter(
+    wyscout = fixture_adapter(
         "wyscout_public",
         "wyscout",
         "2058017",
@@ -119,7 +105,7 @@ def _adapters() -> dict[ModuleId, FakeAdapter]:
         competition=("28", "10078"),
         listings={kind: _read("wyscout", name) for kind, name in WYSCOUT_LISTINGS.items()},
     )
-    gradientsports = _adapter(
+    gradientsports = fixture_adapter(
         "gradientsports_public",
         "gradientsports",
         "9001",

@@ -101,7 +101,15 @@ def _spans(providers: telemetry.TelemetryProviders) -> tuple[ReadableSpan, ...]:
 
 def test_the_calc_layer_names_are_registered() -> None:
     assert {"lakehouse.compute.step", "lakehouse.compute.match", "lakehouse.dbt.model"} <= SPAN_NAMES
-    assert EVENT_NAMES == {"lakehouse.compute.result", "lakehouse.compute.count", "lakehouse.compute.summary"}
+    assert {"lakehouse.delegate.fanout", "lakehouse.delegate.match", "lakehouse.delegate.jobs"} <= SPAN_NAMES
+    assert EVENT_NAMES == {
+        "lakehouse.compute.result",
+        "lakehouse.compute.count",
+        "lakehouse.compute.summary",
+        "lakehouse.delegate.source",  # the three events of a fan-out (delegation spec D17)
+        "lakehouse.delegate.unit",
+        "lakehouse.delegate.job",
+    }
     assert METRIC_NAMES == {"lakehouse.compute.items"}
     assert RESOURCE_ATTRIBUTE_NAMES == {
         "service.name",

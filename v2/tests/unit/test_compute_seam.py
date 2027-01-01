@@ -14,12 +14,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from computekit import run_fake
 from driverkit import points as _points
 from driverkit import run_group as _run_group
 from driverkit import run_group_with_reader as _run_group_with_reader
 from lakekit import LakeKit
 from opentelemetry.trace import StatusCode
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
+from runkit import NOW
 
 import lakehouse.runs.run as run_module
 from lakehouse.compute import input_key as ik
@@ -28,7 +29,6 @@ from lakehouse.compute.base import COMPUTE_L1_SELECT, COMPUTE_MART_SELECT, Compu
 from lakehouse.compute.control import ComputeAbandoned
 from lakehouse.config.model import ResourceCaps
 from lakehouse.runs.dbt import DbtResult
-from lakehouse.runs.run import RunResult, run_ingestion
 from lakehouse.telemetry import install_providers
 
 if TYPE_CHECKING:
@@ -42,25 +42,6 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 def _drop_error(**kwargs: Any) -> None:
     """A typed no-op ErrorSink for tests that do not assert on recorded errors (a bare lambda is untyped)."""
     return None
-
-
-def _adapter() -> FakeAdapter:
-    natives = ("J03WPY", "J03WMX")
-    files = {(native, "events"): f"{native}-a\n{native}-b".encode() for native in natives}
-    return FakeAdapter(MODULE, "idsse", "public", [entry(MODULE, native) for native in natives], files)
-
-
-def _run(kit: LakeKit, **kwargs: Any) -> RunResult:
-    save_settings(kit.storage, [active(MODULE)])
-    return run_ingestion(
-        storage=kit.storage,
-        trigger="cli",
-        adapters={MODULE: _adapter()},
-        parsers={"idsse": FakeParser("idsse")},
-        now=lambda: NOW,
-        work_dir=kit.base / "work",
-        **kwargs,
-    )
 
 
 def _dbt_recorder(order: list[Any]) -> Any:
@@ -114,7 +95,7 @@ def test_finish_runs_layered_build_compute_alternation(kit: LakeKit, monkeypatch
     monkeypatch.setattr(run_module, "run_resolution", _wrap(order, "resolve", run_module.run_resolution))
     monkeypatch.setattr(run_module, "maintain_tables", _wrap(order, "maintain", run_module.maintain_tables))
     monkeypatch.setattr(run_module, "run_cleanup", _wrap(order, "cleanup", run_module.run_cleanup))
-    result = _run(
+    result = run_fake(
         kit, dbt=_dbt_recorder(order), compute=[_RecordingStep(order, layer=1), _RecordingStep(order, layer=2)]
     )
     assert result.status == "ok"
@@ -133,13 +114,13 @@ def test_finish_runs_layered_build_compute_alternation(kit: LakeKit, monkeypatch
 def test_layer2_build_runs_after_layer1_compute(kit: LakeKit) -> None:
     # fct_actions (the +fct_actions middle build) is built only after the layer-1 compute wrote spadl_actions bronze
     order: list[Any] = []
-    _run(kit, dbt=_dbt_recorder(order), compute=[_RecordingStep(order, layer=1), _RecordingStep(order, layer=2)])
+    run_fake(kit, dbt=_dbt_recorder(order), compute=[_RecordingStep(order, layer=1), _RecordingStep(order, layer=2)])
     assert order.index(("compute", 1)) < order.index(("dbt", COMPUTE_L1_SELECT)) < order.index(("compute", 2))
 
 
 def test_empty_compute_is_a_single_unselected_build(kit: LakeKit) -> None:
     order: list[Any] = []
-    result = _run(kit, dbt=_dbt_recorder(order), compute=[])
+    result = run_fake(kit, dbt=_dbt_recorder(order), compute=[])
     assert result.status == "ok"
     assert order == [("dbt", None)]
 

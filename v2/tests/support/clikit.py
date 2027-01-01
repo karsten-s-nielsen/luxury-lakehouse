@@ -20,9 +20,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from lakekit import LakeKit, opening
+
 from lakehouse import cli
 from lakehouse.schedule.base import Drift, PrivilegedSteps, ScheduleStatus
 from lakehouse.schedule.roothelper import SystemApply
+from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
 
 # A `lakehouse ...` command in an operator text (a doctor's fix): it starts at the word `lakehouse` and ends at `,`,
 # `;`, a parenthesis or the next command.
@@ -52,6 +55,13 @@ class Cli:
         start = len(self.out.getvalue())
         code = cli.main(list(argv), deps=self.deps)
         return code, [json.loads(line) for line in self.out.getvalue()[start:].splitlines()]
+
+
+def lake_cli(kit: LakeKit, tmp_path: Path) -> Cli:
+    """The CLI on the lake of a test, with no saved root of the machine: its config folder is below `tmp_path`."""
+    lake, restricted = kit.roots.lake.local_path, kit.roots.restricted.local_path
+    env = {LAKE_ROOT_ENV: str(lake), RESTRICTED_ROOT_ENV: str(restricted), "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "c")}
+    return Cli(env, open_storage=opening(kit.storage))
 
 
 def refused_commands(text: str) -> list[str]:

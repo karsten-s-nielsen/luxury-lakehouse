@@ -11,7 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from lakehouse.deploy.hosts import HOSTS_EXAMPLE, HfTarget, LocalHost, load_hosts
+from lakehouse.deploy.hosts import (
+    HOSTS_EXAMPLE,
+    HfTarget,
+    LocalHost,
+    default_hosts_path,
+    find_hf_target,
+    load_hosts,
+)
 from lakehouse.errors import ConfigError
 
 _MAC = """
@@ -68,6 +75,32 @@ def test_missing_hosts_file_or_entry_names_the_example_and_the_key(tmp_path: Pat
     assert HOSTS_EXAMPLE in str(missing_key.value)
     with pytest.raises(ConfigError, match=r"\[hf\]"):
         load_hosts(_hosts(tmp_path, _MAC.split("[hf]")[0])).hf_target()
+
+
+def test_find_hf_target(tmp_path: Path) -> None:
+    """Delegation plan Task 12 (ruling T12-8): `lakehouse doctor --hf` also runs on a machine that names no HF install
+    (the Mac Mini), for the staging bucket of its own lake. No hosts file in the config folder of the user, or a
+    hosts file with no `[hf]`, is "no HF target" with the reason. A named file that is absent, and a file that does
+    not load, stay errors: the operator named something that is wrong."""
+    env = {"APPDATA": str(tmp_path / "appdata"), "HOME": str(tmp_path / "home")}
+    path = default_hosts_path(env)
+    target, reason = find_hf_target(env=env)
+    assert target is None and "no hosts file" in reason and str(path) in reason
+    path.parent.mkdir(parents=True)
+    path.write_text(_MAC.split("[hf]")[0], encoding="utf-8")
+    target, reason = find_hf_target(env=env)
+    assert target is None and "has no [hf]" in reason and str(path) in reason
+    path.write_text(_MAC, encoding="utf-8")
+    target, reason = find_hf_target(env=env)
+    assert target is not None and target.lake_bucket == "owner/lakehouse-lake" and reason == ""
+    named = _hosts(tmp_path, _MAC.replace("owner/lakehouse-lake", "owner/other-lake"))
+    target, reason = find_hf_target(named, env=env)  # a named file is read in place of the file of the user
+    assert target is not None and target.lake_bucket == "owner/other-lake" and reason == ""
+    with pytest.raises(ConfigError, match="no hosts file"):
+        find_hf_target(tmp_path / "absent.toml", env=env)
+    path.write_text("not = [toml", encoding="utf-8")
+    with pytest.raises(ConfigError, match="is not TOML"):
+        find_hf_target(env=env)
 
 
 def test_an_ssh_target_that_ssh_reads_as_an_option_is_refused(tmp_path: Path) -> None:

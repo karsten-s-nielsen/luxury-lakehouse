@@ -13,25 +13,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from lakekit import StubLease
+from lakekit import StubLease, local_storage
 
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import load_defaults
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
-from lakehouse.storage.keys import RootMap, StorageRootInfo
-from lakehouse.storage.local import LocalStorage
 
-_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-
-def _storage(base: Path) -> LocalStorage:
-    roots = RootMap(
-        lake=StorageRootInfo(local_path=base / "lake", hf_bucket=None, s3_bucket_path=None),
-        restricted=StorageRootInfo(local_path=base / "lake-restricted", hf_bucket=None, s3_bucket_path=None),
-    )
-    (base / "lake").mkdir(parents=True, exist_ok=True)
-    (base / "lake-restricted").mkdir(parents=True, exist_ok=True)
-    return LocalStorage(roots)
+_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
 
 
 def _setting(cat: WorkingCatalog) -> bool:
@@ -42,7 +30,7 @@ def _setting(cat: WorkingCatalog) -> bool:
 
 def test_keyed_connection_enables_temp_file_encryption(tmp_path: Path) -> None:
     cat = WorkingCatalog.open(
-        _storage(tmp_path),
+        local_storage(tmp_path),
         load_defaults("laptop"),
         StubLease(),
         work_dir=tmp_path / "w",
@@ -55,7 +43,9 @@ def test_keyed_connection_enables_temp_file_encryption(tmp_path: Path) -> None:
 
 
 def test_unkeyed_connection_leaves_temp_file_encryption_off(tmp_path: Path) -> None:
-    cat = WorkingCatalog.open(_storage(tmp_path), load_defaults("laptop"), StubLease(), work_dir=tmp_path / "w", env={})
+    cat = WorkingCatalog.open(
+        local_storage(tmp_path), load_defaults("laptop"), StubLease(), work_dir=tmp_path / "w", env={}
+    )
     try:
         assert _setting(cat) is False
     finally:

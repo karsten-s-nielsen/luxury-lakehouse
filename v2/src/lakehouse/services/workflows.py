@@ -136,6 +136,13 @@ class CardRun:
     rate_usd_per_hour: float | None = None
     rate_table_date: str | None = None
     median_done_check_seconds: float | None = None  # the check of a match whose stored result was current
+    # What HF Jobs did for the card in the run (delegation spec D23). Each of the three is None on a lake that the
+    # release before wrote ("not recorded"); `served_matches` is also None for a card that visits no match.
+    served_matches: int | None = None  # the matches whose rows jobs computed: the run did not build or score them
+    job_spend_usd: float | None = None  # the card's share of the spend of the jobs; never a part of `cost_usd`
+    #: False while a job has no end: the spend is then the most that the jobs can cost. False with no spend: a job
+    #: has no rate, so the spend is not known.
+    job_spend_final: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -150,6 +157,12 @@ class CardRecord:
     freshness_hours: float | None  # the age of the card's last run with no failure
     breaches: tuple[LimitBreach, ...]  # of the last run
     limit_notes: Mapping[str, str]  # measure -> "no baseline yet (2 of 3 runs)" or "no value this run (<reason>)"
+    # The job spend of the card over the runs of the window, beside the process cost and never added to it. Each is
+    # None for a card that is not a compute card, for a card with no run in the window, and on a lake of the release
+    # before. A sum of None that is not final is a spend that is not known.
+    job_spend_30d_usd: float | None = None
+    mean_job_spend_usd: float | None = None  # over every run of the window: a run with no job has a spend of 0
+    job_spend_final: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +182,12 @@ class CardVisit:
     started_at: datetime
     span_id: str
     rejected_items: int = 0  # the input items of the match that the card could not use
+    # Where the rows of the visit were computed (delegation spec D23): `run` or `job`. None on a lake that the
+    # release before wrote. A visit from a job has the seconds and the CPU model of its units, when the lake holds
+    # their rows.
+    computed_in: str | None = None
+    unit_seconds: float | None = None  # check, build and score of the units
+    cpu_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +235,11 @@ class WorkflowStats:
     last_full_run_at: datetime | None  # the newest run in which every active compute card had no failure and no defer
     median_first_match_seconds: float | None  # over the compute cards of the last run
     breaches_last_run: int | None
+    # The job spend of the compute cards over the window: not a part of `cost_30d_usd`. Both are None when no card
+    # has a job figure; a sum of None that is not final is a spend that is not known.
+    job_spend_30d_usd: float | None = None
+    job_spend_final: bool | None = None
+    served_matches_last_run: int | None = None  # over the compute cards of the last run; None: not recorded
 
 
 @dataclass(frozen=True)
@@ -288,6 +312,14 @@ _EMPTY: Final = _Lake(
 # The runs view is evaluated once in a session. A view with window functions over every match row would be computed
 # again for each of the queries below; the temporary table holds its few hundred rows (one for a run and a card).
 _SNAPSHOT_SQL: Final = "CREATE OR REPLACE TEMP TABLE workflow_runs AS SELECT * FROM lake.main.fct_workflow_runs"
+# The columns of the runs view that the release before did not have (delegation plan, decision 30). Between the
+# deploy of this release and its first run the view of the lake is the older one: the snapshot then gets each
+# column with null values, so each query below can name it. A null is "not recorded", never a zero.
+_SNAPSHOT_COLUMNS_SQL: Final = (
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS served_matches BIGINT",
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS job_spend_usd DOUBLE",
+    "ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS job_spend_final BOOLEAN",
+)
 _LAST_SQL: Final = """
 SELECT * FROM (
     SELECT *, row_number() OVER (PARTITION BY card ORDER BY started_at DESC, run_id DESC) AS newest
@@ -357,7 +389,9 @@ SELECT
 FROM visited AS v JOIN totals AS t USING (provider)
 GROUP BY v.card, v.provider
 """
-# The sums of the window, exact over every run in it, and the cost and note of the newest run in the window.
+# The sums of the window, exact over every run in it, and the cost and note of the newest run in the window. The
+# job spend has a sum and a mean of its own. One spend of the window that is not known (null) makes both null: a sum
+# of the other runs would read as the whole spend.
 _COSTS_SQL: Final = """
 WITH in_window AS (
     SELECT *, row_number() OVER (PARTITION BY card ORDER BY started_at DESC, run_id DESC) AS newest
@@ -374,11 +408,22 @@ SELECT
     every.card,
     c.cost_30d,
     c.mean_cost,
+    c.job_spend_30d,
+    c.mean_job_spend,
+    c.job_spend_final,
     n.cost_note AS newest_note,
     g.last_good_at
 FROM (SELECT DISTINCT card FROM workflow_runs) AS every
 LEFT JOIN (
-    SELECT card, sum(cost_usd) AS cost_30d, avg(cost_usd) AS mean_cost FROM in_window GROUP BY card
+    SELECT
+        card,
+        sum(cost_usd) AS cost_30d,
+        avg(cost_usd) AS mean_cost,
+        CASE WHEN count(*) = count(job_spend_usd) THEN sum(job_spend_usd) END AS job_spend_30d,
+        CASE WHEN count(*) = count(job_spend_usd) THEN avg(job_spend_usd) END AS mean_job_spend,
+        bool_and(job_spend_final) AS job_spend_final
+    FROM in_window
+    GROUP BY card
 ) AS c ON c.card = every.card
 LEFT JOIN in_window AS n ON n.card = every.card AND n.newest = 1
 LEFT JOIN good AS g ON g.card = every.card
@@ -387,9 +432,7 @@ _RUNS_SQL: Final = """
 SELECT * FROM workflow_runs WHERE card = ? ORDER BY started_at DESC, run_id DESC LIMIT ?
 """
 _VISITS_SQL: Final = """
-SELECT
-    v.match_key, v.outcome, v.rows, v.check_ms, v.build_ms, v.score_ms, v.write_ms, v.process_ms, v.error_type,
-    v.started_at, v.span_id, coalesce(r.rejected, 0) AS rejected_items
+SELECT v.*, coalesce(r.rejected, 0) AS rejected_items
 FROM lake.main.fct_workflow_matches AS v
 LEFT JOIN (
     SELECT match_key, sum(items)::BIGINT AS rejected
@@ -490,6 +533,8 @@ def _snapshot_runs(conn: duckdb.DuckDBPyConnection) -> None:
     earlier release has no such view: the run queries then find no table and give no row."""
     with suppress(duckdb.CatalogException):
         conn.execute(_SNAPSHOT_SQL)
+        for add_column in _SNAPSHOT_COLUMNS_SQL:
+            conn.execute(add_column)
 
 
 def _triggers(conn: duckdb.DuckDBPyConnection, run_ids: Sequence[str]) -> dict[str, str | None]:
@@ -729,7 +774,19 @@ class WorkflowService:
         cost_30d, mean_cost, cost_note = self._cost(card, lake)
         freshness, hours = self._freshness(card, lake)
         breaches, notes = lake.checks.get(card.id, ((), {}))
-        return CardRecord(card, last_run, missing, cost_30d, mean_cost, cost_note, freshness, hours, breaches, notes)
+        return CardRecord(
+            card,
+            last_run,
+            missing,
+            cost_30d,
+            mean_cost,
+            cost_note,
+            freshness,
+            hours,
+            breaches,
+            notes,
+            *self._job_spend(card, lake),
+        )
 
     def _run(
         self, row: Mapping[str, Any], triggers: Mapping[str, str | None], states: Mapping[str, CardRunState]
@@ -774,6 +831,9 @@ class WorkflowService:
             rate_usd_per_hour=row["rate_usd_per_hour"],
             rate_table_date=row["rate_table_date"],
             median_done_check_seconds=row["median_done_check_seconds"],
+            served_matches=row["served_matches"],
+            job_spend_usd=row["job_spend_usd"],
+            job_spend_final=row["job_spend_final"],
         )
 
     @staticmethod
@@ -821,6 +881,22 @@ class WorkflowService:
             return 0.0, 0.0, newest_note or NO_LOCAL_CHARGE
         return float(total), float(mean), None
 
+    @staticmethod
+    def _job_spend(card: WorkflowCard, lake: _Lake) -> tuple[float | None, float | None, bool | None]:
+        """The 30-day sum of the card's job spend, its mean for a run, and whether the sum is final. Each is None for
+        a card that is not a compute card, for a card with no run in the window, and on a lake of the release before
+        (not recorded). A sum of None that is not final is a spend that is not known: a job of the window has no
+        rate."""
+        sums = lake.costs.get(card.id)
+        if _kind(card) != "compute" or sums is None:
+            return None, None, None
+        total, mean, final = sums["job_spend_30d"], sums["mean_job_spend"], sums["job_spend_final"]
+        if final is None:  # no run in the window, or a runs view of the release before
+            return None, None, None
+        if total is None:
+            return None, None, False
+        return float(total), float(mean), bool(final)
+
     def _freshness(self, card: WorkflowCard, lake: _Lake) -> tuple[Freshness, float | None]:
         """The age of the card's last run with no failure, held to the card's limit. It is not always the card's
         newest run: a card whose newest run failed keeps the age of the last run before it that had no failure. An
@@ -854,6 +930,8 @@ class WorkflowService:
         newest = lake.newest_run
         in_last = [r for r in computes if r.last_run is not None and r.last_run.run_id == newest]
         firsts = [r.last_run.first_written_seconds for r in in_last if r.last_run and r.last_run.first_written_seconds]
+        served = [r.last_run.served_matches for r in in_last if r.last_run and r.last_run.served_matches is not None]
+        job_spend, job_spend_final = self._job_spend_of(computes)
         return WorkflowStats(
             cards_by_type=by_type,
             freshness=freshness,
@@ -862,7 +940,22 @@ class WorkflowService:
             last_full_run_at=lake.last_full_run_at,
             median_first_match_seconds=statistics.median(firsts) if firsts else None,
             breaches_last_run=sum(len(r.breaches) for r in in_last) if newest is not None else None,
+            job_spend_30d_usd=job_spend,
+            job_spend_final=job_spend_final,
+            served_matches_last_run=sum(served) if served else None,
         )
+
+    @staticmethod
+    def _job_spend_of(computes: Sequence[CardRecord]) -> tuple[float | None, bool | None]:
+        """The job spend of the compute cards together, and whether it is final. A card with no job figure is not in
+        it; with no such card both are None. One card whose spend is not known makes the sum not known."""
+        figures = [(r.job_spend_30d_usd, r.job_spend_final) for r in computes if r.job_spend_final is not None]
+        if not figures:
+            return None, None
+        spends = [spend for spend, _final in figures if spend is not None]
+        if len(spends) < len(figures):
+            return None, False
+        return sum(spends), all(final for _spend, final in figures)
 
     # --- the detail of one card -----------------------------------------------------------------------------------
 
@@ -954,6 +1047,10 @@ class WorkflowService:
                 started_at=row["started_at"],
                 span_id=str(row["span_id"]),
                 rejected_items=int(row["rejected_items"]),
+                # a view of the release before has none of the three columns
+                computed_in=row.get("computed_in"),
+                unit_seconds=row.get("unit_seconds"),
+                cpu_model=row.get("cpu_model"),
             )
             for row in rows
         ]

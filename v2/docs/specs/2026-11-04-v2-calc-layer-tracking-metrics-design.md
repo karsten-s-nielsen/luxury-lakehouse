@@ -46,6 +46,15 @@ done, pitch_control and shape_graphs are in the default run again, idsse SPADL h
 each card did in its last run, from the card rows of the lake (ADR-019). Where D4 or D10 differ from that spec, that
 spec governs.
 
+**AMENDMENT 2026-12-30 (the compute delegation cycle; spec
+`docs/specs/2026-12-29-v2-compute-delegation-design.md`, D21; ADR-023).** The rule "no HF round-trips" and the
+owner's rule "nothing may depend on a published HF dataset or model" stand. A run can delegate the computation
+of a step to HF Jobs. That is no round-trip in the sense of this design. The staged files are copies of the run's
+own input and scratch results of that run, in a private staging bucket. The run that staged them takes the
+results back, checks them against its own skip key, and writes them through its own write path. The run can
+compute each unit itself, and it does so when the delegation is off or fails. No step reads a published HF
+dataset or model, and the forward DAG of D1, D2 and D9 does not change.
+
 ## Intent and why
 
 v2 has an ingestion layer (bronze), entity resolution (dimensions), and a thin cross-provider tracking view. It has

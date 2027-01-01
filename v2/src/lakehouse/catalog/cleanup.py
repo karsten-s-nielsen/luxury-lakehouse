@@ -26,10 +26,7 @@ guard lifted, then a run-end version.
 from __future__ import annotations
 
 import itertools
-import os
-import socket
 import sys
-import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -47,11 +44,11 @@ from lakehouse.catalog.restore import read_restores
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.clock import utc_now
 from lakehouse.config.model import RetentionConfig, Settings
-from lakehouse.errors import ConflictError, GuardStopError
+from lakehouse.errors import GuardStopError
 from lakehouse.logging import get_logger
 from lakehouse.storage.base import Storage
 from lakehouse.storage.keys import ROOTS, CanonicalKey, RootMap, canonical_key
-from lakehouse.storage.lease import Lease, anchor_intervals, remove_anchors
+from lakehouse.storage.lease import Lease, anchor_intervals, command_lease, remove_anchors
 from lakehouse.telemetry import step_span
 
 __all__ = [
@@ -592,18 +589,12 @@ def _held_catalog(
     clock: Callable[[], datetime],
 ) -> Generator[tuple[WorkingCatalog, Lease, str]]:
     """The lease and a working catalog for a maintenance command; a run that holds the lease stops it first."""
-    run_id = f"sweep-{uuid.uuid4().hex[:12]}"
-    lease = Lease.acquire(storage, holder_id=f"sweep@{socket.gethostname()}:{os.getpid()}", run_id=run_id)
-    if lease is None:
-        raise ConflictError("sweep needs the lease, and a run holds it: try again after that run")
-    try:
+    with command_lease(storage, "sweep") as (lease, run_id):
         cat = WorkingCatalog.open(storage, settings, lease, work_dir=work_dir, env=env, clock=clock)
         try:
             yield cat, lease, run_id
         finally:
             cat.close()
-    finally:
-        lease.release()
 
 
 def sweep_now(

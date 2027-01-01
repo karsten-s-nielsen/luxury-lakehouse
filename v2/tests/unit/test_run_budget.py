@@ -13,14 +13,13 @@ from typing import Any
 
 import pytest
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, good_dbt, save_settings
 
 from lakehouse.compute.base import ComputeOutcome
 from lakehouse.compute.control import ComputeControl
 from lakehouse.config.model import ComputeConfig
 from lakehouse.runs._common import RUN_LOGGER_NAME
 from lakehouse.runs.budget import BudgetFit, fit_budget
-from lakehouse.runs.dbt import DbtResult
 from lakehouse.runs.run import RunResult, run_ingestion
 
 CONFIG = ComputeConfig()  # budget 21300, startup allowance 300
@@ -120,10 +119,6 @@ class _Step:
         return ComputeOutcome(step=self.name, matches=0, rows=0, empty_matches=0, failed_matches=0)
 
 
-def _dbt(cat: Any, *, run_id: str, caps: Any, select: str | None = None) -> DbtResult:
-    return DbtResult(success=True, results=[], run_results_key=f"runs/dbt/{run_id}/run_results.json")
-
-
 def _run(kit: LakeKit, env: dict[str, str], **kwargs: Any) -> tuple[RunResult, list[tuple[Any, Any, Any]]]:
     """One run with `env`. It gives the result, and the limit, the configured budget and the budget in force of each
     `"compute budget"` log line of the run."""
@@ -191,7 +186,7 @@ def test_a_limit_that_the_run_cannot_read_records_one_warning_and_keeps_the_budg
 
 def test_the_compute_layers_of_a_run_use_the_budget_in_force(kit: LakeKit) -> None:
     seen: dict[int, ComputeControl] = {}
-    result, _ = _run(kit, {"HF_JOB_TIMEOUT": "10000"}, dbt=_dbt, compute=[_Step(1, seen), _Step(2, seen)])
+    result, _ = _run(kit, {"HF_JOB_TIMEOUT": "10000"}, dbt=good_dbt, compute=[_Step(1, seen), _Step(2, seen)])
     assert result.status == "ok", result.errors
     budget_end = NOW + timedelta(seconds=9700)
     assert seen[2].hard_deadline == budget_end - timedelta(seconds=CONFIG.finish_reserve_seconds)

@@ -21,10 +21,19 @@ from typing import Any, Final, Literal, Protocol
 import duckdb
 
 from lakehouse.catalog.interrupted import INTERRUPTED_OPEN_KIND
+from lakehouse.delegate.report import FanoutReport, delegation_report, run_job_spend
 from lakehouse.errors import HttpStatusError
 from lakehouse.install.taskenv import button_command, default_button_command, without_secrets
 from lakehouse.logging import get_logger
-from lakehouse.observability import DependencyView, LogRecord, TaskRow, dependency_view, read_logs, read_task_rows
+from lakehouse.observability import (
+    DependencyView,
+    JobSpend,
+    LogRecord,
+    TaskRow,
+    dependency_view,
+    read_logs,
+    read_task_rows,
+)
 from lakehouse.runs.failures import count_failure_records, newest_failure_records
 from lakehouse.runs.history import read_table
 from lakehouse.runs.progress import PROGRESS_PREFIX, read_progress
@@ -267,6 +276,19 @@ class RunService:
             return read_table(conn, "ops_runs"), _run_errors(read_table(conn, "ops_errors"))
 
         return self._reads.read(read, empty=([], {}))
+
+    def delegation(self, run_id: str) -> tuple[FanoutReport, ...]:
+        """What the run `run_id` gave to jobs (delegation spec D19): each fan-out with its counts, its end state, its
+        job spend and its error kinds. `()` for a run with no fan-out, and for a lake with no table of the
+        delegation."""
+        return self._reads.read(lambda conn: delegation_report(conn, run_id), empty=())
+
+    def job_spend(self, run_id: str) -> JobSpend | None:
+        """The spend of the HF Jobs that the run `run_id` launched (delegation spec D17, D23), from the one SQL text
+        of the spend. None for a run that launched no job, for a lake with no table of the delegation, and before
+        the first run. A job with no rate or no timeout has no spend: the read then raises `JobSpendUnknownError`,
+        and gives no part of the spend."""
+        return self._reads.read(lambda conn: run_job_spend(conn, run_id), empty=None)
 
     def history(self, limit: int = 500) -> list[RunSummary]:
         """The runs, newest first, at most `limit` (a timeline: at most 2000)."""

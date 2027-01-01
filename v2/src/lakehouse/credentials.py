@@ -90,9 +90,10 @@ _SPECS: Final[tuple[SecretSpec, ...]] = (
     ),
     SecretSpec(
         "LAKEHOUSE_HF_JOBS_TOKEN",
-        "the job-control token of the Settings schedule (a classic write-role token for a personal-namespace job)",
-        "read only by the HF Jobs seam (schedule/hf_jobs.py)",
-        ("HF ops Space", "workstation"),
+        "the job-control token: the Settings schedule, and the launch token of the compute delegation "
+        "(a classic write-role token for a personal-namespace job)",
+        "read only by the HF Jobs seam (schedule/hf_jobs.py) and by the delegation's HF module (delegate/hf.py)",
+        ("HF ops Space", "workstation", "local install", "HF job"),
     ),
     SecretSpec(
         "HF_S3_ACCESS_KEY_ID",
@@ -129,6 +130,13 @@ _SPECS: Final[tuple[SecretSpec, ...]] = (
         "the token of lakehouse deploy hf-space and hf-job",
         "Write on the ops Space and the job-image Space repositories",
         ("workstation",),
+    ),
+    SecretSpec(
+        "LAKEHOUSE_HF_STAGING_TOKEN",
+        "the staging token of the compute delegation: a fine-grained token with write on the one staging bucket; "
+        "in the interim the classic write token",
+        "the one staging bucket of the lake; read only by the delegation's HF module (delegate/hf.py)",
+        ("local install", "HF job"),
     ),
 )
 

@@ -10,11 +10,9 @@ from typing import Any
 
 import pytest
 from lakekit import LakeKit
-from runkit import NOW, save_settings
+from runkit import NOW, good_dbt, save_settings
 
-from lakehouse.config.model import ResourceCaps
 from lakehouse.errors import ConfigError
-from lakehouse.runs.dbt import DbtResult
 from lakehouse.runs.run import RunResult, reparse_matches, run_ingestion
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
 
@@ -22,11 +20,7 @@ KEY_A = "a" * 64
 KEY_B = "b" * 64
 
 
-def _dbt(cat: Any, *, run_id: str, caps: ResourceCaps, select: str | None = None) -> DbtResult:
-    return DbtResult(success=True, results=[], run_results_key=f"runs/dbt/{run_id}/run_results.json")
-
-
-def _ingest(kit: LakeKit, env: dict[str, str], dbt: Any = _dbt) -> RunResult:
+def _ingest(kit: LakeKit, env: dict[str, str], dbt: Any = good_dbt) -> RunResult:
     return run_ingestion(
         storage=kit.storage,
         trigger="cli",
@@ -41,7 +35,7 @@ def _ingest(kit: LakeKit, env: dict[str, str], dbt: Any = _dbt) -> RunResult:
 
 def _reparse(kit: LakeKit, env: dict[str, str]) -> RunResult:
     return reparse_matches(
-        storage=kit.storage, parsers={}, target="all", now=lambda: NOW, work_dir=kit.base / "w", env=env, dbt=_dbt
+        storage=kit.storage, parsers={}, target="all", now=lambda: NOW, work_dir=kit.base / "w", env=env, dbt=good_dbt
     )
 
 

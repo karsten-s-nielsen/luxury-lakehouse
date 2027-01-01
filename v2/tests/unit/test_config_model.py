@@ -13,6 +13,8 @@ from lakehouse.config.model import (
     CheckpointConfig,
     CompetitionClause,
     ComputeConfig,
+    DelegateConfig,
+    DelegateHfConfig,
     MaintenanceConfig,
     MatchClause,
     ModuleConfig,
@@ -22,6 +24,7 @@ from lakehouse.config.model import (
     Settings,
     load_defaults,
 )
+from lakehouse.formats import refused_fields
 
 
 def _module(settings: Settings, module_id: str) -> ModuleConfig:
@@ -215,3 +218,109 @@ def test_compute_defaults_are_the_cpu_basic_calibration() -> None:
         layer2_reserve_seconds=7200,
         worst_match_seconds=1950,
     )
+
+
+# --- the compute delegation (delegation spec D18) --------------------------------------------------------------------
+
+
+def test_delegate_defaults() -> None:
+    """T36: delegation is off for each install kind, and each limit has the default of delegation spec D14 and D18.
+    The two job limits are the owner's choice P8: 12 jobs for a fan-out, 40 for the account."""
+    expected = DelegateConfig(
+        mode="off",
+        min_matches=4,
+        hf=DelegateHfConfig(
+            namespace=None,
+            bucket=None,
+            flavor="cpu-upgrade",
+            max_jobs=12,
+            account_jobs_cap=40,
+            job_timeout_seconds=7200,
+            scheduling_timeout_seconds=600,
+            stage_seconds=1800,
+            api_outage_seconds=600,
+            storage_limit_bytes=10**12,
+            layer_time_share=0.5,
+            fanout_seconds=7200,
+        ),
+    )
+    assert DelegateConfig() == expected
+    for kind in ("laptop", "hf", "staging"):
+        assert load_defaults(kind).delegate == expected
+
+
+def test_mode_hf_needs_namespace_and_bucket() -> None:
+    """T36: `mode: hf` with no namespace, and with no bucket, is refused, and the message names the missing key."""
+    with pytest.raises(ValidationError, match=r"delegate\.hf\.namespace"):
+        DelegateConfig.model_validate({"mode": "hf", "hf": {"bucket": "lake-staging"}})
+    with pytest.raises(ValidationError, match=r"delegate\.hf\.bucket"):
+        DelegateConfig.model_validate({"mode": "hf", "hf": {"namespace": "someone"}})
+    whole = DelegateConfig.model_validate({"mode": "hf", "hf": {"namespace": "someone", "bucket": "lake-staging"}})
+    assert (whole.mode, whole.hf.namespace, whole.hf.bucket) == ("hf", "someone", "lake-staging")
+    assert whole.hf.bucket_id == "someone/lake-staging"
+    for part in ("namespace", "bucket"):
+        assert whole.hf.model_copy(update={part: None}).bucket_id is None  # no id with a part that is not set
+    assert DelegateConfig.model_validate({"mode": "off"}).hf.bucket is None  # `off` needs neither
+
+
+def test_refused_fields_names_each_field_and_its_reason() -> None:
+    """The text of a refused setting of `delegate prove`, and of a document of the delegation that is not valid."""
+    with pytest.raises(ValidationError) as raised:
+        DelegateConfig.model_validate({"mode": "on", "hf": {"max_jobs": 0}})
+    first, second = refused_fields(raised.value, "delegate").split("; ")
+    assert first.startswith("delegate.mode: ") and second.startswith("delegate.hf.max_jobs: ")
+    assert refused_fields(raised.value).startswith("mode: ")
+    with pytest.raises(ValidationError) as whole:
+        DelegateConfig.model_validate("text")
+    assert refused_fields(whole.value).startswith("document: ")
+    assert refused_fields(whole.value, "delegate").startswith("delegate: ")
+
+
+@pytest.mark.parametrize("key", ["namespace", "bucket"])
+@pytest.mark.parametrize("value", ["", "a/b", "a b", "-a", "../a", "a\n"])
+def test_delegate_namespace_and_bucket_are_names(key: str, value: str) -> None:
+    """The two names go into the id of a bucket and into job calls, so each has the form of a part of an HF root
+    (`storage/roots.py`): a letter or a digit, then letters, digits, `.`, `_` and `-`."""
+    with pytest.raises(ValidationError, match=key):
+        DelegateHfConfig.model_validate({key: value})
+    assert getattr(DelegateHfConfig.model_validate({key: "Lake_v2.staging-1"}), key) == "Lake_v2.staging-1"
+
+
+def test_config_saved_before_this_release_loads() -> None:
+    """T36: a config that was saved before this release has no `delegate` block. It loads, with the defaults."""
+    data: dict[str, Any] = load_defaults("laptop").model_dump(mode="json")
+    del data["delegate"]
+    assert Settings.model_validate(data).delegate == DelegateConfig()
+
+
+def test_unknown_delegate_key_is_refused() -> None:
+    data: dict[str, Any] = load_defaults("laptop").model_dump(mode="json")
+    data["delegate"] = {"hf": {"jobs": 1}}
+    with pytest.raises(ValidationError, match="jobs"):
+        Settings.model_validate(data)
+    with pytest.raises(ValidationError, match="jobs"):
+        DelegateConfig.model_validate({"jobs": 1})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_jobs", 0),
+        ("account_jobs_cap", 0),
+        ("job_timeout_seconds", 1199),
+        ("scheduling_timeout_seconds", 59),
+        ("stage_seconds", -1),
+        ("api_outage_seconds", 29),
+        ("storage_limit_bytes", -1),
+        ("layer_time_share", 0),
+        ("layer_time_share", 1.01),
+        ("fanout_seconds", -1),
+        ("flavor", "a10g-small"),
+    ],
+)
+def test_delegate_limit_bounds(field: str, value: float | str) -> None:
+    """Each limit has a floor (and the share a ceiling), and the flavor is one of the two CPU flavors."""
+    with pytest.raises(ValidationError, match=field):
+        DelegateHfConfig.model_validate({field: value})
+    with pytest.raises(ValidationError, match="min_matches"):
+        DelegateConfig.model_validate({"min_matches": 0})

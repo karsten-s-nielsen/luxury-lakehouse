@@ -5,27 +5,25 @@ run-detail logs are authenticated-only and show the most recent N newest-first."
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, cast
 
-from lakehouse.observability import DependencyView, LogRecord, TaskRow
+from lakekit import LakeKit
+from pagekit import SpendReads, fake_services, run_row
+from workflowkit import publish_release_before
+
+from lakehouse.observability import DependencyView, JobSpend, LogRecord, TaskRow
 from lakehouse.runs.run import RunCounts
-from lakehouse.services.runs import RunSummary
+from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
 from lakehouse.ui.pages import monitoring
 from lakehouse.ui.pages._monitoring_data import DBT_MODELS_TITLE, STEPS_NOTE
-from lakehouse.ui.shell import Services, anon_viewable, render_for
+from lakehouse.ui.shell import anon_viewable, render_for
 from lakehouse.ui.template import Prose, Section, Table
 
 _NOW = datetime(2026, 10, 28, 9, 0, tzinfo=UTC)
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
 
 
-def _services(**overrides: Any) -> Services:
-    base: dict[str, Any] = {k: cast("Any", object()) for k in _SERVICE_FIELDS}
-    base.update(overrides)
-    return Services(**base)
-
-
-class _FakeRuns:
+class _FakeRuns(SpendReads):
     def __init__(
         self,
         history: list[RunSummary],
@@ -33,7 +31,9 @@ class _FakeRuns:
         rows: list[TaskRow] | None = None,
         dep: DependencyView | None = None,
         logs: list[LogRecord] | None = None,
+        jobs: JobSpend | None = None,
     ) -> None:
+        super().__init__(jobs)
         self._history = history
         self._rows = rows or []
         self._dep = dep or DependencyView(run_edges=[], dbt_edges=[], note=None)
@@ -59,34 +59,14 @@ class _FakeRuns:
         return self._logs[:limit]
 
 
-def _run_row(**over: Any) -> TaskRow:
-    base: dict[str, Any] = {
-        "run_id": "r1",
-        "task": "lakehouse.run",
-        "parent_task": None,
-        "layer": None,
-        "started_at": "2026-10-28T09:00:00+00:00",
-        "duration_seconds": 12.5,
-        "row_count": None,
-        "state": "ok",
-        "visibility": None,
-        "execution_context": "hf_job",
-        "flavour": "cpu-basic",
-        "cost_usd": 0.02,
-        "cost_error": None,
-    }
-    base.update(over)
-    return TaskRow(**base)
-
-
 def _history() -> list[RunSummary]:
     return [RunSummary("r1", "schedule", "ok", _NOW, _NOW, RunCounts(), 0)]
 
 
 def test_monitoring_public_no_match_identity() -> None:
     rows = [
-        _run_row(),  # the run-level row carries the spend
-        _run_row(  # a private-match step: a layer/duration/state, but no match name or id
+        run_row(),  # the run-level row carries the spend
+        run_row(  # a private-match step: a layer/duration/state, but no match name or id
             task="lakehouse.run.write",
             parent_task="lakehouse.run",
             layer="bronze",
@@ -100,7 +80,7 @@ def test_monitoring_public_no_match_identity() -> None:
     dep = DependencyView(
         run_edges=[("bronze", "resolution"), ("resolution", "dbt")], dbt_edges=[("stg_x", "dim_y")], note=None
     )
-    services = _services(runs=_FakeRuns(_history(), rows=rows, dep=dep))
+    services = fake_services(runs=_FakeRuns(_history(), rows=rows, dep=dep))
 
     public = render_for("monitoring", services, "public")
     operator = render_for("monitoring", services, "operator")
@@ -116,7 +96,7 @@ def test_monitoring_public_no_match_identity() -> None:
 
 
 def test_operator_only_pages() -> None:
-    services = _services()
+    services = fake_services()
     for route in ("runs", "review", "settings"):
         assert "sign in" in render_for(route, services, "public").lower()  # OBS-B31: operator-only
 
@@ -139,7 +119,7 @@ def test_run_detail_logs_authenticated_top_n() -> None:
         for i in range(3)
     ]  # newest first, as read_logs returns
     fake = _FakeRuns(_history(), logs=records)
-    services = _services(runs=fake)
+    services = fake_services(runs=fake)
 
     assert "sign in" in render_for("runs", services, "public").lower()  # anon refused
 
@@ -176,7 +156,7 @@ def test_the_monitoring_texts_are_plain_and_show_lake_text_as_it_is_written() ->
     from the run object of the lake: the page shows each as it is written (spec O11)."""
     from types import SimpleNamespace
 
-    rows = [_run_row(cost_usd=None, cost_error="no rate for *cpu_x*")]
+    rows = [run_row(cost_usd=None, cost_error="no rate for *cpu_x*")]
     dep = DependencyView(run_edges=[("bronze", "silver_*x*")], dbt_edges=[], note="built with _dbt_ 1.2 <beta>")
     state = SimpleNamespace()
     monitoring.refresh(state, cast("Any", SimpleNamespace(runs=_FakeRuns(_history(), rows=rows, dep=dep))))
@@ -187,3 +167,29 @@ def test_the_monitoring_texts_are_plain_and_show_lake_text_as_it_is_written() ->
     assert state.monitoring_note == "> built with \\_dbt\\_ 1.2 \\<beta\\>"
     for name in ("monitoring_top", "monitoring_deps", "monitoring_note"):
         assert "#" not in getattr(state, name), name
+
+
+def test_monitoring_page_gives_the_job_spend() -> None:
+    """T40: the Monitoring page reads the job spend of the run that it shows, and its spend line names it. The line
+    is the same for an anonymous reader, and it holds no word that the public view refuses."""
+    fake = _FakeRuns(_history(), rows=[run_row()], jobs=JobSpend(usd=0.11, final=False, jobs=3))
+    state = SimpleNamespace()
+    monitoring.refresh(state, cast("Any", SimpleNamespace(runs=fake)))
+    assert fake.spend_asked == ["r1"]
+    line = "Spend: est. 0.0200 USD at 2026-10-26 rates (process time) + at most 0.1100 USD of jobs"
+    assert state.monitoring_top == f"Latest run started 2026-10-28 09:00 UTC.\n\n{line}"
+    public = render_for("monitoring", fake_services(runs=fake), "public")
+    assert line in public and "match" not in public.lower()
+
+
+def test_page_on_a_lake_of_the_release_before(kit: LakeKit) -> None:
+    """Plan decision 30: on a lake that the release before wrote, the lake has no table of the delegation. The
+    Monitoring page gives the spend line of before, with the real run service."""
+    publish_release_before(kit)
+    runs = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+    state = SimpleNamespace()
+    monitoring.refresh(state, cast("Any", SimpleNamespace(runs=runs)))
+    assert (
+        state.monitoring_top
+        == "Latest run started 2026-11-25 03:00 UTC.\n\nSpend: est. 0.0200 USD at 2026-10-26 rates (process time)"
+    )

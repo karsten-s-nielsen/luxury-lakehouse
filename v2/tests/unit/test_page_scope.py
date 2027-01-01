@@ -5,14 +5,13 @@ runs the page's `refresh` against a recording state and resolves its display var
 from __future__ import annotations
 
 from types import ModuleType
-from typing import Any, cast
+from typing import Any
 
 import pytest
+from pagekit import fake_services
 
 import lakehouse.ui.shell as shell
-from lakehouse.ui.shell import Services, anon_viewable, render_for
-
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
+from lakehouse.ui.shell import anon_viewable, render_for
 
 
 class _EmptyRuns:
@@ -25,14 +24,8 @@ class _EmptyRuns:
         return 0
 
 
-def _services(**overrides: Any) -> Services:
-    base: dict[str, Any] = {k: cast("Any", object()) for k in _SERVICE_FIELDS}
-    base.update(overrides)
-    return Services(**base)
-
-
 def test_anon_public_page_no_private() -> None:
-    services = _services()
+    services = fake_services()
     for route in ("runs", "review", "schedule", "settings", "filters", "modules"):
         notice = render_for(route, services, "public")
         assert "sign in" in notice.lower()  # operator-only page: no service read, no private row rendered
@@ -43,7 +36,7 @@ def test_anon_public_page_no_private() -> None:
 
 
 def test_operator_and_anon_route_render_full() -> None:
-    services = _services(runs=_EmptyRuns())
+    services = fake_services(runs=_EmptyRuns())
     # the operator sees the full page (the one render path runs refresh), not the sign-in notice
     operator_runs = render_for("runs", services, "operator")
     assert "sign in" not in operator_runs.lower() and "Runs" in operator_runs
@@ -65,7 +58,7 @@ def test_render_for_memoizes_the_per_call_scans(monkeypatch: pytest.MonkeyPatch)
         return real(module)
 
     monkeypatch.setattr(shell, "_module_defaults", _spy)
-    services = _services(runs=_EmptyRuns())
+    services = fake_services(runs=_EmptyRuns())
 
     first = render_for("monitoring", services, "public")
     after_first = len(scanned)

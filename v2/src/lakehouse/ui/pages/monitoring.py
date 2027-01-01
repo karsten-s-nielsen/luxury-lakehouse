@@ -22,7 +22,7 @@ from lakehouse.ui.pages._monitoring_data import (
     STEPS_NOTE,
     dependency_note,
     dependency_text,
-    spend_line,
+    run_spend_line,
     step_dict,
 )
 from lakehouse.ui.template import NavSection, PageConfig, Prose, Section, Table, Text, build_page, table_columns
@@ -31,7 +31,7 @@ from lakehouse.ui.text import plain
 if TYPE_CHECKING:
     from lakehouse.ui.shell import Services
 
-__all__ = ["CONFIG", "ICON", "ROUTE", "TITLE", "page", "refresh", "spend_line"]
+__all__ = ["CONFIG", "ICON", "ROUTE", "TITLE", "page", "refresh"]
 
 TITLE = "Monitoring"
 ICON = "monitoring"
@@ -87,7 +87,8 @@ def refresh(state: Any, services: Services) -> None:
     rows = services.runs.task_rows(latest.run_id)
     dependency = services.runs.dependency(latest.run_id)
     # the spend line can hold an error text of the run object: the page shows it as it is written
-    state.monitoring_top = f"Latest run started {utc_text(latest.started_at)}.\n\n{plain(spend_line(rows))}"
+    spend = run_spend_line(services.runs, latest.run_id, rows)
+    state.monitoring_top = f"Latest run started {utc_text(latest.started_at)}.\n\n{plain(spend)}"
     state.monitoring_steps_rows = table_columns([step_dict(row) for row in rows], STEP_HEADERS)
     state.monitoring_deps = dependency_text(dependency)
     state.monitoring_dbt_rows = table_columns(

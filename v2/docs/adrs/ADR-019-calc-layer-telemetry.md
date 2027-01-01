@@ -5,6 +5,8 @@
 Accepted (2026-11-25). Spec `docs/specs/2026-11-24-v2-sk-upgrade-calc-telemetry-design.md` and plan
 `docs/plans/2026-11-25-v2-sk-upgrade-calc-telemetry-plan.md`, both A/B-reviewed and owner-approved. Uncommitted,
 pending the owner's commit approval.
+Amended 2026-12-30 (see the amendment at the end): four ops tables record a compute delegation, a served visit
+has the item counts of its units, and the pages mark a job-computed match and name the job spend.
 
 ## Context
 
@@ -196,3 +198,34 @@ pending the owner's commit approval.
   a second lock; the loop's own ticks give the same bound with one writer.
 - **A graph that opens a card on a click.** That needs script inside the content frame, which the content security
   policy does not allow; the card selector opens the detail view.
+
+## Amendment (2026-12-30, compute delegation cycle)
+
+Spec `docs/specs/2026-12-29-v2-compute-delegation-design.md` (D17, D23, R34, R39; owner decisions P11 and P12 of
+2026-12-29) and ADR-023.
+
+- **Four append-only ops tables**, filled through the span buffer of this ADR and made with the card tables, so
+  they exist on a lake that never delegated. `ops_delegate_fanouts` has one row for each opening of a fan-out.
+  `ops_delegate_matches` has one row for each stale card of each match that the loop reaches while a fan-out is
+  open: `served`, `compared` or `local`, and for `local` the reason. A `served` row has the unit seconds and the CPU
+  model of its card: DuckDB plans each join of a view at each read, also when a table has no row, and the Workflows
+  page has a budget of 0.5 s for a repeat. `ops_delegate_units` has one row for each unit
+  result that a run reads. `ops_delegate_jobs` has a row `launched` and a row `ended` for a job. No existing table
+  got a column.
+- **A served visit.** Its outcome is `written` or `empty`, as for a local visit. Its `build` and `score` times are
+  0, because the process of the run did not build or score. Its item counts are the sums over its units: for
+  `input`, `excluded` and `rejected` the sum equals the count of a local visit, so the rejected-share limits judge
+  a delegated run as they judge a local run. The timing limits leave out the visits that have a `served` row (owner,
+  P12).
+- **The cost of a run.** The spend of a job is its rate multiplied by its run time, and it counts for the run that
+  launched the job. A job with no recorded end counts with its time limit: the most that it can cost. The views
+  give the job spend of a card run with a column that says whether it is final.
+- **The page rule (item 12).** A page shows a value so that a reader needs no other source. So `fct_workflow_matches`
+  has `computed_in` (`run` or `job`) with the unit seconds and the CPU model of a served card, and
+  `fct_workflow_runs` has the job spend of the card, whether it is final, and the number of served matches. The
+  Workflows page shows "in a job" with the unit seconds in place of a zero for Build and Score. The median and the
+  90th percentile of a run count the visits that the run computed. The distribution chart and the list of the slowest
+  visits leave out a served visit. The cost of a card is its process cost plus its job spend, and the text names
+  both. The spend line of a run (Monitoring, Runs and the public page) names the job spend beside the process cost.
+  A spend that is not final reads "at most". A cell with no record from a release before this amendment reads
+  `not recorded`.

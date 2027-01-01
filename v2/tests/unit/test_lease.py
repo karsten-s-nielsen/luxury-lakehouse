@@ -5,6 +5,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import re
+import socket
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -13,7 +14,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from lakehouse.errors import LeaseLostError, LeaseMarkerError
+from lakehouse.errors import ConflictError, LeaseLostError, LeaseMarkerError
 from lakehouse.storage.base import ObjectInfo
 from lakehouse.storage.keys import Root, RootMap, StorageRootInfo
 from lakehouse.storage.lease import (
@@ -27,9 +28,11 @@ from lakehouse.storage.lease import (
     SkipRecord,
     anchor_intervals,
     anchor_key,
+    command_lease,
     fold_skip_records,
     lease_key,
     marker_key,
+    own_holder_id,
     remove_anchors,
     run_lease_status,
     run_lease_statuses,
@@ -86,6 +89,28 @@ def test_constants() -> None:
         timedelta(seconds=60),
     )
     assert lease_key(7) == "runs/lease/000000000007.json"
+
+
+def test_own_holder_id() -> None:
+    """The holder that a refused run and `doctor` name: what holds the lease, on which host, and its process."""
+    assert own_holder_id("nightly") == f"nightly@{socket.gethostname()}:{os.getpid()}"
+
+
+def test_command_lease(tmp_path: Path) -> None:
+    """A maintenance command holds the lease for its block, under the last word of its name, and releases it when the
+    block raises too. A second command is refused with its name, and it does not end the lease of the first."""
+    storage = _lake(tmp_path)
+    with pytest.raises(OSError, match="disk"), command_lease(storage, "delegate prove") as (lease, run_id):
+        state = LeaseState.model_validate_json(storage.get("lake", lease_key(1)))
+        assert (state.holder_id, state.run_id) == (own_holder_id("prove"), run_id)
+        assert re.fullmatch(r"prove-[0-9a-f]{12}", run_id)
+        refused = "^restore needs the lease, and a run holds it: try again after that run$"
+        with pytest.raises(ConflictError, match=refused), command_lease(storage, "restore"):
+            pytest.fail("two commands hold the lease")
+        lease.assert_held()
+        raise OSError("disk full")
+    with command_lease(storage, "restore") as (lease, _run_id):
+        assert lease.generation == 2
 
 
 def test_acquire_on_empty_lake(tmp_path: Path) -> None:

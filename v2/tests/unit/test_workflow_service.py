@@ -11,7 +11,7 @@ import inspect
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -20,10 +20,33 @@ import pytest
 from lakekit import LakeKit
 from namekit import unregistered_names, untyped_names
 from runkit import active, save_settings
-from workflowkit import HF, LOCAL, T0, count, create_views, seed, seed_many, unit, view_sql, visit
+from workflowkit import (
+    HF,
+    LOCAL,
+    T0,
+    as_release_before,
+    count,
+    create_views,
+    delegated,
+    job,
+    result,
+    seed,
+    seed_delegation,
+    seed_many,
+    unit,
+    view_sql,
+    visit,
+)
 
 from lakehouse.cards import SLICE_CARDS, CardLimits, WorkflowCard
-from lakehouse.observability import InMemorySink, TaskRow, log_object_key, write_task_rows
+from lakehouse.observability import (
+    InMemorySink,
+    JobSpend,
+    JobSpendUnknownError,
+    TaskRow,
+    log_object_key,
+    write_task_rows,
+)
 from lakehouse.runs.history import (
     CARD_TABLES,
     MatchRow,
@@ -36,6 +59,7 @@ from lakehouse.runs.history import (
 )
 from lakehouse.runs.limits import LimitBreach, LimitReport, check_limits
 from lakehouse.services import workflows as service_module
+from lakehouse.services.runs import LocalRunTrigger, RunService
 from lakehouse.services.workflows import (
     MATCH_LIST_CAP,
     RUN_LIST_CAP,
@@ -1413,3 +1437,285 @@ def test_only_a_good_newest_visit_is_done_or_outdated(kit: LakeKit) -> None:
     row = _pitch_control(kit)
     # 1 and 6: done; 4 and 5: outdated; 2 and 7: failed; 3: deferred; 8: not computed
     assert (row.total, row.done, row.outdated, row.failed, row.deferred, row.not_computed) == (8, 2, 2, 2, 1, 1)
+
+
+# --- the HF Jobs of a run: the served matches and the job spend (delegation spec D17, D23; plan decision 30) ----------
+
+_TWO_HOURS = (0, 0, 7_200_000, 0)  # the four times of a visit: 0.02 USD at 0.01 USD an hour
+_FOUR_HOURS = (0, 0, 14_400_000, 0)  # 0.04 USD
+_DAY = 86_400.0
+_BEFORE_THE_WINDOW = -31 * _DAY  # the clock of the service is one day after T0, and the window is 30 days
+_NO_RATE = HF | {"instance_type": "t4-small", "rate_usd_per_hour": None}
+
+
+def _job_costs(*, second_final: bool, third_run: bool = False) -> Callable[[duckdb.DuckDBPyConnection], None]:
+    """A lake where `pitch_control` has two runs in the window, of 0.02 and 0.04 USD of process cost. The job of the
+    first cost 0.11 USD. The job of the second costs 0.07 USD: with `second_final` it has its end, else 0.07 USD is
+    its whole time limit. A run before the window has a job of 0.5 USD. `shape_graphs` has one run and no job. With
+    `third_run`, `pitch_control` has a third run in the window, with no known process cost and no job."""
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        old, later = _BEFORE_THE_WINDOW, _DAY / 2
+        visits = [
+            visit("r0", "pitch_control", 1, at=old, times=_HALF_HOUR),
+            visit("r1", "pitch_control", 1, times=_TWO_HOURS),
+            visit("r2", "pitch_control", 1, at=later, times=_FOUR_HOURS),
+            visit("r1", "shape_graphs", 1, times=_HALF_HOUR),
+        ]
+        units = [
+            unit("r0", "pitch_control", at=old),
+            unit("r1", "pitch_control"),
+            unit("r2", "pitch_control", at=later),
+            unit("r1", "shape_graphs"),
+        ]
+        if third_run:
+            visits.append(visit("r3", "pitch_control", 1, at=later + 3600, times=_HALF_HOUR))
+            units.append(unit("r3", "pitch_control", at=later + 3600, context=_NO_RATE))
+        seed(conn, visits=visits, units=units)
+        step = "pitch_control"
+        jobs = [
+            job("r0", "j0", step=step, rate=0.5),
+            job("r0", "j0", "ended", step=step, rate=0.5, started=old, ended=old + 3600, created=old),
+            job("r1", "j1", step=step, rate=0.11),
+            job("r1", "j1", "ended", step=step, rate=0.11, started=0, ended=3600, end_class="completed"),
+            job("r2", "j2", step=step, rate=0.035, timeout=7200),
+        ]
+        if second_final:
+            run_time: dict[str, Any] = {"started": later, "ended": later + 7200, "created": later}
+            jobs.append(job("r2", "j2", "ended", step=step, rate=0.035, end_class="timeout", **run_time))
+        seed_delegation(conn, jobs=jobs)
+
+    return fill
+
+
+def _job_figures(record: CardRecord) -> tuple[Any, Any, Any]:
+    return record.job_spend_30d_usd, record.mean_job_spend_usd, record.job_spend_final
+
+
+def test_card_costs_with_jobs(kit: LakeKit) -> None:
+    """The job spend of a card is a sum and a mean of its own, over every run of the window, beside the two figures
+    of the process cost. One spend that is not final makes the sum an upper limit. A run before the window counts in
+    neither. The break: a job spend inside `cost_30d_usd`, or a sum that is final while a job has no end."""
+    _publish(kit, _job_costs(second_final=False))
+    service = _service(kit)
+    record = _record(service, "pitch_control")
+    assert (record.cost_30d_usd, record.mean_cost_usd) == (pytest.approx(0.06), pytest.approx(0.03))
+    assert _job_figures(record) == (pytest.approx(0.18), pytest.approx(0.09), False)
+    assert _job_figures(_record(service, "shape_graphs")) == (0.0, 0.0, True)  # a card with runs and no job
+    stats = service.stats()
+    assert stats.cost_30d_usd == pytest.approx(0.065)  # the process cost of the two cards, with no job spend in it
+    assert (stats.job_spend_30d_usd, stats.job_spend_final) == (pytest.approx(0.18), False)
+
+
+def test_a_job_spend_is_final_when_each_job_of_the_window_has_its_end(kit: LakeKit) -> None:
+    _publish(kit, _job_costs(second_final=True))
+    service = _service(kit)
+    assert _job_figures(_record(service, "pitch_control")) == (pytest.approx(0.18), pytest.approx(0.09), True)
+    stats = service.stats()
+    assert (stats.job_spend_30d_usd, stats.job_spend_final) == (pytest.approx(0.18), True)
+
+
+def test_the_two_means_of_a_card_have_their_own_runs(kit: LakeKit) -> None:
+    """The mean of the process cost leaves out a run with no known cost, as before. The mean of the job spend is
+    over every run of the window: a run with no job has a spend of 0, which is known."""
+    _publish(kit, _job_costs(second_final=False, third_run=True))
+    record = _record(_service(kit), "pitch_control")
+    assert (record.cost_30d_usd, record.mean_cost_usd) == (pytest.approx(0.06), pytest.approx(0.03))
+    assert _job_figures(record) == (pytest.approx(0.18), pytest.approx(0.06), False)
+
+
+def test_a_card_with_no_run_and_a_card_that_is_not_a_compute_card_have_no_job_figure(kit: LakeKit) -> None:
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        seed(conn, units=[unit("r1", "fct_actions", unit="dbt_model", duration_ms=2_000)])
+
+    _publish(kit, fill)
+    service = _service(kit)
+    assert _job_figures(_record(service, "fct_actions")) == (None, None, None)  # a dbt model has no job
+    assert _job_figures(_record(service, "pitch_control")) == (None, None, None)  # no run: nothing to sum
+    stats = service.stats()
+    assert (stats.job_spend_30d_usd, stats.job_spend_final) == (None, None)
+
+
+def _served_run(conn: duckdb.DuckDBPyConnection) -> None:
+    """One run of `pitch_control`: a job of 0.03 USD computed the first match, and the run computed two more."""
+    seed(
+        conn,
+        visits=[
+            visit("r1", "pitch_control", 1, at=1, times=(5, 0, 0, 95)),
+            visit("r1", "pitch_control", 2, at=2, times=(5, 100, 800, 95)),
+            visit("r1", "pitch_control", 3, at=3, times=(5, 100, 400, 95)),
+        ],
+        units=[unit("r1", "pitch_control")],
+    )
+    seed_delegation(
+        conn,
+        jobs=[
+            job("r1", "j1", step="pitch_control"),
+            job("r1", "j1", "ended", step="pitch_control", started=0, ended=3600, end_class="completed"),
+        ],
+        sources=[delegated("r1", "pitch_control", 1, unit_seconds=812.0)],
+        results=[
+            result("r1", "pitch_control", 1, "j1", period=1, seconds=(1.0, 10.0, 100.0)),
+            result("r1", "pitch_control", 1, "j1", period=2, seconds=(1.0, 100.0, 600.0)),
+        ],
+    )
+
+
+def test_a_card_run_and_its_visits_say_what_came_from_jobs(kit: LakeKit) -> None:
+    """The run row of a card has its served matches and its job spend, and a visit says where its rows were computed,
+    with the unit seconds and the CPU model of a served visit. The times of a written match are those of the two
+    visits that the run computed."""
+    _publish(kit, _served_run)
+    detail = _service(kit).detail("pitch_control")
+    [run] = detail.runs
+    assert (run.served_matches, run.job_spend_usd, run.job_spend_final) == (1, pytest.approx(0.03), True)
+    assert (run.first_written_seconds, run.median_written_seconds) == (pytest.approx(1.0), pytest.approx(0.8))
+    assert [(found.computed_in, found.unit_seconds, found.cpu_model) for found in detail.visits] == [
+        ("job", pytest.approx(812.0), "AMD EPYC 7R13"),
+        ("run", None, None),
+        ("run", None, None),
+    ]
+    assert detail.record.last_run == run
+    assert _service(kit).stats().served_matches_last_run == 1  # over the compute cards of the last run
+
+
+def test_a_job_spend_that_is_not_known_is_none_and_not_final(kit: LakeKit) -> None:
+    """A job row with no rate has no spend. The sums of the card and of the stats bar are then not known: None and
+    not final. A sum of the other jobs would read as the whole spend, and a zero would read as no job."""
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        _job_costs(second_final=True)(conn)
+        seed_delegation(
+            conn,
+            jobs=[
+                job("r2", "j9", step="pitch_control", rate=None),
+                job("r2", "j9", "ended", step="pitch_control", rate=None, started=0, ended=60, end_class="completed"),
+            ],
+        )
+
+    _publish(kit, fill)
+    service = _service(kit)
+    assert _job_figures(_record(service, "pitch_control")) == (None, None, False)
+    assert _job_figures(_record(service, "shape_graphs")) == (0.0, 0.0, True)
+    stats = service.stats()
+    assert (stats.job_spend_30d_usd, stats.job_spend_final) == (None, False)
+    newest = service.detail("pitch_control").runs[0]
+    assert (newest.run_id, newest.job_spend_usd, newest.job_spend_final) == ("r2", None, False)
+
+
+def _run_service(kit: LakeKit) -> RunService:
+    return RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+
+
+def test_the_run_service_gives_the_job_spend_of_a_run(kit: LakeKit) -> None:
+    """`RunService.job_spend` is the spend of the jobs that a run launched, from the one SQL text of the spend
+    (`delegate/report.py`). A run with no job has None, and so has a lake with no published version."""
+    runs = _run_service(kit)
+    assert runs.job_spend("r1") is None  # no published version
+    _publish(kit, _job_costs(second_final=False))
+    assert runs.job_spend("r1") == JobSpend(usd=0.11, final=True, jobs=1)
+    assert runs.job_spend("r2") == JobSpend(usd=0.07, final=False, jobs=1)
+    assert runs.job_spend("r9") is None
+
+
+def test_the_run_service_does_not_give_a_job_spend_that_is_not_known(kit: LakeKit) -> None:
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        seed_delegation(
+            conn, jobs=[job("r1", "j9", rate=None), job("r1", "j9", "ended", rate=None, started=0, ended=60)]
+        )
+
+    _publish(kit, fill)
+    with pytest.raises(JobSpendUnknownError, match="j9"):
+        _run_service(kit).job_spend("r1")
+
+
+def _snapshot(kit: LakeKit) -> list[tuple[Any, ...]] | None:
+    """The three new columns of the snapshot of the runs view, as one session of the service has them; None when
+    the session has no snapshot table."""
+
+    def read(conn: duckdb.DuckDBPyConnection) -> list[tuple[Any, ...]] | None:
+        service_module._snapshot_runs(conn)  # pyright: ignore[reportPrivateUsage]
+        try:
+            return conn.execute(
+                "SELECT run_id, card, served_matches, job_spend_usd, job_spend_final FROM workflow_runs ORDER BY ALL"
+            ).fetchall()
+        except duckdb.CatalogException:
+            return None
+
+    return kit.reads.read(read, empty=None)
+
+
+def test_snapshot_adds_the_run_columns(kit: LakeKit) -> None:
+    """Plan decision 30: a lake that the release before wrote has a runs view without the three new columns. The
+    snapshot then gets each of them with null values, so no query of the service names a column that is not there.
+    On a lake of this release the snapshot has the values of the view. A lake with no runs view has no snapshot, as
+    before."""
+    _publish(kit, _served_run)
+    assert _snapshot(kit) == [("r1", "pitch_control", 1, pytest.approx(0.03), True)]
+    _publish(kit, as_release_before)
+    assert _snapshot(kit) == [("r1", "pitch_control", None, None, None)]
+
+    def no_view(conn: duckdb.DuckDBPyConnection) -> None:
+        conn.execute("DROP VIEW lake.main.fct_workflow_runs")
+
+    _publish(kit, no_view)
+    assert _snapshot(kit) is None
+    service = _service(kit)
+    assert {record.missing for record in service.records()} == {"not run", "planned"}
+    assert service.detail("pitch_control").runs == ()
+
+
+def test_services_on_a_lake_of_the_release_before(kit: LakeKit) -> None:
+    """Plan decision 30: between the deploy of this release and its first run, the lake has the two views of the
+    release before and no table of the delegation. Each read of the services gives what it gave before this release:
+    the same runs, visits, costs and breaches. Each of the six new fields is None ("not recorded"), and so is each
+    job figure. The break: a page of the operator that fails on a column that the view does not have."""
+    cards = _limited("pitch_control", CardLimits(rejected_share={"x": 0.01}))
+
+    def fill(conn: duckdb.DuckDBPyConnection) -> None:
+        seed(
+            conn,
+            visits=[
+                visit("r1", "pitch_control", 1, at=1, times=_HALF_HOUR),
+                visit("r1", "pitch_control", 2, "done", at=2, times=(7, 0, 0, 0)),
+                visit("r0", "pitch_control", 1, at=-_DAY, times=_HALF_HOUR),
+            ],
+            units=[unit("r1", "pitch_control"), unit("r0", "pitch_control", at=-_DAY)],
+            counts=[
+                count("r1", "pitch_control", 1, "input", "", 1000),
+                count("r1", "pitch_control", 1, "rejected", "x", 30),
+            ],
+        )
+
+    _publish(kit, fill)
+    this = _service(kit, cards=cards).page("pitch_control")
+    # the six fields have values on a lake of this release, so a None below is of the lake of the release before
+    assert {(run.served_matches, run.job_spend_usd, run.job_spend_final) for run in this.detail.runs} == {
+        (0, 0.0, True)
+    }
+    assert {(found.computed_in, found.unit_seconds, found.cpu_model) for found in this.detail.visits} == {
+        ("run", None, None)
+    }
+    assert _job_figures(this.detail.record) == (0.0, 0.0, True)
+    assert this.overview.stats.served_matches_last_run == 0
+
+    _publish(kit, as_release_before)
+    before = _service(kit, cards=cards).page("pitch_control")
+    assert len(before.detail.runs) == 2 and len(before.detail.visits) == 2
+    assert before.detail.runs == tuple(
+        replace(run, served_matches=None, job_spend_usd=None, job_spend_final=None) for run in this.detail.runs
+    )
+    assert before.detail.visits == tuple(
+        replace(found, computed_in=None, unit_seconds=None, cpu_model=None) for found in this.detail.visits
+    )
+    old, new = before.detail.record, this.detail.record
+    assert (old.cost_30d_usd, old.mean_cost_usd, old.cost_note) == (new.cost_30d_usd, new.mean_cost_usd, new.cost_note)
+    assert old.cost_30d_usd == pytest.approx(0.01)
+    assert _job_figures(old) == (None, None, None)
+    assert old.breaches == new.breaches == (LimitBreach("pitch_control", "rejected_share:x", 0.03, 0.01),)
+    assert (before.overview.stats.job_spend_30d_usd, before.overview.stats.job_spend_final) == (None, None)
+    assert before.overview.stats == replace(
+        this.overview.stats, job_spend_30d_usd=None, job_spend_final=None, served_matches_last_run=None
+    )
+    assert before.timeline == this.timeline
+    assert _run_service(kit).job_spend("r1") is None

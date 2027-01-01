@@ -10,8 +10,9 @@ one JSON line with its result to stdout (the logs are JSON lines too) and exits 
 
 The roots resolve as a pair from `--lake` / `--restricted`, then `LAKEHOUSE_LAKE_ROOT` / `LAKEHOUSE_RESTRICTED_ROOT`,
 then the bootstrap file that `lakehouse init` writes (§10.5). On HF, `restore`, `relocate` and `sweep --allow-large`
-write catalog-control objects, and `sweep --dry-run` holds the lease and opens a working catalog like the sweep, so
-they run only inside an HF Job that holds the gateway key (§29.9); without it they stop before the lake is opened.
+write catalog-control objects, `sweep --dry-run` and `delegate prove` hold the lease and open a working catalog like
+the sweep, and `delegate purge` holds the lease. So they run only inside an HF Job that holds the gateway key
+(§29.9); without it they stop before the lake is opened.
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ import json
 import os
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
@@ -34,6 +34,8 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, TextIO, cast, get_args
 
+from pydantic import ValidationError
+
 from lakehouse.card_rows import CardRowBuffer
 from lakehouse.catalog.cleanup import CleanupPreview, CleanupReport, sweep_now, sweep_preview
 from lakehouse.catalog.publish import read_current, roots_record
@@ -43,13 +45,16 @@ from lakehouse.catalog.restore import restore as restore_version
 from lakehouse.catalog.verify import VerifyReport, verify_lake
 from lakehouse.catalog.working import VersionInfo
 from lakehouse.clock import utc_now
+from lakehouse.compute.base import Delegation
 from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
-from lakehouse.config.model import InstallKind, Settings, load_defaults
+from lakehouse.config.model import DelegateConfig, DelegateHfConfig, InstallKind, Settings, load_defaults
+from lakehouse.config.store import PRUNABLE_BLOCKS
 from lakehouse.credentials import CREDENTIALS_FILE_ENV, default_credentials_path
+from lakehouse.delegate.open import open_delegation
 from lakehouse.deploy.archive import repo_root, v2_tree
 from lakehouse.deploy.build import stamp_release
 from lakehouse.deploy.hf import SpaceKind, deploy_space, deploy_token, space_api
-from lakehouse.deploy.hosts import LOCAL_SSH, load_hosts
+from lakehouse.deploy.hosts import LOCAL_SSH, HfTarget, find_hf_target, load_hosts
 from lakehouse.deploy.local import DeployMode
 from lakehouse.deploy.local import deploy as deploy_to_host
 from lakehouse.deploy.remote import LocalRemote, Remote, SshRemote
@@ -63,6 +68,7 @@ from lakehouse.errors import (
     MissingRootError,
     RootMismatchError,
 )
+from lakehouse.formats import refused_fields
 from lakehouse.ids.native import Provider
 from lakehouse.install.manifest import (
     TOOLS,
@@ -76,7 +82,7 @@ from lakehouse.install.taskenv import STAGED_FOLDER, ScheduleSetup, install_envi
 from lakehouse.install.tools import find_tool_on_path
 from lakehouse.limits import raise_open_file_limit, require_open_file_minimum
 from lakehouse.ops.doctor import CheckResult, doctor_table, run_local_checks
-from lakehouse.ops.doctor_hf import HfDoctorContext, run_hf_checks
+from lakehouse.ops.doctor_hf import HfDoctorContext, StagingSubject, run_hf_checks
 from lakehouse.ops.preflight import adapter_listing, preflight
 from lakehouse.ops.status import DEFAULT_RUNS, ScheduleLine, status_json, status_report, status_text
 from lakehouse.parsers.base import ProviderParser
@@ -105,6 +111,7 @@ from lakehouse.startup import start_process
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
 from lakehouse.storage.keys import CanonicalKey
+from lakehouse.storage.lease import own_holder_id
 from lakehouse.storage.roots import (
     LAKE_ROOT_ENV,
     S3_ACCESS_KEY_ID_ENV,
@@ -117,7 +124,7 @@ from lakehouse.storage.roots import (
     resolve_roots,
     write_bootstrap,
 )
-from lakehouse.wiring import build_adapters, default_parsers, doctor_context
+from lakehouse.wiring import build_adapters, default_parsers, doctor_context, local_staging_subject
 from lakehouse.wrapper.hold import hold_service, release_hold
 
 __all__ = ["Deps", "build_parser", "main"]
@@ -135,7 +142,7 @@ _HOLD_TIMEOUT_S: Final = 60.0
 _DEFAULT_PORT: Final = 7860
 # the commands that open a catalog: they stop below the open-file minimum (T12 spec D1)
 _CATALOG_COMMANDS: Final = frozenset(
-    {"init", "run", "reparse", "verify", "restore", "relocate", "sweep", "decisions", "status"}
+    {"init", "run", "reparse", "verify", "restore", "relocate", "sweep", "delegate", "decisions", "status"}
 )
 
 
@@ -156,6 +163,21 @@ def _which(name: str) -> str | None:
     return find_tool_on_path(name, os.environ, windows=sys.platform == "win32")
 
 
+def _prove(*args: Any, **options: Any) -> int:
+    """`delegate.prove.prove`, loaded at its call: a command that does not delegate loads no code of the fan-out,
+    as a run with `delegate.mode: off` loads none (`delegate.open`)."""
+    from lakehouse.delegate.prove import prove
+
+    return prove(*args, **options)
+
+
+def _purge(*args: Any, **options: Any) -> int:
+    """`delegate.purge.purge`, loaded at its call (see `_prove`)."""
+    from lakehouse.delegate.purge import purge
+
+    return purge(*args, **options)
+
+
 def _local_doctor_checks(env: Mapping[str, str]) -> list[CheckResult]:
     """`lakehouse doctor`: every local check of this machine's install, in the order of spec §10.2. The CLI is the
     entry point, so it builds the doctor run's catalog reader and closes it (v2 AGENTS.md: one catalog reader)."""
@@ -169,20 +191,28 @@ def _local_doctor_checks(env: Mapping[str, str]) -> list[CheckResult]:
 
 
 def _hf_doctor_checks(env: Mapping[str, str], hosts_file: Path | None) -> list[CheckResult]:
-    """`doctor --hf` on this workstation: the HF target of the hosts file, read with the workstation's tokens."""
+    """`doctor --hf` on this machine: the HF target of the hosts file, read with the tokens of this machine, and the
+    staging bucket of each lake that this machine knows (delegation spec D19): the lake of its local install, and the
+    lake of the HF target. A machine whose hosts file names no HF target skips the checks of the target."""
     from lakehouse.schedule.hf_jobs import HfJobsSchedule  # the jobs seam: the Hub client only when it is asked for
 
-    target = load_hosts(hosts_file, env=env).hf_target()
+    target, no_target = find_hf_target(hosts_file, env=env)
+
+    def named() -> HfTarget:
+        if target is None:  # each check of the target skips before it asks for the lake or the jobs
+            raise ConfigError(no_target)
+        return target
 
     def lake() -> Storage:
-        lake_root, restricted = f"hf://buckets/{target.lake_bucket}", f"hf://buckets/{target.restricted_bucket}"
+        chosen = named()
+        lake_root, restricted = f"hf://buckets/{chosen.lake_bucket}", f"hf://buckets/{chosen.restricted_bucket}"
         bootstrap = default_bootstrap_file(env)
         return open_storage(
             resolve_roots(cli_lake=lake_root, cli_restricted=restricted, env=env, bootstrap_file=bootstrap), env
         )
 
     def jobs() -> HfJobsSchedule:
-        return HfJobsSchedule.for_job(env, target.scheduled_job_id)
+        return HfJobsSchedule.for_job(env, named().scheduled_job_id)
 
     def main_tree() -> str | None:
         try:
@@ -190,7 +220,20 @@ def _hf_doctor_checks(env: Mapping[str, str], hosts_file: Path | None) -> list[C
         except DeployError:  # no clone here, or no main: the build comparison with main is left out
             return None
 
-    context = HfDoctorContext(env=env, target=target, api=space_api(), jobs=jobs, open_lake=lake, main_tree=main_tree)
+    local = local_staging_subject(env)
+    lakes = [] if local is None else [local]
+    if target is not None:
+        lakes.append(StagingSubject(f"the HF lake {target.lake_bucket}", lake, env))
+    context = HfDoctorContext(
+        env=env,
+        target=target,
+        api=space_api(),
+        jobs=jobs,
+        open_lake=lake,
+        main_tree=main_tree,
+        no_target=no_target,
+        staging=tuple(lakes),
+    )
     return run_hf_checks(context)
 
 
@@ -205,10 +248,13 @@ class Deps:
     init_lake: Callable[..., Storage] = init_lake
     run: Callable[..., RunResult] = run_ingestion
     reparse: Callable[..., RunResult] = reparse_matches
+    open_delegation: Callable[[Settings, Storage, Mapping[str, str]], Delegation | None] = open_delegation
     restore: Callable[..., RestoreRecord] = restore_version
     relocate: Callable[..., VersionInfo] = relocate_lake
     sweep: Callable[..., CleanupReport] = sweep_now
     sweep_preview: Callable[..., CleanupPreview] = sweep_preview
+    prove: Callable[..., int] = _prove
+    purge: Callable[..., int] = _purge
     verify: Callable[[Storage], VerifyReport] = verify_lake
     adapters: Callable[..., Mapping[str, ChannelAdapter]] = build_adapters
     parsers: Callable[[], Mapping[Provider, ProviderParser]] = default_parsers
@@ -279,10 +325,6 @@ def _require_gateway(ctx: _Context, command: str, *resolved: ResolvedRoots) -> N
 def _work_dir(run_id: str) -> Path:
     """A private work folder (mode 0700) for one run; never the current folder, which a scheduled task may not own."""
     return Path(tempfile.mkdtemp(prefix=f"lakehouse-{run_id}-"))
-
-
-def _holder(kind: str) -> str:
-    return f"{kind}@{socket.gethostname()}:{os.getpid()}"
 
 
 def _run_payload(command: str, result: RunResult) -> dict[str, Any]:
@@ -715,7 +757,7 @@ def _deploy_activate(ctx: _Context) -> int:
         release,
         rollback=ctx.args.rollback,
         storage=storage,
-        holder=f"deploy@{socket.gethostname()}:{os.getpid()}",
+        holder=own_holder_id("deploy"),
         hold=WrapperHold(hold_path(manifest), running=running, holder=f"deploy {release[:12]}"),
         manifest_file=manifest_path(ctx.env),
     )
@@ -784,13 +826,15 @@ def _run(ctx: _Context) -> int:
                 adapters=adapters,
                 parsers=ctx.deps.parsers(),
                 run_id=run_id,
-                holder_id=_holder(trigger),
+                holder_id=own_holder_id(trigger),
                 work_dir=work,
                 env=ctx.env,
                 settings=settings,
                 compute=DEFAULT_COMPUTE_STEPS,  # a CLI run executes the calc layer (spec D9); library default stays ()
                 card_rows=observed.card_rows,  # the run stores the card rows that its exporter gathers (spec B7)
                 write_failures=observed.write_failures,  # and it records a per-run object that was not written (B9)
+                # with `delegate.mode: hf` the run gives its stale tracking matches to jobs (delegation spec D2)
+                delegation=ctx.deps.open_delegation(settings, ctx.storage, ctx.env),
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)  # a scratch folder: the run has published or kept nothing in it
@@ -818,12 +862,14 @@ def _reparse(ctx: _Context) -> int:
                 parsers=ctx.deps.parsers(),
                 target=target,
                 run_id=run_id,
-                holder_id=_holder("reparse"),
+                holder_id=own_holder_id("reparse"),
                 work_dir=work,
                 env=ctx.env,
                 compute=DEFAULT_COMPUTE_STEPS,  # a CLI reparse executes the calc layer too (spec D9)
                 card_rows=observed.card_rows,
                 write_failures=observed.write_failures,
+                # so it delegates as a run does: a new parser version can make every match stale (spec D2)
+                delegation=ctx.deps.open_delegation(ctx.saved_settings(), ctx.storage, ctx.env),
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)  # a scratch folder, as for a run
@@ -1002,6 +1048,80 @@ def _sweep(ctx: _Context) -> int:
         }
     )
     return 0
+
+
+def _delegate_option(key: str) -> str:
+    """The option of `delegate prove` for one key of the `delegate` block: `max_jobs` is `--max-jobs`."""
+    return "--" + key.replace("_", "-")
+
+
+def _proof_matches(args: argparse.Namespace) -> list[int] | str:
+    """The one choice of matches of `delegate prove` (plan decision 20)."""
+    given: list[list[int] | str] = []
+    if args.match is not None:
+        given.append(cast(list[int], args.match))
+    if args.sample:
+        given.append("sample")
+    if args.all_matches:
+        given.append("all")
+    if len(given) != 1:
+        raise UsageError(
+            "delegate prove takes one choice of matches: --match <key> (repeatable), --sample (the match with the "
+            "fewest and the match with the most player rows of each provider) or --all"
+        )
+    return given[0]
+
+
+def _proof_config(args: argparse.Namespace, saved: DelegateConfig) -> DelegateConfig:
+    """The `delegate` block of one proof: the value of an option, else the saved value. The mode is `hf`, because a
+    proof always uses the jobs. Nothing is saved (spec D19)."""
+    hf: dict[str, Any] = saved.hf.model_dump()
+    for key in DelegateHfConfig.model_fields:
+        value: str | None = getattr(args, f"hf_{key}")
+        if value is not None:
+            hf[key] = value
+    if hf["namespace"] is None or hf["bucket"] is None:
+        raise UsageError(
+            "delegate prove needs the staging bucket: give --namespace and --bucket, or save delegate.hf.namespace "
+            "and delegate.hf.bucket with `lakehouse config set`"
+        )
+    min_matches: Any = saved.min_matches if args.min_matches is None else args.min_matches
+    try:
+        return DelegateConfig.model_validate({"mode": "hf", "min_matches": min_matches, "hf": hf})
+    except ValidationError as exc:
+        raise UsageError(f"delegate prove: {refused_fields(exc, 'delegate')}") from exc
+
+
+def _delegate(ctx: _Context) -> int:
+    """`delegate prove` and `delegate purge` (delegation spec D19). Each line that the command gives is one JSON
+    document, written as it comes: a proof can take hours."""
+    args = ctx.args
+
+    def out(line: str) -> None:
+        ctx.deps.stdout.write(line + "\n")
+        ctx.deps.stdout.flush()
+
+    if args.action == "purge":
+        _require_gateway(ctx, "delegate purge", ctx.resolved)
+
+        def confirm(question: str) -> str:
+            # The question goes to the error stream: each line of the output is a JSON document.
+            sys.stderr.write(question)
+            sys.stderr.flush()
+            return ctx.deps.stdin.readline().rstrip("\r\n")  # no line (a script with no input) is no answer
+
+        return ctx.deps.purge(
+            ctx.storage, ctx.saved_settings(), blocks_only=args.blocks, confirm=confirm, env=ctx.env, out=out
+        )
+    matches = _proof_matches(args)
+    _require_gateway(ctx, "delegate prove", ctx.resolved)
+    settings = ctx.saved_settings()
+    config = _proof_config(args, settings.delegate)
+    work = _work_dir("prove")
+    try:
+        return ctx.deps.prove(ctx.storage, settings, config, matches=matches, env=ctx.env, work_dir=work, out=out)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def _schedule_setup(ctx: _Context, *, need_lake: bool) -> ScheduleSetup:
@@ -1209,8 +1329,13 @@ def _config(ctx: _Context) -> int:
     args = ctx.args
     service = ctx.settings_service()
     if args.action == "prune":  # a change of the lake's config: the owner's go on each lake (spec §13.3)
-        removed = service.retired_keys()
-        version = service.prune(operator=ctx.operator)
+        block: str | None = args.block
+        if block is not None:  # a step of a rollback order: the config without one block (delegation spec D18)
+            removed = [block] if service.holds_block(block) else []
+            version = service.prune_block(block, operator=ctx.operator)
+        else:
+            removed = service.retired_keys()
+            version = service.prune(operator=ctx.operator)
         ctx.emit({"command": "config", "status": "ok", "action": "prune", "version": version, "removed": removed})
         return 0
     settings, version = service.load()
@@ -1358,6 +1483,28 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--expect", help="with --allow-large: stop before any delete on a key not in this list file")
     sweep.set_defaults(handler=_sweep)
 
+    delegate = commands.add_parser("delegate", help="prove the compute delegation on matches, or empty its bucket")
+    delegate_actions = delegate.add_subparsers(dest="action", required=True, metavar="<action>")
+    prove = delegate_actions.add_parser("prove", help="compute matches in HF jobs and compare the rows with the lake")
+    prove.add_argument("--match", type=int, action="append", metavar="<key>", help="a canonical match key (repeatable)")
+    prove.add_argument(
+        "--sample",
+        action="store_true",
+        help="the match with the fewest and the match with the most player rows of each provider",
+    )
+    prove.add_argument("--all", dest="all_matches", action="store_true", help="every match of a delegated step")
+    prove.add_argument("--min-matches", metavar="N", help="delegate.min_matches of this proof (default: saved)")
+    for key in DelegateHfConfig.model_fields:
+        prove.add_argument(
+            _delegate_option(key),
+            dest=f"hf_{key}",
+            metavar="VALUE",
+            help=f"delegate.hf.{key} of this proof (default: the saved value); nothing is saved",
+        )
+    purge = delegate_actions.add_parser("purge", help="delete the staged objects of the lake, after a typed name")
+    purge.add_argument("--blocks", action="store_true", help="delete only the blocks of the steps")
+    delegate.set_defaults(handler=_delegate)
+
     schedule = commands.add_parser("schedule", help="install, uninstall or show the native OS task")
     schedule.add_argument("action", choices=("install", "uninstall", "status"))
     schedule.add_argument("--system", action="store_true", help="a system-level task (an always-on machine)")
@@ -1371,7 +1518,12 @@ def build_parser() -> argparse.ArgumentParser:
     config = commands.add_parser("config", help="show or change the saved config")
     config_actions = config.add_subparsers(dest="action", required=True, metavar="<action>")
     config_actions.add_parser("show", help="the saved config and its version")
-    config_actions.add_parser("prune", help="save the config without its retired keys (the owner's go)")
+    config_prune = config_actions.add_parser("prune", help="save the config without its retired keys (the owner's go)")
+    config_prune.add_argument(
+        "--block",
+        choices=tuple(PRUNABLE_BLOCKS),
+        help="save the config without this block and change nothing else: a step of a rollback to an older release",
+    )
     config_set = config_actions.add_parser("set", help="change one value, or save the defaults of an install kind")
     config_set.add_argument("key", nargs="?", help="a dotted key, for example schedule.cron")
     config_set.add_argument("value", nargs="?", help="a JSON value, or plain text")

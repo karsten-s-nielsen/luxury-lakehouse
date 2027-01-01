@@ -14,9 +14,11 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from credkit import write_credentials
+from secretseal import OPT_IN_MARKERS
 
 from lakehouse.credentials import CREDENTIALS_FILE_ENV, SECRET_REGISTRY, default_credentials_path
 
@@ -155,6 +157,42 @@ def test_default_tier_with_a_secret():
     done = _inner(tmp_path, tests, _fake_home(tmp_path))
     assert done.returncode != 0
     assert "may declare no secret" in done.stdout + done.stderr
+
+
+def test_hf_launch_is_an_opt_in_tier(tmp_path: Path) -> None:
+    """Delegation plan Task 14: the live test of real HF Jobs has the marker `hf_launch` and declares the two tokens
+    of a launch. The seal knows the marker as an opt-in tier: a session with strict markers collects the test, the
+    seal accepts its declaration, and the test gets the two values and no other secret of the file. The break: a
+    test of real jobs that cannot declare its tokens, or that the seal runs with every secret of the operator."""
+    jobs, staging = "fake-jobs-token-0123456789", "fake-staging-token-0123456789"
+    tests = f"""\
+import os
+
+import pytest
+
+
+@pytest.mark.hf_launch
+@pytest.mark.secrets("LAKEHOUSE_HF_JOBS_TOKEN", "LAKEHOUSE_HF_STAGING_TOKEN")
+def test_launch_tier():
+    assert os.environ["LAKEHOUSE_HF_JOBS_TOKEN"] == "{jobs}"
+    assert os.environ["LAKEHOUSE_HF_STAGING_TOKEN"] == "{staging}"
+    assert "HF_TOKEN" not in os.environ
+"""
+    lines = f"LAKEHOUSE_HF_JOBS_TOKEN={jobs}\nLAKEHOUSE_HF_STAGING_TOKEN={staging}\nHF_TOKEN={OWNER}\n"
+    file = write_credentials(tmp_path / "operator.env", lines)
+    extra = {**_fake_home(tmp_path), CREDENTIALS_FILE_ENV: str(file)}
+    done = _inner(tmp_path, tests, extra, "--strict-markers")
+    assert done.returncode == 0 and "1 passed" in done.stdout, done.stdout + done.stderr
+
+
+def test_each_opt_in_marker_is_in_the_marker_list_of_the_project() -> None:
+    """The suite runs with strict markers: a tier of the seal that the project file does not list fails the
+    collection of each test that has it. The text of `hf` names each tier that goes with it."""
+    listed = tomllib.loads((V2 / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
+    texts = {line.partition(":")[0].partition("(")[0]: line for line in listed["markers"]}
+    assert set(texts) >= OPT_IN_MARKERS
+    assert texts["hf"].endswith("always with hf_job, hf_space or hf_launch")
+    assert "LAKEHOUSE_HF_JOBS_TOKEN" in texts["hf_launch"] and "LAKEHOUSE_HF_STAGING_TOKEN" in texts["hf_launch"]
 
 
 def test_ci_excludes_the_install_tier(tmp_path: Path) -> None:

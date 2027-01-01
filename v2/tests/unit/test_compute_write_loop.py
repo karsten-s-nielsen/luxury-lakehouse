@@ -15,9 +15,8 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
-import pyarrow as pa
 import pytest
-from driverkit import Writer, fake_catalog
+from driverkit import KEY_SCHEMA, Writer, bronze, fake_catalog
 
 from lakehouse.compute.base import (
     GroupMember,
@@ -37,18 +36,13 @@ if TYPE_CHECKING:
 _CLOCK = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _bronze(n: int) -> MatchBronze:
-    table = pa.table({"canonical_match_key": pa.array([0] * n, pa.int64())})
-    return MatchBronze(data=table, source_hash="h" * 16)
-
-
 def test_loop_tallies_writes_empties_skips_and_failures() -> None:
     writer = Writer()
     errors: list[dict[str, Any]] = []
 
     def produce(row: int, match_key: int, visit: Visit) -> MatchBronze | SkipReason:
         if match_key == 1:
-            return _bronze(2)  # writes 2 rows
+            return bronze(2)  # writes 2 rows
         if match_key == 2:
             return SkipReason.EMPTY  # counted empty, not written
         if match_key == 3:
@@ -59,7 +53,7 @@ def test_loop_tallies_writes_empties_skips_and_failures() -> None:
         fake_catalog(),
         step="demo",
         output_table="demo_table",
-        schema=pa.schema([pa.field("canonical_match_key", pa.int64())]),
+        schema=KEY_SCHEMA,
         matches=[1, 2, 3, 4],
         match_key_of=lambda r: int(r),
         produce=produce,
@@ -80,8 +74,6 @@ def test_loop_tallies_writes_empties_skips_and_failures() -> None:
 
 
 # --- perf plan Task 6: deadlines, durable progress, deferred ("not reached") matches (perf spec §7.5) ----------------
-
-_SCHEMA = pa.schema([pa.field("canonical_match_key", pa.int64())])
 
 
 def _control(*, soft_at: int | None = None, stop_after: int | None = None, written: list[int] | None = None) -> Any:
@@ -129,7 +121,7 @@ def _loop(produce: Any, control: Any, errors: list[dict[str, Any]], writer: Any,
         fake_catalog(),
         step="demo",
         output_table="demo_table",
-        schema=_SCHEMA,
+        schema=KEY_SCHEMA,
         matches=matches,
         match_key_of=lambda r: int(r),
         produce=produce,
@@ -145,7 +137,7 @@ def test_a_write_calls_on_written() -> None:
     written: list[int] = []
 
     def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
-        return _bronze(1)
+        return bronze(1)
 
     outcome = _loop(produce, _control(written=written), [], Writer(), [1, 2, 3])
     assert outcome.rows == 3
@@ -158,7 +150,7 @@ def test_past_soft_deadline_starts_no_match_and_counts_not_reached() -> None:
 
     def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
         produced.append(mk)
-        return _bronze(1)
+        return bronze(1)
 
     outcome = _loop(produce, _control(soft_at=2), errors, Writer(), [1, 2, 3, 4, 5])
     assert produced == [1, 2]  # matches 3..5 are not started once the soft deadline has passed
@@ -177,7 +169,7 @@ def test_abandoned_match_writes_nothing_and_counts_not_reached() -> None:
     def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
         if mk == 2:
             raise ComputeAbandoned("hard deadline")
-        return _bronze(1)
+        return bronze(1)
 
     outcome = _loop(produce, _control(), errors, writer, [1, 2])
     assert writer.swaps == [1]  # match 2 wrote nothing
@@ -239,13 +231,13 @@ class _SlowWriter(Writer):
 
 def test_a_written_member_has_its_write_time(caplog: pytest.LogCaptureFixture) -> None:
     def produce(row: int, mk: int, visit: Visit) -> dict[str, GroupResult]:
-        return {"a": _bronze(1), "b": SkipReason.DONE}
+        return {"a": bronze(1), "b": SkipReason.DONE}
 
     with caplog.at_level(logging.INFO, logger="lakehouse.runs.run"):
         run_per_match_group(
             fake_catalog(),
             step="a+b",
-            members=(GroupMember("a", "a_table", _SCHEMA), GroupMember("b", "b_table", _SCHEMA)),
+            members=(GroupMember("a", "a_table", KEY_SCHEMA), GroupMember("b", "b_table", KEY_SCHEMA)),
             matches=[1],
             match_key_of=lambda r: int(r),
             produce=produce,
@@ -294,7 +286,7 @@ def holder() -> Iterator[_Holder]:
 
 def test_the_match_loop_holds_ticks_and_releases(holder: _Holder) -> None:
     def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
-        return _bronze(1)
+        return bronze(1)
 
     _loop(produce, _control(), [], Writer(), [1, 2])
     assert holder.calls == ["hold", "tick", "tick", "end_hold"]  # a tick after each of the two visits
@@ -328,7 +320,7 @@ def test_a_visit_gives_its_tick_however_it_ended(holder: _Holder) -> None:
 
 def test_a_match_that_is_not_reached_gives_no_tick(holder: _Holder) -> None:
     def produce(row: int, mk: int, visit: Visit) -> MatchBronze:
-        return _bronze(1)
+        return bronze(1)
 
     outcome = _loop(produce, _control(soft_at=1), [], Writer(), [1, 2, 3])
     assert outcome.deferred_matches == 2

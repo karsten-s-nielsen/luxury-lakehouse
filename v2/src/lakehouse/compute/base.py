@@ -26,6 +26,14 @@ card; one `lakehouse.compute.match` span for each match that a step visits, with
 one count event for each item count of the visit. The events hold what the `"compute step"` and `"compute match"`
 log lines hold. A step counts its items and times its phases on the visit recorder (`compute/recorder.py`) and never
 calls the seam itself.
+
+The phase can give matches to a fan-out of jobs (delegation spec D2, D3). `run_compute` gets a `Delegation` and asks
+it for a `Fanout` before a step. The loop of the step lets the fan-out order the matches and asks it once for each
+visit, before `produce`: `Served` (the loop settles the fan-out's results as it settles the results of `produce`),
+`Compare` (`produce` computes, and the loop then tells the fan-out the local results) or `NotMine` (`produce`
+computes). This module knows the two protocols and one error kind, and nothing of a job or of a store. Each call
+into the delegation object is guarded (`_guard`): its failure is `delegate_failed`, and it fails no match and no step.
+With no `Delegation`, and for a step that has no fan-out, the phase computes as before.
 """
 
 from __future__ import annotations
@@ -34,8 +42,10 @@ import dataclasses
 import gc
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -55,7 +65,7 @@ from lakehouse.catalog.interrupted import (
 )
 from lakehouse.compute.backend import pitch_control_backend
 from lakehouse.compute.control import UNBOUNDED, ComputeAbandoned, ComputeControl
-from lakehouse.compute.recorder import Visit
+from lakehouse.compute.recorder import ItemCount, Visit
 from lakehouse.logging import get_logger
 from lakehouse.runs._common import FATAL, ErrorSink
 from lakehouse.telemetry import (
@@ -76,15 +86,24 @@ if TYPE_CHECKING:
 __all__ = [
     "COMPUTE_L1_SELECT",
     "COMPUTE_MART_SELECT",
+    "DELEGATE_FAILED_KIND",
     "MATCH_RECORD_KEYS_SQL",
     "MATCH_VISIBILITY_SQL",
+    "Compare",
     "ComputeOutcome",
     "ComputeResult",
     "ComputeStep",
     "ComputeStepGroup",
+    "Delegation",
+    "Fanout",
+    "FanoutAnswer",
     "GroupMember",
     "GroupResult",
+    "LocalFailure",
+    "LocalResult",
     "MatchBronze",
+    "NotMine",
+    "Served",
     "SkipReason",
     "run_compute",
     "run_per_match_bronze",
@@ -230,27 +249,32 @@ def _tell_match(
     *,
     rows: int = 0,
     error: BaseException | None = None,
+    waited: float | None = None,
 ) -> _Outcome:
     """Report what one card did in one visit, twice with the same values: the per-match timing line (perf spec §6:
     worst-match and steady-state calibration read it) and the result event of the visit span (telemetry spec B3). Both
     hold the card's time split for the visit: the skip check, the input build, the scorer, the write. The line is
     written while the visit span is open, so it holds the span's id. A failed card also gives the event the class
-    name of its error and marks the span failed; the message stays in `ops_errors`."""
+    name of its error and marks the span failed; the message stays in `ops_errors`.
+
+    `waited` is the time that the visit's ask of a fan-out waited for the jobs (delegation spec D3). The line holds it
+    in a field of its own, `waited_seconds`, because it is in none of the four times. A visit with no answer of a
+    fan-out has no such field, so a run that does not delegate writes the lines of before."""
     times = visit.milliseconds(card)
-    _log.info(
-        "compute match",
-        extra={
-            "step": card,
-            "match_key": match_key,
-            "seconds": round(time.perf_counter() - started, 3),
-            "rows": rows,
-            "outcome": outcome,
-            "check_ms": times["check"],
-            "build_ms": times["build"],
-            "score_ms": times["score"],
-            "write_ms": times["write"],
-        },
-    )
+    line: dict[str, Any] = {
+        "step": card,
+        "match_key": match_key,
+        "seconds": round(time.perf_counter() - started, 3),
+        "rows": rows,
+        "outcome": outcome,
+        "check_ms": times["check"],
+        "build_ms": times["build"],
+        "score_ms": times["score"],
+        "write_ms": times["write"],
+    }
+    if waited is not None:
+        line["waited_seconds"] = waited
+    _log.info("compute match", extra=line)
     result: dict[AttributeName, AttributeValue] = {
         "lakehouse.card": card,
         "lakehouse.outcome": outcome,
@@ -373,6 +397,231 @@ class GroupMember:
 GroupResult = MatchBronze | SkipReason | Exception
 
 
+# --- the seam of the compute delegation (delegation spec D2, D3) ------------------------------------------------------
+
+#: The kind of an exception that left a call into the delegation object (delegation spec D3, D10). It fails the run and
+#: it fails no match: the loop computes the match itself.
+DELEGATE_FAILED_KIND: Final = "delegate_failed"
+
+
+@dataclass(frozen=True)
+class NotMine:
+    """The fan-out has no result for the match: `produce` computes it. `waited_seconds` is the time that the ask
+    waited for the jobs."""
+
+    waited_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class Compare:
+    """`produce` computes the match, and the loop then tells the fan-out the local results (`Fanout.compared`). The
+    fan-out compares them with the results of its jobs (delegation spec D9)."""
+
+    waited_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class Served:
+    """The fan-out has a result for each card of the step: the loop settles `results` as it settles the results of
+    `produce`, and `produce` is not called. A match is served whole or not at all (delegation spec D3)."""
+
+    results: Mapping[str, MatchBronze | SkipReason]  # one for each card of the step
+    counts: Sequence[ItemCount]  # of the served cards
+    waited_seconds: float = 0.0
+
+
+#: What a fan-out answers when the loop asks it for a match.
+FanoutAnswer = NotMine | Compare | Served
+
+
+@dataclass(frozen=True)
+class LocalFailure:
+    """A card that failed in the loop, as the loop tells it to a fan-out. It holds no exception object: a traceback
+    holds the frame build of the match."""
+
+    error_type: str  # the class name of the exception
+    interrupted_open: bool
+
+
+#: What the loop tells a fan-out about one card of a compared match.
+LocalResult = MatchBronze | SkipReason | LocalFailure
+
+
+class Fanout(Protocol):
+    """The open fan-out of one step call, as the loop sees it (delegation spec D3)."""
+
+    def order(self, matches: Sequence[Any], match_key_of: Callable[[Any], int]) -> Sequence[Any]:
+        """The matches of the step in the order of the visits. It holds each match once."""
+        ...
+
+    def check_seconds(self, match_key: int) -> float:
+        """The time that the planner used for the skip check of the match. It is `check` time of the visit."""
+        ...
+
+    def ask(self, match_key: int, should_stop: Callable[[], bool]) -> FanoutAnswer:
+        """The answer for one match. The call can wait for the jobs. While it waits it asks `should_stop`, and it
+        raises `ComputeAbandoned` when the answer is true."""
+        ...
+
+    def compared(self, match_key: int, local: Mapping[str, LocalResult]) -> None:
+        """The local results of a match whose answer was `Compare`: one entry for each card that the visit settled.
+        A card of an abandoned visit has no entry."""
+        ...
+
+
+class Delegation(Protocol):
+    """What opens the fan-out of a step (delegation spec D2). `run_compute` gets one from a run that delegates."""
+
+    def open(
+        self,
+        step: ComputeStep | ComputeStepGroup,
+        cat: WorkingCatalog,
+        *,
+        run_id: str,
+        control: ComputeControl,
+        error: ErrorSink,
+        now: Callable[[], datetime],
+        record_now: Callable[[], None],
+    ) -> Fanout | None:
+        """Open the fan-out of one step call, or give None for a step that has none. `control` is the control of
+        the step's loop. An opening that raises leaves nothing open: no `close` follows it."""
+        ...
+
+    def close(self, fanout: Fanout, *, failed: bool, unasked: Sequence[int], no_ask: Sequence[int]) -> None:
+        """Close an open fan-out, once. `failed`: an exception left the step call, or a call into the fan-out failed.
+        `unasked`: the key of each match that the loop visited with no answer after such a failed call. `no_ask`: the
+        key of each match whose visit ended before its first try, while no call had failed. A key is in one of the
+        two at most."""
+        ...
+
+
+def _guard[T](
+    step: str, error: ErrorSink, name: str, action: Callable[[], T], default: T, *, in_visit: bool = False
+) -> tuple[T, bool]:
+    """One call into the delegation object (delegation spec D3): its value, and whether the call failed.
+
+    A type of `FATAL` leaves the call. A `ComputeAbandoned` leaves a call that a try of a visit makes (`in_visit`),
+    and that try abandons the visit, as it does for `produce`. From another call it only ends the call, with
+    `default` and no record: no visit is open there, and the control of the loop decides which match is reached.
+    Every other exception is a failure of the delegation code. It is recorded as `DELEGATE_FAILED_KIND`, and the call
+    gives `default`. So it never reaches the handler that fails a match or a step."""
+    try:
+        return action(), False
+    except FATAL:
+        raise
+    except ComputeAbandoned:
+        if in_visit:
+            raise
+        return default, False
+    except Exception as exc:  # noqa: BLE001 - a failure of the delegation code fails no match: the loop computes it
+        error(
+            kind=DELEGATE_FAILED_KIND,
+            message=f"{step}: {name}: {type(exc).__name__}: {exc}",
+            severity="error",
+            native=None,
+        )
+        _log.warning("delegation call failed", extra={"step": step, "call": name, "kind": type(exc).__name__})
+        return default, True
+
+
+@dataclass
+class _OpenFanout:
+    """The open fan-out of one step call, and what the loop keeps for its close (delegation spec D3, D17)."""
+
+    fanout: Fanout
+    step: str
+    error: ErrorSink
+    ended: bool = False  # a call failed: the loop makes no other call, and `produce` computes each match
+    unasked: list[int] = field(default_factory=list[int])  # visited with no answer, after `ended` was set
+    no_ask: list[int] = field(default_factory=list[int])  # the visit ended before its first try, `ended` not set
+
+    def call[T](self, name: str, action: Callable[[], T], default: T, *, in_visit: bool = False) -> T:
+        """One guarded call into the fan-out. A call that fails ends the fan-out for the rest of the step."""
+        value, failed = _guard(self.step, self.error, name, action, default, in_visit=in_visit)
+        self.ended = self.ended or failed
+        return value
+
+
+#: The open fan-out of the step call that runs in this context, or None. `run_compute` sets it for the time of one
+#: step call, and the loop of that step reads it: a step calls the loop itself, and it has no parameter for a fan-out.
+_FANOUT: ContextVar[_OpenFanout | None] = ContextVar("lakehouse_compute_fanout", default=None)
+
+
+def _no_record() -> None:
+    """The `record_now` of a run that gave none."""
+
+
+@contextmanager
+def _fanout_of(
+    delegation: Delegation | None,
+    step: ComputeStep | ComputeStepGroup,
+    cat: WorkingCatalog,
+    *,
+    name: str,
+    run_id: str,
+    control: ComputeControl,
+    error: ErrorSink,
+    now: Callable[[], datetime],
+    record_now: Callable[[], None],
+) -> Generator[None, None, None]:
+    """Open the fan-out of one step call, hold it in `_FANOUT` for the time of the block, and close it.
+
+    With no delegation object, with a step that has no fan-out, and after an opening that failed, the block runs with
+    no fan-out and no `close` follows. `close` gets `failed` true when an exception left the block, and when a call
+    into the fan-out failed."""
+    if delegation is None:
+        yield
+        return
+    fanout, _ = _guard(
+        name,
+        error,
+        "open",
+        lambda: delegation.open(step, cat, run_id=run_id, control=control, error=error, now=now, record_now=record_now),
+        None,
+    )
+    if fanout is None:
+        yield
+        return
+    held = _OpenFanout(fanout, name, error)
+    token = _FANOUT.set(held)
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        _FANOUT.reset(token)
+        held.call(
+            "close",
+            lambda: delegation.close(
+                fanout, failed=failed or held.ended, unasked=tuple(held.unasked), no_ask=tuple(held.no_ask)
+            ),
+            None,
+        )
+
+
+def _ordered(held: _OpenFanout, matches: Sequence[Any], match_key_of: Callable[[Any], int]) -> Sequence[Any]:
+    """The matches of a step in the order of its fan-out. An order that does not hold each match once is a failure of
+    the delegation code: the loop then keeps the order of the step, so no match is lost and none is visited twice."""
+
+    def order() -> Sequence[Any]:
+        ordered = held.fanout.order(matches, match_key_of)
+        if sorted(map(match_key_of, ordered)) != sorted(map(match_key_of, matches)):
+            raise ValueError("the order does not hold each match of the step once")
+        return ordered
+
+    return held.call("order", order, matches)
+
+
+@dataclass
+class _Asked:
+    """What one visit keeps of its fan-out (delegation spec D3)."""
+
+    tried: bool = False  # the first try has made its calls
+    check_seconds: float = 0.0  # the planner's time for the skip check of the match
+    answer: FanoutAnswer | None = None  # None: the visit has no answer
+    local: dict[str, LocalResult] = field(default_factory=dict[str, LocalResult])  # of a `Compare` visit
+
+
 #: The message of the log line of an interrupted open. It is a fixed text: the Logs table of the Runs page shows the
 #: message of each line, and DuckDB's text holds a file path that starts with the match key. The text is in a field.
 _INTERRUPTED_LINE: Final = "a file open was interrupted by the operating system"
@@ -407,11 +656,14 @@ class _GroupVisits:
     sleep: Callable[[float], None]
     tally: dict[str, dict[str, int]]
     warned: dict[tuple[str, str], int]
+    held: _OpenFanout | None = None  # the open fan-out of the step call, if it has one
+    asked: _Asked = field(default_factory=_Asked)  # of the visit that runs
 
     def visit(self, row: Any, match_key: int) -> int:
         """Visit one match in its `lakehouse.compute.match` span. It returns the number of members whose rows were
         written, for the checkpoints that the caller asks after the span has ended."""
         started = time.perf_counter()
+        self.asked = _Asked()
         visibility, lookup_error = self._visibility(match_key)  # one lookup for the span and for every write
         attributes: dict[AttributeName, AttributeValue] = {
             "lakehouse.step": self.step,
@@ -421,12 +673,110 @@ class _GroupVisits:
         with unit_span("lakehouse.compute.match", attributes) as span:
             if lookup_error is not None:
                 self._fail(span, self.members, match_key, started, self._recorder(), lookup_error)
+                if self.held is not None:
+                    # The visit ends before its first try, so the loop makes no call into the fan-out for it.
+                    (self.held.unasked if self.held.ended else self.held.no_ask).append(match_key)
                 return 0
             written, tries, interrupted = self._tries(span, row, match_key, started, visibility)
             if interrupted is not None:
                 name = f"{self.step}: match_key={match_key}"
                 _tell_interrupted(self.error, name, tries, interrupted, step=self.step, match_key=match_key)
+            self._end_asked(match_key)
             return written
+
+    def _ask(self, match_key: int, visit: Visit) -> Served | None:
+        """The fan-out's part of one try (delegation spec D3). It returns a served answer, which the try settles in
+        the place of a `produce` call, else None.
+
+        The first try of a visit gets the planner's time for the skip check of the match and asks the fan-out once,
+        before `produce`. Each try adds that time to the `check` phase of its own recorder, divided between the cards:
+        a card is settled in one try and its times come from that try, so each card gets its share once. The item
+        counts of a served answer go to the recorder of the try. After a call into the fan-out failed, the loop
+        makes no other call, and the visit has no answer."""
+        held, asked = self.held, self.asked
+        if held is None:
+            return None
+        cards = [member.step for member in self.members]
+        if asked.tried:
+            visit.add("check", asked.check_seconds, *cards)
+            return None
+        asked.tried = True
+        if held.ended:
+            return None
+        fanout = held.fanout
+        asked.check_seconds = held.call(
+            "check_seconds", lambda: float(fanout.check_seconds(match_key)), 0.0, in_visit=True
+        )
+        visit.add("check", asked.check_seconds, *cards)
+        if held.ended:
+            return None
+        asked.answer = held.call("ask", lambda: self._answer(fanout, match_key), None, in_visit=True)
+        if not isinstance(asked.answer, Served):
+            return None
+        for count in asked.answer.counts:
+            visit.count(count.card, count.kind, count.reason, count.items)
+        return asked.answer
+
+    def _answer(self, fanout: Fanout, match_key: int) -> FanoutAnswer:
+        """Ask the fan-out for one match. The ask gets the stop question of the loop's control, for its wait.
+
+        A served answer is checked before the loop settles it: it holds one result for each card of the step, and
+        counts of those cards only (a match is served whole or not at all, delegation spec D3). A wrong answer raises
+        here, inside the guard of the call, so the loop computes the match."""
+        answer = fanout.ask(match_key, self.control.should_stop)
+        if isinstance(answer, Served):
+            cards = {member.step for member in self.members}
+            counted = {count.card for count in answer.counts}
+            if set(answer.results) != cards or not counted <= cards:
+                raise ValueError(
+                    f"a served answer has results of {sorted(answer.results)} and counts of {sorted(counted)}; "
+                    f"the cards of the step are {sorted(cards)}"
+                )
+        return answer
+
+    def _keep(self, card: str, result: GroupResult | BaseException) -> None:
+        """Keep what the loop settled for one card of a `Compare` visit, for `Fanout.compared`. An exception is kept
+        as its class name at once, so nothing holds its traceback with the frame build of the match."""
+        if isinstance(self.asked.answer, Compare):
+            self.asked.local[card] = (
+                LocalFailure(type(result).__name__, is_interrupted_open(result))
+                if isinstance(result, BaseException)
+                else result
+            )
+
+    def _end_asked(self, match_key: int) -> None:
+        """The fan-out's part of the end of a visit that reached its first try.
+
+        A `Compare` visit tells the fan-out the local results once, after its last try: the rows are written then, so
+        no wait of the fan-out can lose them. A visit that settled no card tells nothing. A visit with no answer after
+        a call into the fan-out failed is kept for the close."""
+        held, asked = self.held, self.asked
+        if held is None:
+            return
+        if asked.answer is None:
+            if held.ended:
+                held.unasked.append(match_key)
+            return
+        if isinstance(asked.answer, Compare) and asked.local and not held.ended:
+            fanout, local = held.fanout, dict(asked.local)
+            held.call("compared", lambda: fanout.compared(match_key, local), None)
+
+    def _tell(
+        self,
+        span: Step,
+        card: str,
+        match_key: int,
+        started: float,
+        visit: Visit,
+        outcome: _Outcome,
+        *,
+        rows: int = 0,
+        error: BaseException | None = None,
+    ) -> None:
+        """`_tell_match` for one card of the visit that runs, with the wait of the visit's ask."""
+        answer = self.asked.answer
+        waited = answer.waited_seconds if answer is not None else None
+        _tell_match(span, card, match_key, started, visit, outcome, rows=rows, error=error, waited=waited)
 
     def _recorder(self) -> Visit:
         """The recorder of one try: the time split and the item counts of that try (telemetry spec B5)."""
@@ -503,10 +853,18 @@ class _GroupVisits:
 
         Each try has its own recorder, and a member's phase times and item counts come from the try that settled it.
         A member that an earlier try settled is not in `pending`: when the repeated `produce` scores it again (it
-        failed or was empty, so no written result is current), that result is ignored."""
+        failed or was empty, so no written result is current), that result is ignored.
+
+        With an open fan-out the first try asks it before `produce` (`_ask`). A served answer takes the place of the
+        `produce` call, and this try settles every member: a bronze write is not repeated, so a served visit has no
+        other try. The calls into the fan-out are inside the failure handling of the try, so a `ComputeAbandoned` of
+        an ask abandons the visit; a failure of the delegation code does not come here (`_guard`)."""
         visit = self._recorder()
         try:
-            results = self.produce(row, match_key, visit)
+            served = self._ask(match_key, visit)
+            results: Mapping[str, GroupResult] = (
+                served.results if served is not None else self.produce(row, match_key, visit)
+            )
         except FATAL:
             raise
         except ComputeAbandoned:
@@ -522,9 +880,10 @@ class _GroupVisits:
         settled: list[str] = []
         written = 0
         text: str | None = None
+        final = last or served is not None
         for member in pending:
             result = results[member.step]
-            if not last and isinstance(result, Exception) and is_interrupted_open(result):
+            if not final and isinstance(result, Exception) and is_interrupted_open(result):
                 text = text if text is not None else str(result)
                 again.append(member)
                 continue
@@ -545,19 +904,20 @@ class _GroupVisits:
     ) -> int:
         """Record what one member did in a try, and write its rows. It returns 1 when the rows were written, else 0.
         A bronze write is not repeated: a write that fails is this member's failure."""
+        self._keep(member.step, result)
         counts = self.tally[member.step]
         counts["matches"] += 1
         if result is SkipReason.DONE:
-            _tell_match(span, member.step, match_key, started, visit, "done")
+            self._tell(span, member.step, match_key, started, visit, "done")
             return 0
         if result is SkipReason.EMPTY:
             counts["empty"] += 1
-            _tell_match(span, member.step, match_key, started, visit, "empty")
+            self._tell(span, member.step, match_key, started, visit, "empty")
             return 0
         if isinstance(result, Exception):
             counts["failed"] += 1
             _failed(self.error, member.step, match_key, result)
-            _tell_match(span, member.step, match_key, started, visit, "failed", error=result)
+            self._tell(span, member.step, match_key, started, visit, "failed", error=result)
             return 0
         try:
             with visit.phase("write", member.step):
@@ -579,10 +939,10 @@ class _GroupVisits:
         except Exception as exc:  # noqa: BLE001 - this member's write failed; the others stand (§12.3)
             counts["failed"] += 1
             _failed(self.error, member.step, match_key, exc)
-            _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
+            self._tell(span, member.step, match_key, started, visit, "failed", error=exc)
             return 0
         counts["rows"] += result.data.num_rows
-        _tell_match(span, member.step, match_key, started, visit, "written", rows=result.data.num_rows)
+        self._tell(span, member.step, match_key, started, visit, "written", rows=result.data.num_rows)
         return 1
 
     def _fail(
@@ -596,10 +956,11 @@ class _GroupVisits:
     ) -> None:
         """The match failed for each of `members`: a failure before any scorer (the shared frame build, the lookup)."""
         for member in members:
+            self._keep(member.step, exc)
             self.tally[member.step]["matches"] += 1
             self.tally[member.step]["failed"] += 1
             _failed(self.error, member.step, match_key, exc)
-            _tell_match(span, member.step, match_key, started, visit, "failed", error=exc)
+            self._tell(span, member.step, match_key, started, visit, "failed", error=exc)
 
     def _abandon(
         self, span: Step, members: Sequence[GroupMember], match_key: int, started: float, visit: Visit
@@ -608,7 +969,7 @@ class _GroupVisits:
         the try are not told: the counts of a part of a match would read as a whole match."""
         for member in members:
             self.tally[member.step]["deferred"] += 1
-            _tell_match(span, member.step, match_key, started, visit, "abandoned")
+            self._tell(span, member.step, match_key, started, visit, "abandoned")
 
 
 def run_per_match_group(
@@ -651,7 +1012,14 @@ def run_per_match_group(
 
     The loop holds the lines of the run's log object and ticks after each visit; the hold ends with the loop, also
     when the loop raises (telemetry spec B8). So the number of writes of that object depends on the loop's duration,
-    not on the number of matches."""
+    not on the number of matches.
+
+    When `run_compute` opened a fan-out for the step call (delegation spec D3), the loop visits the matches in the
+    order of the fan-out and asks it once for each visit, before `produce` (`_GroupVisits._ask`). A served match is
+    settled as a produced one is: the write, the tally, the result event, the count events and the checkpoint. With no
+    open fan-out the loop makes no such call."""
+    held = _FANOUT.get()
+    matches = matches if held is None else _ordered(held, matches, match_key_of)
     tally = {m.step: {"matches": 0, "rows": 0, "empty": 0, "failed": 0, "deferred": 0} for m in members}
     visits = _GroupVisits(
         cat=cat,
@@ -666,6 +1034,7 @@ def run_per_match_group(
         sleep=sleep,
         tally=tally,
         warned={},
+        held=held,
     )
     with held_log_lines():
         for index, row in enumerate(_then_tick(matches)):
@@ -834,6 +1203,8 @@ def run_compute(
     error: ErrorSink,
     control_for: Callable[[int], ComputeControl] = lambda _layer: UNBOUNDED,
     sleep: Callable[[float], None] = time.sleep,
+    delegation: Delegation | None = None,
+    record_now: Callable[[], None] | None = None,
 ) -> ComputeResult:
     """Run the steps whose `step.layer == layer`; a step that raises is recorded via `error` (and the run fails) and
     the rest of the layer still run (spec D9 layered seam). A step group reports one outcome per member name, and a
@@ -845,7 +1216,12 @@ def run_compute(
     Each step or group is one `lakehouse.compute.step` span with the step name, the layer, the backend and the
     library versions (telemetry spec B2), and one summary event for each card. A step that raises as a whole still
     gives each of its cards a summary, with zero counts, and its span ends failed: the card then shows a failed run,
-    not no run."""
+    not no run.
+
+    `delegation` opens the fan-out of a step (delegation spec D2): inside the step span, after the digests, with the
+    control that the step's loop gets. The open fan-out is in `_FANOUT` for the time of the step call and is closed
+    after it, also when the step raises. A step whose digest cannot be made opens none. `record_now` goes to the
+    opening, which stores the run's records with it; with none, the opening gets a function that does nothing."""
     # at call time: `input_key` imports this module for the two control reads
     from lakehouse.compute import input_key as ik
 
@@ -867,9 +1243,21 @@ def run_compute(
                 # Inside the step's failure handling: a digest that cannot be made is a failed step, as every other
                 # failure of a step is. The step then does not run: it has no skip key without its digest.
                 digests.update({name: ik.code_digest(step.code_modules[name]) for name in names})
-                produced = _call_step(
-                    step, cat, run_id=run_id, caps=caps, now=now, error=error, control=control_for(layer), sleep=sleep
-                )
+                control = control_for(layer)  # one control for the opening and for the loop of the step
+                with _fanout_of(
+                    delegation,
+                    step,
+                    cat,
+                    name="+".join(names),
+                    run_id=run_id,
+                    control=control,
+                    error=error,
+                    now=now,
+                    record_now=record_now if record_now is not None else _no_record,
+                ):
+                    produced = _call_step(
+                        step, cat, run_id=run_id, caps=caps, now=now, error=error, control=control, sleep=sleep
+                    )
             except FATAL:
                 raise
             except Exception as exc:  # noqa: BLE001 - a failing step is recorded (ops_errors) and the run goes on (§12.3)

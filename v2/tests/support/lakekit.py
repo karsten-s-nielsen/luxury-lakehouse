@@ -8,7 +8,7 @@ stub lease's `started_storage_time`, which is what the sweep's age fence compare
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -42,6 +42,7 @@ from lakehouse.storage.base import Storage
 from lakehouse.storage.keys import Root, RootMap, StorageRootInfo
 from lakehouse.storage.ledger import LedgerEntry, LedgerHead
 from lakehouse.storage.local import LocalStorage
+from lakehouse.storage.roots import ResolvedRoots
 
 PLAYERS: BronzeTable = bronze_table("skillcorner_tracking_players")
 T0 = datetime.now(UTC).replace(microsecond=0) - timedelta(days=40)
@@ -93,11 +94,61 @@ class Clock:
         return self.now
 
 
+class SecondsClock:
+    """A clock of seconds that a test moves: the stand-in of `time.monotonic`."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def lake_roots(base: Path) -> RootMap:
     return RootMap(
         lake=StorageRootInfo(local_path=base / "lake", hf_bucket=None, s3_bucket_path=None),
         restricted=StorageRootInfo(local_path=base / "lake-restricted", hf_bucket=None, s3_bucket_path=None),
     )
+
+
+def local_storage(base: Path) -> LocalStorage:
+    """The storage of a local lake below `base`. Its two folders are made when they are absent."""
+    roots = lake_roots(base)
+    for root in (roots.lake, roots.restricted):
+        assert root.local_path is not None
+        root.local_path.mkdir(parents=True, exist_ok=True)
+    return LocalStorage(roots)
+
+
+def opening(storage: Storage) -> Callable[[ResolvedRoots, Mapping[str, str]], Storage]:
+    """`open_storage` in a test: this storage, whatever the roots."""
+
+    def open_storage(resolved: ResolvedRoots, env: Mapping[str, str]) -> Storage:
+        return storage
+
+    return open_storage
+
+
+class CountingConnection:
+    """A connection stand-in that passes each call on, and keeps each statement that it executes. `fail` gives the
+    error that a statement with its parameters raises, or None."""
+
+    def __init__(
+        self, conn: duckdb.DuckDBPyConnection, fail: Callable[[str, Any], Exception | None] | None = None
+    ) -> None:
+        self._conn = conn
+        self._fail = fail
+        self.executed: list[str] = []
+
+    def execute(self, sql: str, params: Any = None) -> duckdb.DuckDBPyConnection:
+        self.executed.append(sql)
+        error = None if self._fail is None else self._fail(sql, params)
+        if error is not None:
+            raise error
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
 
 
 def players(match_key: int, frames: int, offset: int) -> pa.Table:
@@ -154,15 +205,20 @@ class LakeKit:
             self._to_close.pop().close()
 
     @contextmanager
-    def working(self, run_id: str) -> Generator[WorkingCatalog, None, None]:
-        """A working catalog with the card tables, as a run has them before its first dbt build: two gold views read
-        them. It closes at the end of the block."""
+    def opened(self, run_id: str) -> Generator[WorkingCatalog, None, None]:
+        """A working catalog of the lake as it is. It closes at the end of the block."""
         cat = self.catalog(run_id=run_id)
         try:
-            create_card_tables(cat.conn)
             yield cat
         finally:
             cat.close()
+
+    @contextmanager
+    def working(self, run_id: str) -> Generator[WorkingCatalog, None, None]:
+        """`opened`, with the card tables as a run has them before its first dbt build: two gold views read them."""
+        with self.opened(run_id) as cat:
+            create_card_tables(cat.conn)
+            yield cat
 
     def recorded(self, kind: str) -> list[tuple[str, str]]:
         """The severity and the message of each error and warning of `kind` that the runs recorded, in their order.
