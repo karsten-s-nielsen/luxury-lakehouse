@@ -79,6 +79,16 @@ class Visit:
                         for warning in raised:
                             self.count(card, "warning", warning.category.__name__, 1)
 
+    def add(self, name: PhaseName, seconds: float, *cards: str) -> None:
+        """Add `seconds` to the phase `name`, for a time that the caller measured outside a `phase` block. The time
+        is split equally among the cards, as `phase` splits the time of a block."""
+        for card in cards:
+            self._check(card)
+        if cards:
+            share = seconds / len(cards)
+            for card in cards:
+                self._seconds[(card, name)] = self._seconds.get((card, name), 0.0) + share
+
     def count(self, card: str, kind: ItemKind, reason: str, items: int) -> None:
         """Add `items` to the card's count of this kind and reason."""
         self._check(card)
@@ -108,6 +118,9 @@ class _NoVisit(Visit):
     @contextmanager
     def phase(self, name: PhaseName, *cards: str) -> Generator[None, None, None]:
         yield
+
+    def add(self, name: PhaseName, seconds: float, *cards: str) -> None:
+        return None
 
     def count(self, card: str, kind: ItemKind, reason: str, items: int) -> None:
         return None

@@ -11,7 +11,7 @@ from typing import Final
 import pytest
 
 import lakehouse
-from lakehouse.formats import duration_text, usd_text, utc_text
+from lakehouse.formats import duration_text, spend_text, usd_text, utc_text
 from lakehouse.observability import LogRecord
 from lakehouse.ui.pages._logs_data import log_table_cols
 
@@ -177,6 +177,14 @@ def test_no_module_makes_a_format_by_hand() -> None:
     # an exemption for a form that is gone would hide the next form in that file
     for name, marker in _EXEMPT:
         assert marker in (_SRC / name).read_text(encoding="utf-8"), (name, marker)
+
+
+def test_spend_text() -> None:
+    """The spend of the HF Jobs on each page and in `status`. A job with no recorded end counts with its `timeout`, so
+    its spend is a limit and not a fact. The break: a page that shows a limit as the cost."""
+    assert spend_text(0.11, final=True) == usd_text(0.11)
+    assert spend_text(0.11, final=False) == f"at most {usd_text(0.11)}"
+    assert spend_text(0.11, final=None) == f"at most {usd_text(0.11)}"  # not known to be final
 
 
 def test_the_time_of_a_log_line_is_the_text_of_the_log_object() -> None:

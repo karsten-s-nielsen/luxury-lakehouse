@@ -8,15 +8,14 @@ doctor.
 
 from __future__ import annotations
 
-import hashlib
 import sys
-from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from clikit import Cli
 from credkit import write_credentials
-from lakekit import LakeKit
+from diskkit import file_hashes
+from lakekit import LakeKit, opening
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 
 from lakehouse.catalog.publish import CurrentPointer, read_current
@@ -27,9 +26,9 @@ from lakehouse.ops.preflight import PREFLIGHT_STEPS, preflight
 from lakehouse.runs.run import run_ingestion
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV
-from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV, ResolvedRoots
+from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
 
-_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
 
 
 def _lake(kit: LakeKit) -> dict[str, str]:
@@ -54,36 +53,18 @@ def _lake(kit: LakeKit) -> dict[str, str]:
     return {LAKE_ROOT_ENV: str(lake), RESTRICTED_ROOT_ENV: str(restricted), CREDENTIALS_FILE_ENV: str(credentials)}
 
 
-def _opening(storage: Storage) -> Callable[[ResolvedRoots, Mapping[str, str]], Storage]:
-    """`open_storage` in a test: the kit's storage, whatever the roots."""
-
-    def open_storage(resolved: ResolvedRoots, env: Mapping[str, str]) -> Storage:
-        return storage
-
-    return open_storage
-
-
 def _never(storage: Storage, settings: Settings, module: ModuleConfig) -> int:
     raise AssertionError(f"no pining module is active, yet {module.module_id} was listed")
-
-
-def _files(*folders: Path) -> dict[str, str]:
-    return {
-        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-        for folder in folders
-        for path in sorted(folder.rglob("*"))
-        if path.is_file()
-    }
 
 
 def test_preflight_takes_no_lease_and_writes_nothing(kit: LakeKit) -> None:
     env = _lake(kit)
     lake, restricted = Path(env[LAKE_ROOT_ENV]), Path(env[RESTRICTED_ROOT_ENV])
-    before = _files(lake, restricted)
-    report = preflight(env, list_pining=_never, open_storage=_opening(kit.storage))
+    before = file_hashes(lake, restricted)
+    report = preflight(env, list_pining=_never, open_storage=opening(kit.storage))
     assert report.ok, report.steps
     assert tuple(step.name for step in report.steps) == PREFLIGHT_STEPS
-    assert _files(lake, restricted) == before  # no lease generation, no skip record, no write at all
+    assert file_hashes(lake, restricted) == before  # no lease generation, no skip record, no write at all
 
 
 def test_preflight_names_a_missing_key(kit: LakeKit) -> None:
@@ -92,7 +73,7 @@ def test_preflight_names_a_missing_key(kit: LakeKit) -> None:
     def encrypted(storage: Storage) -> CurrentPointer:
         return read_current(storage).model_copy(update={"encrypted": True})
 
-    report = preflight(env, list_pining=_never, open_storage=_opening(kit.storage), read_current=encrypted)
+    report = preflight(env, list_pining=_never, open_storage=opening(kit.storage), read_current=encrypted)
     failed = [step for step in report.steps if not step.ok]
     assert not report.ok and [step.name for step in failed] == ["encryption"]
     assert "LAKEHOUSE_ENCRYPTION_KEY" in failed[0].detail
@@ -107,14 +88,14 @@ def test_preflight_reaches_the_listing_of_each_active_pining_module(kit: LakeKit
         listed.append(module.module_id)
         return 4
 
-    report = preflight(env, list_pining=listing, open_storage=_opening(kit.storage))
+    report = preflight(env, list_pining=listing, open_storage=opening(kit.storage))
     assert report.ok and listed == ["idsse_pining"]
     assert report.steps[-1].detail == "idsse_pining: 4 tournaments (the public token)"
 
 
 def test_run_preflight_prints_each_step_and_exits_0(kit: LakeKit) -> None:
     env = _lake(kit)
-    code, lines = Cli(env, open_storage=_opening(kit.storage))("run", "--preflight")
+    code, lines = Cli(env, open_storage=opening(kit.storage))("run", "--preflight")
     assert code == 0
     assert [line["preflight"] for line in lines[:-1]] == list(PREFLIGHT_STEPS)
     assert lines[-1] == {"command": "run", "status": "ok", "preflight": True}
@@ -122,7 +103,7 @@ def test_run_preflight_prints_each_step_and_exits_0(kit: LakeKit) -> None:
 
 def test_run_preflight_exits_1_and_names_the_failed_step(kit: LakeKit) -> None:
     env = {**_lake(kit), ENCRYPTION_KEY_ENV: _KEY}  # a key for an unencrypted lake: the fail-closed check
-    code, lines = Cli(env, open_storage=_opening(kit.storage))("run", "--preflight")
+    code, lines = Cli(env, open_storage=opening(kit.storage))("run", "--preflight")
     assert code == 1 and lines[-1]["status"] == "failed"
     assert lines[-1]["message"].startswith("encryption: ") and ENCRYPTION_KEY_ENV in lines[-1]["message"]
 

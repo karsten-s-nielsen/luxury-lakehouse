@@ -1,10 +1,16 @@
 """`lakehouse doctor --hf`: the HF install, read-only from a workstation (local-install spec §10.3).
 
-Six checks, each with the token it uses, from the workstation's credentials file: `LAKEHOUSE_HF_DEPLOY_TOKEN` for the
-Space repos (through the deploy module, its only reader), `LAKEHOUSE_HF_JOBS_TOKEN` through the jobs seam for the
-scheduled job, and `HF_TOKEN` for the lake. A check whose token is missing is `skip` and names the token. The checks
-write nothing, and every text passes the masker. The Space contract's names are kept here and in the Space README;
-a test keeps the two equal.
+Six checks of the HF target, each with the token it uses, from the workstation's credentials file:
+`LAKEHOUSE_HF_DEPLOY_TOKEN` for the Space repos (through the deploy module, its only reader),
+`LAKEHOUSE_HF_JOBS_TOKEN` through the jobs seam for the scheduled job, and `HF_TOKEN` for the lake. A check whose
+token is missing is `skip` and names the token. These checks write nothing, and every text passes the masker. The
+Space contract's names are kept here and in the Space README; a test keeps the two equal. A machine whose hosts file
+names no `[hf]` target has no HF install to check: the six checks are `skip` and say so.
+
+The seventh check, `hf.staging` (delegation spec D19), is of the compute delegation and not of the HF target. It
+reads each lake that this machine knows (`StagingSubject`): the lake of the local install, and the lake of the HF
+target. For a lake with `delegate.mode: hf` it proves the staging bucket with the two tokens of that lake
+(`delegate.health`). It writes one probe object into the bucket and deletes it.
 """
 
 from __future__ import annotations
@@ -16,7 +22,11 @@ from typing import Any, Final, NamedTuple, Protocol
 from huggingface_hub.errors import HfHubHTTPError
 
 from lakehouse.catalog.publish import read_current
+from lakehouse.config.model import DelegateHfConfig
 from lakehouse.config.store import ConfigStore
+from lakehouse.delegate.health import Bucket, bucket_findings
+from lakehouse.delegate.identity import read_lake_id
+from lakehouse.delegate.ports import Executor, StagingStore
 from lakehouse.deploy.hf import SpaceApi, deploy_token, deploy_token_set, space_stamp
 from lakehouse.deploy.hosts import HfTarget
 from lakehouse.errors import LakehouseError
@@ -28,7 +38,16 @@ from lakehouse.schedule.hf_jobs import SCHEDULED_JOB_ID_ENV, jobs_token_set
 from lakehouse.storage.base import Storage
 from lakehouse.storage.roots import HF_TOKEN_ENV
 
-__all__ = ["HF_CHECK_IDS", "SPACE_SECRETS", "SPACE_VARIABLES", "HfDoctorContext", "JobsView", "run_hf_checks"]
+__all__ = [
+    "HF_CHECKS",
+    "HF_CHECK_IDS",
+    "SPACE_SECRETS",
+    "SPACE_VARIABLES",
+    "HfDoctorContext",
+    "JobsView",
+    "StagingSubject",
+    "run_hf_checks",
+]
 
 #: The Space variables of the contract (deploy/space/README.md); HF sets the OAuth ones itself.
 SPACE_VARIABLES: Final = ("LAKEHOUSE_LAKE_ROOT", "LAKEHOUSE_RESTRICTED_ROOT", "OPS_ALLOWED_USERS", SCHEDULED_JOB_ID_ENV)
@@ -37,6 +56,7 @@ SPACE_SECRETS: Final = ("HF_TOKEN", "LAKEHOUSE_HF_JOBS_TOKEN", "LAKEHOUSE_SESSIO
 _DEPLOY_TOKEN: Final = "LAKEHOUSE_HF_DEPLOY_TOKEN"  # noqa: S105 - the name in a skip reason; deploy.hf reads it
 _JOBS_TOKEN: Final = "LAKEHOUSE_HF_JOBS_TOKEN"  # noqa: S105 - the name in a skip reason; the jobs seam reads it
 _JOB_DONE: Final = frozenset({"COMPLETED", "RUNNING", "SCHEDULED"})
+_STAGING_FIX: Final = "fix what it names, then lakehouse doctor --hf"
 
 
 class JobsView(Protocol):
@@ -46,13 +66,38 @@ class JobsView(Protocol):
 
 
 @dataclass(frozen=True)
+class StagingSubject:
+    """One lake that this machine knows, for the check `hf.staging`."""
+
+    name: str  # the lake in the texts of the check
+    open_lake: Callable[[], Storage]
+    env: Mapping[str, str]  # the environment that a run of this lake reads its two tokens from
+
+
+def _open_ports(config: DelegateHfConfig, env: Mapping[str, str]) -> tuple[Executor, StagingStore]:
+    from lakehouse.delegate.hf import open_ports  # at call time, as `delegate.open`: no check before needs the ports
+
+    return open_ports(config, env)
+
+
+def _code_id() -> str:
+    from lakehouse.delegate.archive import code_archive  # at call time: it packs the code of this process
+
+    return code_archive()[1]
+
+
+@dataclass(frozen=True)
 class HfDoctorContext:
     env: Mapping[str, str]  # the workstation's environment, with its credentials file loaded
-    target: HfTarget
+    target: HfTarget | None  # None: the hosts file names no HF install (`no_target` says why)
     api: SpaceApi
     jobs: Callable[[], JobsView]
     open_lake: Callable[[], Storage]
     main_tree: Callable[[], str | None]  # the workstation's `main:v2` tree
+    no_target: str = ""  # why `target` is None: the skip reason of each check of the target
+    staging: tuple[StagingSubject, ...] = ()  # each lake that this machine knows
+    open_ports: Callable[[DelegateHfConfig, Mapping[str, str]], tuple[Executor, StagingStore]] = _open_ports
+    code_id: Callable[[], str] = _code_id  # of the code of this release
 
 
 class _Skip(Exception):  # noqa: N818 - a check's outcome, not an error
@@ -67,10 +112,17 @@ def _token(present: bool, name: str) -> None:
         raise _Skip(f"{name} is not set: add it to the workstation's credentials file (deploy.md: HF credentials)")
 
 
+def _target(ctx: HfDoctorContext) -> HfTarget:
+    """The HF install that the hosts file names. A machine with none skips each check of it."""
+    if ctx.target is None:
+        raise _Skip(ctx.no_target or "the hosts file names no HF install")
+    return ctx.target
+
+
 def _space(ctx: HfDoctorContext) -> Finding:
+    target = _target(ctx)
     _token(deploy_token_set(ctx.env), _DEPLOY_TOKEN)
     token = deploy_token(ctx.env).get_secret_value()
-    target = ctx.target
     runtime = ctx.api.get_space_runtime(target.ops_space, token=token)
     raw_stage = getattr(runtime, "stage", None)
     stage = str(getattr(raw_stage, "value", raw_stage))
@@ -101,8 +153,8 @@ def _space(ctx: HfDoctorContext) -> Finding:
 
 
 def _schedule(ctx: HfDoctorContext) -> Finding:
+    target = _target(ctx)
     _token(jobs_token_set(ctx.env), _JOBS_TOKEN)
-    target = ctx.target
     try:
         spec = ctx.jobs().spec()
     except (LakehouseError, HfHubHTTPError) as exc:
@@ -130,6 +182,7 @@ def _schedule(ctx: HfDoctorContext) -> Finding:
 
 
 def _last_job(ctx: HfDoctorContext) -> Finding:
+    _target(ctx)
     _token(jobs_token_set(ctx.env), _JOBS_TOKEN)
     status = ctx.jobs().status()
     stage = status.last_result
@@ -147,9 +200,10 @@ def _last_job(ctx: HfDoctorContext) -> Finding:
 
 
 def _variables(ctx: HfDoctorContext) -> Finding:
+    target = _target(ctx)
     _token(deploy_token_set(ctx.env), _DEPLOY_TOKEN)
     token = deploy_token(ctx.env).get_secret_value()
-    variables = ctx.api.get_space_variables(ctx.target.ops_space, token=token)
+    variables = ctx.api.get_space_variables(target.ops_space, token=token)
     missing = [name for name in SPACE_VARIABLES if name not in variables]
     if missing:
         return "fail", f"missing Space variables: {', '.join(missing)}", "set them in the Space settings (deploy.md)"
@@ -160,21 +214,23 @@ def _variables(ctx: HfDoctorContext) -> Finding:
 
 
 def _bucket(ctx: HfDoctorContext) -> Finding:
+    target = _target(ctx)
     _token(bool(ctx.env.get(HF_TOKEN_ENV)), HF_TOKEN_ENV)
     try:
         current = read_current(ctx.open_lake())
     except FileNotFoundError:
-        return "warn", f"the lake bucket {ctx.target.lake_bucket} has no catalog yet", "the first HF Job run writes it"
+        return "warn", f"the lake bucket {target.lake_bucket} has no catalog yet", "the first HF Job run writes it"
     except (LakehouseError, OSError, ValueError) as exc:
         return (
             "fail",
-            f"the lake bucket {ctx.target.lake_bucket} does not answer a read: {exc}",
+            f"the lake bucket {target.lake_bucket} does not answer a read: {exc}",
             f"check {HF_TOKEN_ENV}",
         )
     return "ok", f"the lake bucket answers: catalog version {current.seq}", None
 
 
 def _retired_keys(ctx: HfDoctorContext) -> Finding:
+    target = _target(ctx)
     _token(bool(ctx.env.get(HF_TOKEN_ENV)), HF_TOKEN_ENV)
     try:
         found = ConfigStore(ctx.open_lake()).retired_keys()
@@ -182,10 +238,73 @@ def _retired_keys(ctx: HfDoctorContext) -> Finding:
         raise _Skip("the HF lake has no saved config") from None
     if found:
         # the roots are options of the CLI itself, before the command; an HF lake needs both (Task 21)
-        roots = f"--lake hf://buckets/{ctx.target.lake_bucket} --restricted hf://buckets/{ctx.target.restricted_bucket}"
+        roots = f"--lake hf://buckets/{target.lake_bucket} --restricted hf://buckets/{target.restricted_bucket}"
         fix = f"lakehouse {roots} config prune (the owner's go)"
         return "warn", f"retired keys: {', '.join(found)}", fix
     return "ok", "no retired key", None
+
+
+class _Lake(NamedTuple):
+    """What `hf.staging` found for one lake."""
+
+    findings: list[Finding]  # each `warn` and `fail`, with the name of the lake
+    line: str  # the lake in one line, for the detail of a lake with no finding
+    checked: bool  # the ports of its staging bucket were called
+
+
+def _staging_of(ctx: HfDoctorContext, subject: StagingSubject) -> _Lake:
+    from lakehouse.delegate.hf import missing_token_names, same_token_values  # at call time, as `delegate.open`
+
+    name = subject.name
+    storage = subject.open_lake()
+    try:
+        config = ConfigStore(storage).load()[0].delegate
+    except FileNotFoundError:
+        return _Lake([], f"{name}: no saved config", False)
+    if config.mode == "off":
+        return _Lake([], f"{name}: the delegation is off", False)
+    missing = missing_token_names(subject.env)
+    if missing:
+        return _Lake([], f"{name}: {' and '.join(missing)} not set, so the staging bucket is not checked", False)
+    namespace, bucket_id = config.hf.namespace, config.hf.bucket_id
+    if namespace is None or bucket_id is None:  # the saved config refuses this at its load
+        raise ValueError("delegate.mode is hf with no delegate.hf.namespace or no delegate.hf.bucket")
+    bucket = Bucket(
+        namespace=namespace,
+        id=bucket_id,
+        lake=read_lake_id(storage),
+        code_id=ctx.code_id(),
+        same_tokens=same_token_values(subject.env),
+    )
+    executor, store = ctx.open_ports(config.hf, subject.env)
+    found, notes = bucket_findings(store, executor, bucket)
+    findings: list[Finding] = [(state, f"{name}: {detail}", fix) for state, detail, fix in found]
+    line = f"{name}: the staging bucket {bucket.id} is private, and its two tokens do their work"
+    return _Lake(findings, "; ".join([line, *notes]), True)
+
+
+def _staging_lake(ctx: HfDoctorContext, subject: StagingSubject) -> _Lake:
+    try:
+        return _staging_of(ctx, subject)
+    except Exception as exc:  # noqa: BLE001 - a broken check of one lake is the failure of that lake, and it never hides the others
+        finding: Finding = ("fail", f"{subject.name}: {type(exc).__name__}: {exc}", _STAGING_FIX)
+        return _Lake([finding], "", False)
+
+
+def _staging(ctx: HfDoctorContext) -> Finding:
+    """Delegation spec D19: the staging bucket of each lake of this machine that delegates."""
+    if not ctx.staging:
+        raise _Skip("no lake to check: this machine has no local install, and its hosts file names no HF install")
+    lakes = [_staging_lake(ctx, subject) for subject in ctx.staging]
+    findings = [finding for lake in lakes for finding in lake.findings]
+    lines = [lake.line for lake in lakes if not lake.findings]
+    if findings:
+        state: CheckState = "fail" if any(found[0] == "fail" for found in findings) else "warn"
+        fixes = list(dict.fromkeys(found[2] for found in findings if found[2]))
+        return state, "; ".join([*(found[1] for found in findings), *lines]), "; ".join(fixes) or None
+    if not any(lake.checked for lake in lakes):
+        raise _Skip("; ".join(lines))
+    return "ok", "; ".join(lines), None
 
 
 class _HfCheck(NamedTuple):
@@ -201,6 +320,11 @@ HF_CHECKS: Final[tuple[_HfCheck, ...]] = (
     _HfCheck("hf.variables", "the Space holds the variables of its contract", _variables),
     _HfCheck("hf.bucket", "the lake bucket answers a read", _bucket),
     _HfCheck("hf.retired_keys", "the saved config of the HF lake holds no retired key", _retired_keys),
+    _HfCheck(
+        "hf.staging",
+        "the staging bucket of the compute delegation is private and this lake's, and its two tokens do their work",
+        _staging,
+    ),
 )
 HF_CHECK_IDS: Final = tuple(check.id for check in HF_CHECKS)
 
@@ -218,6 +342,9 @@ def _one(check: _HfCheck, ctx: HfDoctorContext, masker: Masker) -> CheckResult:
 
 
 def run_hf_checks(ctx: HfDoctorContext) -> list[CheckResult]:
-    """The six HF checks of spec §10.3, in order."""
-    masker = Masker(secret_values(ctx.env))
+    """The six HF checks of spec §10.3 and the check of the staging bucket (delegation spec D19), in order. The
+    masker has the secret values of the environment of the command and of each lake of `ctx.staging`: the tokens of
+    a local install are in its credentials file, not in the environment of the command."""
+    secrets = [*secret_values(ctx.env), *(value for subject in ctx.staging for value in secret_values(subject.env))]
+    masker = Masker(secrets)
     return [_one(check, ctx, masker) for check in HF_CHECKS]

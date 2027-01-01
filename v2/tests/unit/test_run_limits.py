@@ -6,30 +6,31 @@ The catalog of these tests is a plain in-memory DuckDB with the three tables: th
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import duckdb
 import pyarrow as pa
 import pytest
-from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
-from workflowkit import HF, LOCAL_RESOURCE, create_views, seed, unit, visit
+from lakekit import CountingConnection, LakeKit
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, good_dbt, save_settings
+from workflowkit import HF, LOCAL_RESOURCE, create_views, delegated, seed, seed_delegation, unit, visit
 
 from lakehouse.card_rows import CardRowBuffer
 from lakehouse.cards.model import CardLimits
+from lakehouse.catalog.tables import table_exists
 from lakehouse.compute.base import ComputeOutcome, SkipReason, run_per_match_bronze
 from lakehouse.compute.recorder import Visit
 from lakehouse.observability import InMemorySink
 from lakehouse.runs import limits as limits_module
 from lakehouse.runs import run as run_module
-from lakehouse.runs.dbt import DbtResult
-from lakehouse.runs.history import create_card_tables, write_card_rows
+from lakehouse.runs.history import DELEGATE_TABLES, create_card_tables, write_card_rows
 from lakehouse.runs.limits import (
     BASELINE_MIN_MATCHES,
     BASELINE_MIN_RUNS,
     BASELINE_RUNS,
+    TOO_FEW_MATCHES,
     LimitBreach,
     breach_message,
     check_limits,
@@ -346,18 +347,6 @@ def test_a_run_with_fewer_than_five_done_matches_makes_no_skip_check_comparison(
     )
 
 
-class _CountingConnection:
-    """A connection that counts the queries that are asked of it."""
-
-    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
-        self._conn = conn
-        self.queries = 0
-
-    def execute(self, *args: Any, **kwargs: Any) -> Any:
-        self.queries += 1
-        return self._conn.execute(*args, **kwargs)
-
-
 def test_the_check_of_many_cards_asks_as_many_queries_as_the_check_of_one(lake: _Lake) -> None:
     # Review finding CALT-IMPL-A-01. A query is not free: each one opens the data files of a card table again
     # (measured on Windows: 1.1 s for the checks of eight cards, 40 queries). So the check reads each card table a
@@ -373,11 +362,11 @@ def test_the_check_of_many_cards_asks_as_many_queries_as_the_check_of_one(lake: 
         items = {"input": 100, ("rejected", "a"): rejected[card]}
         lake.run("r4", card=card, done_seconds=[0.2] * 5, written_seconds=[slow[card]] * 5, items=items)
     apart = [check_limits(lake.conn, run_id="r4", limits={card: limits}) for card in cards]
-    one = _CountingConnection(lake.conn)
+    one = CountingConnection(lake.conn)
     check_limits(cast("Any", one), run_id="r4", limits={"pitch_control": limits})
-    many = _CountingConnection(lake.conn)
+    many = CountingConnection(lake.conn)
     together = check_limits(cast("Any", many), run_id="r4", limits=dict.fromkeys(cards, limits))
-    assert many.queries == one.queries and one.queries <= 4
+    assert len(many.executed) == len(one.executed) <= 4
     assert together.breaches == tuple(breach for report in apart for breach in report.breaches)
     assert together.breaches == (
         LimitBreach("line_breaking", "written_process_seconds", 9.0, 1.5),
@@ -436,6 +425,99 @@ def test_a_lake_with_no_card_table_gives_an_empty_report() -> None:
     assert (report.breaches, dict(report.notes)) == ((), {})
 
 
+# --- the timing measures leave out the served visits (delegation spec D17) -------------------------------------------
+
+
+def _sources(
+    lake: _Lake, run_id: str, keys: Iterable[int], *, card: str = "line_breaking", source: str = "served"
+) -> None:
+    """One source row of a fan-out for the card of each match of `keys` in the run. A visit of `_Lake.run` has the
+    match key of its place: the written visits first, then the current ones, then the failed ones, from 1."""
+    seed_delegation(lake.conn, sources=[delegated(run_id, card, key, source) for key in keys])
+
+
+def test_timing_query_leaves_out_served_visits(lake: _Lake, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T15: a served visit writes rows that a job computed. Its time says nothing about the compute of the run, so
+    the timing limits do not read it (delegation spec D17, owner decision P12)."""
+    for run_id in ("r1", "r2", "r3"):
+        lake.run(run_id, card="line_breaking", written_seconds=[10.0] * 5)
+    # the served visits are slow: no finding, and the run is a baseline run with the value of its local visits
+    lake.run("r4", card="line_breaking", written_seconds=[10.0] * 5 + [100.0] * 6)
+    _sources(lake, "r4", range(6, 12))
+    report = _check(lake, "r4", _SLOW)
+    assert (report.breaches, dict(report.notes)) == ((), {})
+    # the served visits are fast: they hide no slow local visit
+    lake.run("r5", card="line_breaking", written_seconds=[100.0] * 5 + [0.01] * 6)
+    _sources(lake, "r5", range(6, 12))
+    assert _check(lake, "r5", _SLOW).breaches == (LimitBreach("line_breaking", "written_process_seconds", 100.0, 15.0),)
+    # a run that served every match has no value, and it is no baseline run
+    lake.run("r6", card="line_breaking", written_seconds=[100.0] * 5)
+    _sources(lake, "r6", range(1, 6))
+    report = _check(lake, "r6", _SLOW)
+    assert (report.breaches, report.notes[_MEASURE]) == ((), TOO_FEW_MATCHES)
+    # one served and one local visit: the median of the query is the time of the local visit
+    lake.run("one", card="line_breaking", written_seconds=[10.0, 0.5])
+    _sources(lake, "one", [2])
+    monkeypatch.setattr(limits_module, "BASELINE_MIN_MATCHES", 1)
+    timings = limits_module._timings(  # pyright: ignore[reportPrivateUsage]
+        lake.conn, "one", ["line_breaking"], with_sources=True
+    )
+    value, baseline = timings["line_breaking"]["written_process_seconds"]
+    assert value == 10.0
+    assert baseline == [100.0, 10.0, 10.0, 10.0, 10.0]  # r5, r4, r3, r2 and r1; r6 has no local visit
+
+
+def test_timing_query_leaves_out_the_served_visit_of_that_run_card_and_match_only(lake: _Lake) -> None:
+    """The served rows are matched by run, card and match. A row with another source leaves out no visit."""
+    for run_id in ("r1", "r2", "r3"):
+        lake.run(run_id, card="line_breaking", written_seconds=[10.0] * 5)
+    lake.run("r4", card="line_breaking", written_seconds=[100.0] * 5)
+    _sources(lake, "r0", range(1, 6))  # the same matches and card in another run
+    _sources(lake, "r4", range(1, 6), card="pitch_control")  # the same matches and run for another card
+    _sources(lake, "r4", [99])  # another match of the run and the card
+    _sources(lake, "r4", [1, 2], source="compared")
+    _sources(lake, "r4", [3, 4, 5], source="local")
+    assert _check(lake, "r4", _SLOW).breaches == (LimitBreach("line_breaking", "written_process_seconds", 100.0, 15.0),)
+
+
+def test_a_failed_visit_with_a_served_row_keeps_its_run_out_of_the_baseline(lake: _Lake) -> None:
+    """An earlier run counts only when it finished with no failure. A served visit can fail at its write, and that
+    failure counts as that of a local visit."""
+    for run_id in ("r1", "r2"):
+        lake.run(run_id, card="line_breaking", written_seconds=[10.0] * 5)
+    lake.run("r3", card="line_breaking", written_seconds=[10.0] * 5, failed_matches=1)
+    _sources(lake, "r3", [6])  # the failed visit
+    lake.run("r4", card="line_breaking", written_seconds=[100.0] * 5)
+    report = _check(lake, "r4", _SLOW)
+    assert (report.breaches, report.notes[_MEASURE]) == ((), "no baseline yet (2 of 3 runs)")
+
+
+def test_timing_query_on_a_lake_without_the_delegate_tables() -> None:
+    """Plan decision 30: a lake that the release before wrote has the three card tables and no table of the
+    delegation. The check gives there what the same card rows give on a lake with the seven tables."""
+    both = CardLimits(done_check_factor=2.0, written_process_factor=1.5)
+    reports: list[tuple[tuple[LimitBreach, ...], dict[tuple[str, str], str]]] = []
+    for with_delegate_tables in (True, False):
+        seeded = _Lake()
+        try:
+            if not with_delegate_tables:
+                for table in DELEGATE_TABLES:
+                    seeded.conn.execute(f"DROP TABLE lake.main.{table}")
+            assert table_exists(seeded.conn, "ops_delegate_matches") is with_delegate_tables
+            for run_id in ("r1", "r2", "r3"):
+                seeded.run(run_id, card="line_breaking", done_seconds=[0.2] * 5, written_seconds=[10.0] * 5)
+            seeded.run("r4", card="line_breaking", done_seconds=[0.5] * 5, written_seconds=[100.0] * 5)
+            report = check_limits(seeded.conn, run_id="r4", limits={"line_breaking": both})
+            reports.append((report.breaches, dict(report.notes)))
+        finally:
+            seeded.conn.close()
+    expected = (
+        LimitBreach("line_breaking", "done_check_seconds", 0.5, 0.4),
+        LimitBreach("line_breaking", "written_process_seconds", 100.0, 15.0),
+    )
+    assert reports == [(expected, {}), (expected, {})]
+
+
 # --- one number for the check and for the page; two rules on purpose (telemetry spec O4, O5) --------------------------
 
 
@@ -462,7 +544,9 @@ def test_the_medians_of_the_limit_check_equal_those_of_the_view() -> None:
             visit("r1", "pitch_control", 201, "empty", at=201, times=(7000, 0, 0, 0)),
         ]
         seed(conn, visits=[*written, *done, *others], units=[unit("r1", "pitch_control")])
-        timings = limits_module._timings(conn, "r1", ["pitch_control"])  # pyright: ignore[reportPrivateUsage]
+        timings = limits_module._timings(  # pyright: ignore[reportPrivateUsage]
+            conn, "r1", ["pitch_control"], with_sources=table_exists(conn, "ops_delegate_matches")
+        )
         measured = timings["pitch_control"]
         [(view_written, view_done)] = conn.execute(
             "SELECT median_written_seconds, median_done_check_seconds FROM lake.main.fct_workflow_runs "
@@ -551,11 +635,6 @@ def test_the_message_of_a_breach_names_the_card_the_measure_the_value_and_the_li
 _CARD = "pitch_control"
 
 
-#: The resource of a run on a local machine: a run row needs the platform and the processor of its run.
-def _dbt(cat: Any, *, run_id: str, caps: Any, select: str | None = None) -> DbtResult:
-    return DbtResult(success=True, results=[], run_results_key=f"runs/dbt/{run_id}/run_results.json")
-
-
 def _run(kit: LakeKit, step: Any, **kwargs: Any) -> RunResult:
     save_settings(kit.storage, [active("idsse_public")])
     natives = ("J1", "J2")
@@ -568,7 +647,7 @@ def _run(kit: LakeKit, step: Any, **kwargs: Any) -> RunResult:
         parsers={"idsse": FakeParser("idsse")},  # type: ignore[dict-item]
         now=lambda: NOW,
         work_dir=kit.base / "work",
-        dbt=_dbt,
+        dbt=good_dbt,
         compute=[step],
         **kwargs,
     )

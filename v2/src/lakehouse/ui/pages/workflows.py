@@ -47,6 +47,7 @@ from lakehouse.ui.pages._workflows_data import (
     card_row,
     detail_texts,
     filter_records,
+    match_seconds,
     node_marks,
     run_rows,
     stats_cells,
@@ -378,9 +379,7 @@ def _fill_detail(state: Any, detail: CardDetail) -> None:
     state.workflows_is_compute = detail.record.card.type == "compute"
     state.workflows_detail_runs = table_columns(run_rows(detail), RUN_HEADERS)
     state.workflows_detail_visits = table_columns(visit_rows(detail), VISIT_HEADERS)
-    # the match times of the last run: a failed visit has no match time
-    written = [visit.process_ms / 1000 for visit in detail.visits if visit.outcome == "written"]
-    _frame(state, "distribution", build_distribution_svg(written))
+    _frame(state, "distribution", build_distribution_svg(match_seconds(detail)))
     _frame(state, "trend", build_trend_svg(trend_points(detail)))
     state.workflows_has_detail = bool(detail.runs)
     state.workflows_has_visits = bool(detail.visits)

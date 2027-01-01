@@ -14,7 +14,7 @@ import html
 from typing import TYPE_CHECKING
 
 from lakehouse.formats import duration_text
-from lakehouse.ui.pages._monitoring_data import spend_line
+from lakehouse.ui.pages._monitoring_data import run_spend_line
 from lakehouse.ui.template import (
     NavGroup,
     NavLink,
@@ -59,7 +59,7 @@ def render_public_html(runs: RunService) -> str:
         latest = history[0]
         rows = runs.task_rows(latest.run_id)
         dependency = runs.dependency(latest.run_id)
-        spend = html.escape(spend_line(rows))
+        spend = html.escape(run_spend_line(runs, latest.run_id, rows))
         steps = "".join(
             f"<tr><td>{html.escape(r.task)}</td><td>{html.escape(r.layer or '—')}</td>"
             f"<td>{duration_text(r.duration_seconds)}</td><td>{html.escape(r.state)}</td></tr>"

@@ -10,44 +10,26 @@ from typing import Any, cast
 
 import pytest
 from lakekit import LakeKit
+from pagekit import SpendReads, run_row
+from workflowkit import publish_release_before
 
 from lakehouse.config.model import load_defaults
-from lakehouse.observability import DependencyView, TaskRow
+from lakehouse.observability import DependencyView, JobSpend, TaskRow
 from lakehouse.runs.run import RunCounts
 from lakehouse.services.account import AccountService
-from lakehouse.services.runs import RunSummary
+from lakehouse.services.runs import LocalRunTrigger, RunService, RunSummary
 from lakehouse.web.app import create_app
 
 _NOW = datetime(2026, 10, 28, 9, 0, tzinfo=UTC)
-_ENV = {"LAKEHOUSE_SESSION_SECRET": "a-long-enough-session-secret-value"}
+_ENV = {"LAKEHOUSE_SESSION_SECRET": "a-long-enough-session-secret-value"}  # pragma: allowlist secret
 
 
-def _run_row(**over: Any) -> TaskRow:
-    base: dict[str, Any] = {
-        "run_id": "r1",
-        "task": "lakehouse.run",
-        "parent_task": None,
-        "layer": None,
-        "started_at": "2026-10-28T09:00:00+00:00",
-        "duration_seconds": 12.5,
-        "row_count": None,
-        "state": "ok",
-        "visibility": None,
-        "execution_context": "hf_job",
-        "flavour": "cpu-basic",
-        "cost_usd": 0.02,
-        "cost_error": None,
-    }
-    base.update(over)
-    return TaskRow(**base)
-
-
-class _FakeRuns:
+class _FakeRuns(SpendReads):
     def history(self, limit: int = 500) -> list[RunSummary]:
         return [RunSummary("r1", "schedule", "ok", _NOW, _NOW, RunCounts(), 0)]
 
     def task_rows(self, run_id: str) -> list[TaskRow]:
-        return [_run_row(), _run_row(task="lakehouse.run.write", layer="bronze", cost_usd=None)]
+        return [run_row(), run_row(task="lakehouse.run.write", layer="bronze", cost_usd=None)]
 
     def dependency(self, run_id: str) -> DependencyView:
         return DependencyView(run_edges=[("bronze", "resolution")], dbt_edges=[("stg_x", "dim_y")], note=None)
@@ -145,3 +127,41 @@ def test_public_module_imports_no_taipy() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def _public_body(kit: LakeKit, runs: object) -> str:
+    app = create_app(
+        load_defaults("laptop"),
+        mode="local",
+        accounts=AccountService(kit.storage),
+        env=_ENV,
+        public_runs=cast("Any", runs),
+    )
+    app.testing = True
+    reply = app.test_client().get("/", base_url="https://localhost")  # anonymous
+    assert reply.status_code == 200
+    return reply.get_data(as_text=True)
+
+
+def test_public_page_gives_the_job_spend(kit: LakeKit) -> None:
+    """T40: the public page reads the job spend of the run that it shows, and its spend line names it. The body
+    still passes the guard on the word of a match name or id (section 6.4)."""
+    fake = _FakeRuns(JobSpend(usd=0.11, final=False, jobs=3))
+    body = _public_body(kit, fake)
+    assert fake.spend_asked == ["r1"]
+    assert "Spend: est. 0.0200 USD at 2026-10-26 rates (process time) + at most 0.1100 USD of jobs" in body
+    assert "match" not in body.lower()
+
+
+def test_page_on_a_lake_of_the_release_before(kit: LakeKit) -> None:
+    """Plan decision 30: on a lake that the release before wrote, the public page gives the spend line of before,
+    with the real run service."""
+    publish_release_before(kit)
+    runs = RunService(kit.storage, trigger=LocalRunTrigger(popen=lambda *a, **k: None), catalog=kit.reads)
+    body = _public_body(kit, runs)
+    assert (
+        "Spend: est. 0.0200 USD at 2026-10-26 rates (process time)</" in body
+        and "of jobs" not in body
+        and "HF Jobs" not in body
+    )
+    assert "match" not in body.lower()

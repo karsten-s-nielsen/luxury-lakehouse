@@ -5,20 +5,13 @@ from __future__ import annotations
 import warnings
 
 import pytest
+from lakekit import SecondsClock
 
 from lakehouse.compute.recorder import NO_VISIT, ItemCount, Visit
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 def test_a_shared_phase_is_split_equally_among_its_cards() -> None:
-    clock = _Clock()
+    clock = SecondsClock()
     visit = Visit(("pitch_control", "shape_graphs"), clock=clock)
     with visit.phase("build", "pitch_control", "shape_graphs"):
         clock.now += 0.100
@@ -27,7 +20,7 @@ def test_a_shared_phase_is_split_equally_among_its_cards() -> None:
 
 
 def test_the_four_times_of_a_card_are_its_process_time() -> None:
-    clock = _Clock()
+    clock = SecondsClock()
     visit = Visit(("line_breaking",), clock=clock)
     for name, seconds in (("check", 0.010), ("build", 0.200), ("score", 0.300), ("write", 0.040)):
         with visit.phase(name, "line_breaking"):  # type: ignore[arg-type] - the four literal phase names
@@ -41,7 +34,7 @@ def test_a_phase_that_did_not_run_is_zero() -> None:
 
 
 def test_a_phase_that_raises_still_counts_its_time() -> None:
-    clock = _Clock()
+    clock = SecondsClock()
     visit = Visit(("a",), clock=clock)
     with pytest.raises(RuntimeError), visit.phase("score", "a"):
         clock.now += 0.020
@@ -124,3 +117,21 @@ def test_no_visit_counts_no_warning_and_shows_none() -> None:
             warnings.warn("slow path", RuntimeWarning, stacklevel=1)
     assert NO_VISIT.counts() == ()
     assert [str(w.message) for w in shown] == ["slow path"]  # outside a run, a library warning is shown as before
+
+
+def test_add_puts_seconds_on_a_phase() -> None:
+    """A time that another process measured goes on a phase, divided between the cards as `phase` divides it."""
+    visit = Visit(("a", "b"))
+    visit.add("check", 2.0, "a", "b")
+    assert visit.milliseconds("a") == {"check": 1000, "build": 0, "score": 0, "write": 0}
+    assert visit.milliseconds("b") == {"check": 1000, "build": 0, "score": 0, "write": 0}
+    visit.add("check", 0.5, "a")
+    assert visit.milliseconds("a")["check"] == 1500
+    with pytest.raises(ValueError, match="not a card of this visit"):
+        visit.add("check", 1.0, "c")
+
+
+def test_no_visit_add_does_nothing() -> None:
+    NO_VISIT.add("check", 2.0)
+    NO_VISIT.add("check", 2.0, "a")
+    assert NO_VISIT.milliseconds("a") == {"check": 0, "build": 0, "score": 0, "write": 0}

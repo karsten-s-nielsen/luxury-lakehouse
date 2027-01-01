@@ -321,8 +321,9 @@ models:
   - name: fct_workflow_matches
     description: >-
       The read model of the calc-layer telemetry, by match (telemetry spec B10): one row for each card of each match
-      that a run visited, with the card's process time. A view over `ops_card_matches`; it stores no data. The rows
-      hold match keys, counts, names and times, and no data value. Operator-only.
+      that a run visited, with the card's process time, and where the rows of the visit were computed. A view over
+      `ops_card_matches`, with the source rows and the unit rows of the compute delegation; it stores no data. The
+      rows hold match keys, counts, names and times, and no data value. Operator-only.
     columns:
       - name: run_id
         data_type: varchar
@@ -382,12 +383,31 @@ models:
       - name: span_id
         data_type: varchar
         description: The span of the visit (16 hex characters); the log lines of the visit hold the same id.
+      - name: computed_in
+        data_type: varchar
+        description: >-
+          Where the rows of the visit were computed: `run` (this run built and scored them) or `job` (units of HF
+          Jobs computed them and the run wrote them, so the build time and the score time of the visit are 0). It
+          is `job` only for a visit that the run served from the results of jobs. A match that the run compared
+          with a job, and a match of the local loop, are `run`.
+      - name: unit_seconds
+        data_type: double
+        description: >-
+          For `job`: the check, build and score seconds of the units of the match, as the jobs measured them, for
+          the newest attempt of each unit that gave a result. It is compute time on the CPU of the jobs, not time
+          of this run. Null for `run`.
+      - name: cpu_model
+        data_type: varchar
+        description: >-
+          For `job`: the CPU model of the units of the match; each model, with a comma between, when the units ran
+          on more than one. Null for `run`.
   - name: fct_workflow_runs
     description: >-
       The read model of the calc-layer telemetry, by run and card (telemetry spec B10): what the run did for the
       card, what that cost, and what changed since the card's previous finished run. A view over the three card
-      tables; it stores no data. A card has a row for a run when the run visited a match for it, or finished a
-      step or a model build for it. Operator-only.
+      tables and the tables of the compute delegation; it stores no data. A card has a row for a run when the run
+      visited a match for it, finished a step or a model build for it, or launched an HF Job for it. A run that
+      has only a job for a card needs a job with a recorded time to have a row. Operator-only.
     columns:
       - name: run_id
         data_type: varchar
@@ -399,12 +419,14 @@ models:
         data_type: varchar
         description: >-
           `ok`; `partial` (the run left matches for the next run, and nothing failed); `failed` (a failed match, a
-          failed or skipped model build, or a step that failed as a whole); `open` (match rows and no finished step:
-          the step is still running, or its job was killed; the service reads the run's lease to tell which). `ok`
-          is the good value.
+          failed or skipped model build, or a step that failed as a whole); `open` (match rows or a job spend, and
+          no finished step: the step is still running, or its job was killed; the service reads the run's lease to
+          tell which). `ok` is the good value.
       - name: started_at
         data_type: timestamp with time zone
-        description: When the card's step or first model build started (UTC); for an `open` run, its first visit.
+        description: >-
+          When the card's step or first model build started (UTC); for an `open` run, its first visit, or with no
+          visit the time when its first HF Job was made.
       - name: duration_ms
         data_type: bigint
         description: >-
@@ -437,6 +459,12 @@ models:
         description: >-
           Matches that the run left for the next run at its deadline (count). 0 is good. Null for a dbt model and for
           an `open` run, whose step has not told it yet.
+      - name: served_matches
+        data_type: bigint
+        description: >-
+          Matches of the run whose rows units of HF Jobs computed (count): the run wrote them, and it did not build
+          or score them. They are also in `matches_written` or `matches_empty`. 0 for a run with no job. Null for a
+          dbt model.
       - name: rows
         data_type: bigint
         description: Rows that the run wrote for the card (count). Null for a dbt model.
@@ -460,16 +488,20 @@ models:
       - name: first_written_seconds
         data_type: double
         description: >-
-          Process seconds of the first written match of the run. It holds the one-time start cost (compiled code,
-          cold caches), so it is often above the median. Null when the run wrote no match.
+          Process seconds of the first written match that the run computed. It holds the one-time start cost
+          (compiled code, cold caches), so it is often above the median. A match whose rows a job computed is left
+          out, as in the two columns after this one: the run did not build or score it. Null when the run computed
+          no written match: it wrote none, or each came from a job (`served_matches`).
       - name: median_written_seconds
         data_type: double
-        description: Median process seconds of a written match. Lower is better. Null when the run wrote no match.
+        description: >-
+          Median process seconds of a written match that the run computed. Lower is better. Null when the run
+          computed no written match.
       - name: p90_written_seconds
         data_type: double
         description: >-
-          90th percentile of the process seconds of a written match: one match in ten took longer. Lower is better.
-          Null when the run wrote no match.
+          90th percentile of the process seconds of a written match that the run computed: one match in ten took
+          longer. Lower is better. Null when the run computed no written match.
       - name: median_done_check_seconds
         data_type: double
         description: >-
@@ -542,13 +574,27 @@ models:
         data_type: double
         description: >-
           The card's share of the run's spend in USD: the rate times the process time, to 6 places. 0 on `local` and
-          for a step that visited no match. Null when the cost is not known; `cost_note` then says why. Lower is
-          better.
+          for a step that visited no match. Null when the cost is not known; `cost_note` then says why. The spend of
+          HF Jobs is not in it: see `job_spend_usd`. Lower is better.
       - name: cost_note
         data_type: varchar
         description: >-
           Why `cost_usd` is null or zero: `run not finished`, `not priced` (a dbt model: its time is a part of the
           run's dbt step), `unknown instance type`, or `no match visited`. Null for a priced cost and on `local`.
+      - name: job_spend_usd
+        data_type: double
+        description: >-
+          The card's share of the spend of the HF Jobs that the run launched, in USD: the rate of each job times its
+          run time. It is not a part of `cost_usd`. The cards of a job share its spend by their unit seconds, and
+          in equal parts when the job has none. 0 for a run with no job. With `job_spend_final` false it is the most
+          that the jobs can cost. Null when a job has no rate: the spend is then not known, never a zero. Lower is
+          better.
+      - name: job_spend_final
+        data_type: boolean
+        description: >-
+          True when each job of the card in the run has a recorded end, so `job_spend_usd` is what the jobs cost.
+          False when a job has no known run time: that job counts with its whole time limit, so the sum is an upper
+          limit. False also when `job_spend_usd` is null. True for a run with no job.
       - name: changed_library_versions
         data_type: boolean
         description: >-

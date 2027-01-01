@@ -37,9 +37,13 @@ The constants are not settings, because the lease is taken before the config is 
 
 from __future__ import annotations
 
+import os
 import re
+import socket
 import threading
-from collections.abc import Callable, Iterable
+import uuid
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, Literal
@@ -49,6 +53,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from lakehouse.clock import utc_now
 from lakehouse.errors import (
     ConfigError,
+    ConflictError,
     IntegrityError,
     LeaseLedgerError,
     LeaseLostError,
@@ -79,11 +84,13 @@ __all__ = [
     "UnendedState",
     "anchor_intervals",
     "anchor_key",
+    "command_lease",
     "fold_skip_records",
     "is_deploy_run_id",
     "lease_holder",
     "lease_key",
     "marker_key",
+    "own_holder_id",
     "remove_anchors",
     "run_lease_status",
     "run_lease_statuses",
@@ -124,6 +131,11 @@ _log = get_logger(__name__)
 def is_deploy_run_id(run_id: str) -> bool:
     """True for the run id of a local deploy's lease (local-install spec §12.6, PA-1)."""
     return run_id.startswith(DEPLOY_RUN_ID_PREFIX)
+
+
+def own_holder_id(kind: str) -> str:
+    """The holder id of a lease of this process: `<kind>@<host>:<process id>`."""
+    return f"{kind}@{socket.gethostname()}:{os.getpid()}"
 
 
 def _refusal(blocking_run_id: str | None, detail: str) -> str:
@@ -705,3 +717,19 @@ class Lease:
             if not self._state.released:
                 self._write(self._state.model_copy(update={"released": True}))
         _log.info("lease released", extra={"run_id": self._state.run_id, "generation": self.generation})
+
+
+@contextmanager
+def command_lease(storage: Storage, command: str) -> Generator[tuple[Lease, str]]:
+    """The lease for a maintenance command and the run id that it holds it with, which starts with the last word of
+    `command`. The block releases it. A run that holds the lease stops the command first. The heartbeat is not
+    started: a command that can take longer than the lease starts it."""
+    kind = command.split()[-1]
+    run_id = f"{kind}-{uuid.uuid4().hex[:12]}"
+    lease = Lease.acquire(storage, holder_id=own_holder_id(kind), run_id=run_id)
+    if lease is None:
+        raise ConflictError(f"{command} needs the lease, and a run holds it: try again after that run")
+    try:
+        yield lease, run_id
+    finally:
+        lease.release()

@@ -28,7 +28,9 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib import metadata
 from pathlib import Path
 from typing import Final
@@ -57,6 +59,7 @@ __all__ = [
     "combine_key",
     "input_key",
     "is_infra",
+    "kept_hashes",
     "library_versions",
     "match_record_keys",
     "read_content_hash",
@@ -242,9 +245,43 @@ def read_content_hash(
     *,
     record_keys: Sequence[int] = (),
 ) -> str:
-    """SHA-256 of `"{count}:{sum_upper}:{sum_lower}"` for one input read of one match."""
+    """SHA-256 of `"{count}:{sum_upper}:{sum_lower}"` for one input read of one match.
+
+    Inside a `kept_hashes` block that keeps `read`, a second call with the same arguments runs no query."""
+    key = (read, match_key, provider, tuple(record_keys))
+    levels = [kept for reads, kept in reversed(_KEPT.get()) if read in reads]
+    for kept in levels:
+        if key in kept:
+            return kept[key]
     count, upper, lower = read_sums(conn, read, match_key, provider, record_keys=record_keys)
-    return hashlib.sha256(f"{count}:{upper}:{lower}".encode()).hexdigest()
+    value = hashlib.sha256(f"{count}:{upper}:{lower}".encode()).hexdigest()
+    if levels:
+        levels[0][key] = value
+    return value
+
+
+#: What a kept hash belongs to: the read, the match key, the provider and the record keys of the call.
+_KeptKey = tuple[InputRead, int, str, tuple[int, ...]]
+#: The open `kept_hashes` blocks of this context, the outer block first: the reads of each block and its hashes.
+_KEPT: ContextVar[tuple[tuple[frozenset[InputRead], dict[_KeptKey, str]], ...]] = ContextVar(
+    "lakehouse_kept_hashes", default=()
+)
+
+
+@contextmanager
+def kept_hashes(reads: Collection[InputRead]) -> Generator[None, None, None]:
+    """Keep the content hash of each of `reads` for the time of the block (delegation spec D16).
+
+    Inside the block `read_content_hash` runs the sums query of a kept read once for each match key, provider and
+    list of record keys. The caller holds that no table that a kept read uses changes inside the block. A read is
+    kept by its value, not by its name: two reads with one name and two SQL texts are two reads. An inner block adds
+    its own reads, and its hashes are gone when it ends. The hashes do not hold the connection, so one block is for
+    one lake."""
+    token = _KEPT.set((*_KEPT.get(), (frozenset(reads), {})))
+    try:
+        yield
+    finally:
+        _KEPT.reset(token)
 
 
 def _strip_docstrings(tree: ast.Module) -> ast.Module:

@@ -8,9 +8,6 @@ It refuses any DuckLake format other than 1.1, so an upgrade fails loudly until 
 
 from __future__ import annotations
 
-import os
-import socket
-import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
@@ -22,11 +19,11 @@ from lakehouse.catalog.duck import writer_data_path
 from lakehouse.catalog.publish import check_roots, read_current, roots_record
 from lakehouse.catalog.working import VersionInfo, WorkingCatalog
 from lakehouse.config.model import Settings, load_defaults
-from lakehouse.errors import ConflictError, GuardStopError
+from lakehouse.errors import GuardStopError
 from lakehouse.logging import get_logger
 from lakehouse.storage.base import Storage
 from lakehouse.storage.keys import ROOTS, RootMap, StorageRootInfo, canonical_key
-from lakehouse.storage.lease import Lease, anchor_intervals, remove_anchors
+from lakehouse.storage.lease import Lease, anchor_intervals, command_lease, remove_anchors
 from lakehouse.storage.roots import normalise_root
 from lakehouse.telemetry import step_span
 
@@ -117,17 +114,11 @@ def relocate(
     """Publish a new version whose registered paths name `new_roots` (the roots `storage` is opened on)."""
     if not same_roots(storage.roots, new_roots):
         raise ValueError("open the storage on the new roots before relocating")
-    run_id = f"relocate-{uuid.uuid4().hex[:12]}"
-    lease = Lease.acquire(storage, holder_id=f"relocate@{socket.gethostname()}:{os.getpid()}", run_id=run_id)
-    if lease is None:
-        raise ConflictError("relocate needs the lease, and a run holds it: try again after that run")
-    try:
+    with command_lease(storage, "relocate") as (lease, run_id):
         with step_span("lakehouse.relocate", {"lakehouse.run_id": run_id}, log=_log) as step:
             info = _relocate_held(storage, lease, old_roots=old_roots, settings=settings, env=env, work_dir=work_dir)
             step.set("lakehouse.catalog_seq", info.seq)
             return info
-    finally:
-        lease.release()
 
 
 def _relocate_held(

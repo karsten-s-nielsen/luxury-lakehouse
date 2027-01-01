@@ -26,3 +26,13 @@ sources:
       - name: ops_card_runs
         description: One row per finished card unit of a run (a card's part of one step run, or one dbt model build),
           with the platform, the processor and the rate of the run (telemetry spec B7).
+      - name: ops_delegate_matches
+        description: One row per stale card of each match that a run reached while a fan-out was open. It says where
+          the rows of the card came from (`served`, `compared` or `local`; delegation spec D17). A `served` row has
+          the seconds and the CPU model of the units of the card.
+      - name: ops_delegate_units
+        description: One row per unit and card whose result a run read, with the job, the outcome, the phase seconds
+          and the CPU model of the unit (delegation spec D17).
+      - name: ops_delegate_jobs
+        description: Two kinds of row for an HF Job. A `launched` row at its launch, and an `ended` row from the run
+          that first read its end, with the times and the rate (delegation spec D17).

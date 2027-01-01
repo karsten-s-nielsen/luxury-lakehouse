@@ -1,0 +1,7 @@
+{
+  "stage": "ERROR",
+  "message": "Job failed with exit code: 137. Reason: OOMKilled",
+  "created_at": "2026-05-04T12:38:27.242000+00:00",
+  "started_at": "2026-05-04T12:38:32.419000+00:00",
+  "finished_at": "2026-05-04T12:45:21.591000+00:00"
+}

@@ -222,3 +222,50 @@ def test_the_three_card_tables_exist_empty_before_the_first_build(conn: duckdb.D
     for table in ("ops_card_matches", "ops_card_counts", "ops_card_runs"):
         assert conn.execute(f"SELECT count(*) FROM lake.main.{table}").fetchone() == (0,)  # noqa: S608 - constants
     history.create_card_tables(conn)  # a second call changes nothing
+
+
+# --- the four tables of the compute delegation (delegation spec D17; plan decision 7) ------------------------------
+
+#: The columns of each table, as the plan gives them in its section "Interfaces". `ops_delegate_matches` has two more,
+#: the seconds and the CPU model of a served card, so the view of the visits needs one join (review finding IS-1).
+DELEGATE_COLUMNS = {
+    "ops_delegate_fanouts": (
+        "run_id step code_id opened_at budget_seconds stale_matches job_matches units jobs served_matches "
+        "compared_matches local_matches no_plan_matches plan_seconds stage_seconds wait_seconds uploaded_bytes "
+        "comparisons largest_difference differences end_state trace_id span_id"
+    ),
+    "ops_delegate_matches": "run_id step card match_key source reason unit_seconds cpu_model trace_id span_id",
+    "ops_delegate_units": (
+        "run_id step card match_key period attempt job_id outcome rows check_seconds build_seconds score_seconds "
+        "peak_bytes cpu_model error_type trace_id span_id"
+    ),
+    "ops_delegate_jobs": (
+        "run_id row_kind job_id launched_run_id step flavor timeout_seconds created_at started_at ended_at end_class "
+        "rate_usd_per_hour rate_table_date trace_id span_id"
+    ),
+}
+
+
+def test_delegate_tables_exist_on_a_lake_that_never_delegated(conn: duckdb.DuckDBPyConnection) -> None:
+    """`create_card_tables` makes the four tables with the card tables, so a view over one finds it on a lake that
+    never delegated. The list of the card tables keeps its three names: the limit check of a lake of the release
+    before reads that list (plan decision 7)."""
+    assert history.CARD_TABLES == ("ops_card_matches", "ops_card_counts", "ops_card_runs")
+    assert tuple(DELEGATE_COLUMNS) == history.DELEGATE_TABLES
+    history.create_card_tables(conn)
+    for table in (*history.CARD_TABLES, *history.DELEGATE_TABLES):
+        assert conn.execute(f"SELECT count(*) FROM lake.main.{table}").fetchone() == (0,)  # noqa: S608 - constants
+    for table, columns in DELEGATE_COLUMNS.items():
+        assert [name for name, _kind in history.TABLES[table]] == columns.split()
+        assert history.TABLES[table][0] == ("run_id", "VARCHAR NOT NULL")
+        history.write_card_rows(conn, table, [])  # the writer of the card rows accepts each of the four names
+        assert history.read_table(conn, table) == []
+    with pytest.raises(ValueError, match="ops_runs"):
+        history.write_card_rows(conn, "ops_runs", [])
+
+
+def test_a_write_makes_a_delegate_table_that_is_absent(conn: duckdb.DuckDBPyConnection) -> None:
+    """A run with no dbt step never calls `create_card_tables`: its first drain makes the tables (plan decision 7)."""
+    for table in history.DELEGATE_TABLES:
+        history.write_card_rows(conn, table, [])
+        assert conn.execute(f"SELECT count(*) FROM lake.main.{table}").fetchone() == (0,)  # noqa: S608 - constants

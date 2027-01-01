@@ -1,0 +1,7 @@
+{
+  "stage": "ERROR",
+  "message": "Volume mount failed: MountVolume.SetUp failed for volume \"hf-vol-0\" : rpc error: code = Internal desc = sidecar unhealthy for csi-<id>: sidecar error: Setup failed for bucket/<namespace>/<bucket>: Failed to initialize Hub client: Hub API error (401): resolve bucket <namespace>/<bucket>: 401 {\"error\":\"Invalid username or password.\"}",
+  "created_at": "2026-11-02T00:53:58.710000+00:00",
+  "started_at": null,
+  "finished_at": "2026-11-02T01:02:01.808000+00:00"
+}

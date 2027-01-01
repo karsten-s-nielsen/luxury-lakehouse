@@ -14,7 +14,7 @@ from typing import Any, Final, cast
 
 import pytest
 from computekit import lake_with_one_run
-from lakekit import LakeKit
+from lakekit import CountingConnection, LakeKit
 from runkit import NOW
 
 from lakehouse.catalog.working import WorkingCatalog
@@ -46,25 +46,10 @@ class _RecordingWriter:
         also()
 
 
-class _RecordingConn:
-    """Delegates to a DuckDB connection and records every SQL text it executes."""
-
-    def __init__(self, inner: Any) -> None:
-        self.inner = inner
-        self.executed: list[str] = []
-
-    def execute(self, sql: str, params: Any = None) -> Any:
-        self.executed.append(sql)
-        return self.inner.execute(sql, params) if params is not None else self.inner.execute(sql)
-
-
 @pytest.fixture
 def working(lake: LakeKit) -> Iterator[WorkingCatalog]:
-    cat = lake.catalog(run_id="run-skip")
-    try:
+    with lake.opened("run-skip") as cat:
         yield cat
-    finally:
-        cat.close()
 
 
 @pytest.fixture
@@ -175,7 +160,7 @@ def test_spadl_steps_issue_only_declared_reads(working: WorkingCatalog, writer: 
     """Make every match stale, then record every SQL text: each is a declared read, its in-DuckDB hash form, or a
     declared control read."""
     working.conn.execute("UPDATE lake.main.spadl_actions SET _source_hash = 'stale'")
-    recording = _RecordingConn(working.conn)
+    recording = CountingConnection(working.conn)
     fake: Any = type("_Cat", (), {"conn": recording, "storage": working.storage})()
     _run_spadl(fake)
     reads = [read for step in _STEPS for read in step.reads]

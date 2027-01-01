@@ -87,6 +87,11 @@ class ProcessorInfo:
     os_type: str
     cpu_count: int
 
+    @property
+    def name(self) -> str:
+        """The model name, or the architecture where the operating system gives none."""
+        return self.model or self.arch
+
 
 def resolve_platform(env: Mapping[str, str]) -> PlatformInfo:
     """The platform and the instance type of the run with the environment `env`.

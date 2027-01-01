@@ -6,6 +6,7 @@ names that gap. Everything else in v2 calls these functions, so the gaps stay in
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -22,6 +23,7 @@ __all__ = [
     "sort_table",
     "struct_children",
     "write_parquet",
+    "write_parquet_bytes",
 ]
 
 SortOrder = Literal["ascending", "descending"]
@@ -79,6 +81,15 @@ def write_parquet(
         column_encoding=column_encoding,
         write_statistics=True,
     )
+
+
+def write_parquet_bytes(table: pa.Table) -> bytes:
+    """The table as the bytes of one zstd Parquet file, made in memory: no file is written. A table with no row gives
+    a file with its columns. `read_parquet_bytes` reads the bytes back."""
+    sink = io.BytesIO()
+    writer: Any = pq.write_table  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] - stubs: write_table partially unknown
+    writer(table, sink, compression="zstd")
+    return sink.getvalue()
 
 
 def read_parquet(path: Path) -> pa.Table:

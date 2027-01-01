@@ -28,6 +28,7 @@ __all__ = [
     "HostsFile",
     "LocalHost",
     "default_hosts_path",
+    "find_hf_target",
     "load_hosts",
 ]
 
@@ -134,3 +135,18 @@ def load_hosts(path: Path | None = None, *, env: Mapping[str, str] | None = None
     local = {name: _local_host(chosen, name, raw) for name, raw in local_tables.items()}
     hf = HfTarget(**_table(chosen, "[hf]", data["hf"], _HF_KEYS)) if "hf" in data else None
     return HostsFile(path=chosen, local=local, hf=hf)
+
+
+def find_hf_target(path: Path | None = None, *, env: Mapping[str, str] | None = None) -> tuple[HfTarget | None, str]:
+    """The HF target of the hosts file, or None with the reason: the user has no hosts file, or the hosts file has no
+    `[hf]`. `lakehouse doctor --hf` then has no HF install to check. That is no error: a machine can give its compute
+    to jobs and deploy nothing (the delegation spec D19). A file that is named and absent is an error, and so is a
+    file that does not load, as in `load_hosts`."""
+    if path is None:
+        default = default_hosts_path(os.environ if env is None else env)
+        if not default.is_file():
+            return None, f"no hosts file at {default}, so this machine names no HF install"
+    hosts = load_hosts(path, env=env)
+    if hosts.hf is None:
+        return None, f"the hosts file {hosts.path} has no [hf], so this machine names no HF install"
+    return hosts.hf, ""

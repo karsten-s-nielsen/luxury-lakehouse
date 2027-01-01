@@ -18,7 +18,7 @@ from typing import Any, ClassVar, cast
 
 import duckdb
 import pytest
-from lakekit import LakeKit
+from lakekit import CountingConnection, LakeKit
 from runkit import NOW, FakeAdapter, ListingAdapter, active, entry, save_settings
 
 import lakehouse.runs.run as run_module
@@ -191,18 +191,6 @@ def test_skillcorner_compute_converts_dynamic_events_to_spadl(kit: LakeKit) -> N
 _AUDIT = {"_ingested_at", "_run_id", "_source_hash", "match_key"}
 
 
-class _RecordingConn:
-    """Delegates to a DuckDB connection and records every SQL text it executes."""
-
-    def __init__(self, inner: duckdb.DuckDBPyConnection) -> None:
-        self.inner = inner
-        self.executed: list[str] = []
-
-    def execute(self, sql: str, params: Any = None) -> Any:
-        self.executed.append(sql)
-        return self.inner.execute(sql, params) if params is not None else self.inner.execute(sql)
-
-
 class _NoWriter:
     def write_table(self, put: Any, *, match_key: int, **_: Any) -> tuple[str, int]:
         return ("written", match_key)
@@ -282,7 +270,7 @@ def test_steps_issue_only_declared_reads(kit: LakeKit) -> None:
         for table in ("pitch_control_values", "shape_graph_labels", "line_breaking_results"):
             if _count(cat.conn, table):
                 cat.conn.execute(f"UPDATE lake.main.{table} SET _source_hash = 'stale'")  # noqa: S608 - constant names
-        recording = _RecordingConn(cat.conn)
+        recording = CountingConnection(cat.conn)
         fake: Any = type("_Cat", (), {"conn": recording, "storage": cat.storage})()
         writer: Any = _NoWriter()
         errors: list[dict[str, Any]] = []

@@ -1,4 +1,4 @@
-"""`lakehouse doctor` (local-install spec §10.1, §10.2; plan Tasks 10, 28): each of the 18 checks gives `ok` on a
+"""`lakehouse doctor` (local-install spec §10.1, §10.2; plan Tasks 10, 28): each of the 19 checks gives `ok` on a
 fixture install, and `warn` or `fail` with its exact fix when the install is broken the way the check is about.
 
 The breaks these catch: a check that cannot fail (each `..._fails_with_its_fix` test, and each test of a further
@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -22,11 +21,12 @@ import pytest
 from clikit import Cli, refused_commands
 from credkit import write_credentials
 from helperkit import BROKEN, HelperWorld
+from installkit import folder_link
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
+from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_delegate, save_settings
 
 import lakehouse.ops.doctor as doctor_module
-from lakehouse.config.model import ScheduleConfig
+from lakehouse.config.model import DelegateConfig, DelegateHfConfig, ScheduleConfig
 from lakehouse.config.store import CONFIG_KEY, ConfigStore
 from lakehouse.credentials import CREDENTIALS_FILE_ENV, LoadedCredentials, read_credentials
 from lakehouse.errors import HttpStatusError, RootMismatchError
@@ -35,6 +35,7 @@ from lakehouse.install.stamp import BUILD_FILE, BuildStamp, read_stamp, release_
 from lakehouse.install.taskenv import MINIMAL_PATH
 from lakehouse.ops.doctor import (
     CHECK_IDS,
+    CHECKS,
     CheckResult,
     ChildResult,
     DoctorContext,
@@ -60,16 +61,9 @@ from lakehouse.wrapper.supervise import RESTART_BACKOFF_S, restart_note
 COMMIT, TREE, VERSION = "c0ffee" * 6 + "abcd", "7ee" * 13 + "e", "0.3.0"
 SESSION = "fake-session-secret-0123456789abcdef"
 PINING = "fake-pining-owner-token-0123456789abcdef"
-_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
 CLOCK = NOW + timedelta(hours=1)
 _CREDENTIALS = f"LAKEHOUSE_SESSION_SECRET={SESSION}\nPINING_FOR_THE_DATA_TOKEN={PINING}\n"
-
-
-def _link(link: Path, target: Path) -> None:
-    if sys.platform == "win32":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)  # noqa: S603, S607
-    else:
-        link.symlink_to(target, target_is_directory=True)
 
 
 def _off_volume(env: Any, lake_root: Path | None) -> LoadedCredentials:
@@ -220,7 +214,7 @@ def install(kit: LakeKit, tmp_path: Path) -> _Install:
         rollback_note=None,
     )
     write_stamp(release, stamp)
-    _link(root / "current", release)
+    folder_link(root / "current", release)
     (root / "duckdb").mkdir()
     credentials = write_credentials(tmp_path / "credentials.env", _CREDENTIALS)
     day_ago = (NOW - timedelta(days=1)).timestamp()
@@ -828,6 +822,85 @@ def test_root_helper_skips_off_macos_and_in_user_mode(install: _Install) -> None
     user = install.manifest.model_copy(update={"mode": "user", "run_as": None})
     user_mode = run_check("root.helper", replace(install.context(), manifest=user))
     assert (linux.result, user_mode.result) == ("skip", "skip") and install.helper.calls == []
+
+
+# 19. delegate.config (delegation spec D19; delegation plan Task 12)
+
+_JOBS_NAME, _STAGING_NAME = "LAKEHOUSE_HF_JOBS_TOKEN", "LAKEHOUSE_HF_STAGING_TOKEN"
+_TOKEN_VALUES = {_JOBS_NAME: "fake-launch-token-0123456789abcdef", _STAGING_NAME: "fake-staging-token-0123456789abcdef"}
+
+
+def _delegating(install: _Install, *names: str) -> None:
+    """Save `delegate.mode: hf`. The credentials file of the install holds each of `names`, beside its own two."""
+    hf = DelegateHfConfig(namespace="owner", bucket="lake-staging")
+    save_delegate(install.kit.storage, DelegateConfig(mode="hf", hf=hf))
+    lines = "".join(f"{name}={_TOKEN_VALUES[name]}\n" for name in names)
+    write_credentials(Path(install.env[CREDENTIALS_FILE_ENV]), _CREDENTIALS + lines)
+
+
+def _no_token_value(result: CheckResult) -> None:
+    text = json.dumps(asdict(result))
+    assert not any(value in text for value in _TOKEN_VALUES.values()), result
+
+
+def test_doctor_delegate_config(install: _Install) -> None:
+    """Spec D19, T21: the mode and the presence of the two secret names agree."""
+    off = install.check("delegate.config")
+    assert off.result == "ok" and "off" in off.detail  # the fixture install: `delegate.mode: off`
+    _delegating(install, _JOBS_NAME, _STAGING_NAME)
+    both = install.check("delegate.config")
+    assert both.result == "ok", both
+    assert "owner/lake-staging" in both.detail and _JOBS_NAME in both.detail and _STAGING_NAME in both.detail
+    _no_token_value(both)
+
+
+@pytest.mark.parametrize(
+    ("present", "absent"),
+    [((_JOBS_NAME,), (_STAGING_NAME,)), ((_STAGING_NAME,), (_JOBS_NAME,)), ((), (_JOBS_NAME, _STAGING_NAME))],
+    ids=["no staging token", "no launch token", "no token"],
+)
+def test_delegate_config_fails_with_its_fix(
+    install: _Install, present: tuple[str, ...], absent: tuple[str, ...]
+) -> None:
+    """`mode: hf` with a secret name absent: the check fails, and its text holds the name and no value."""
+    _delegating(install, *present)
+    result = install.check("delegate.config")
+    assert result.result == "fail", result
+    _bad(result, install.env[CREDENTIALS_FILE_ENV], *absent)
+    assert all(name in result.detail for name in absent)
+    assert not any(name in result.detail for name in present)  # a name that the file holds is not reported
+    _no_token_value(result)
+
+
+def test_delegate_config_with_the_mode_off_does_not_read_the_credentials_file(install: _Install) -> None:
+    """An install that does not delegate needs neither name: a credentials file with an error is `secrets.file`'s."""
+
+    def refuse(env: Any, lake_root: Path | None) -> LoadedCredentials:
+        raise AssertionError("the credentials file was read")
+
+    install.credentials = refuse
+    assert install.check("delegate.config").result == "ok"
+
+
+def test_delegate_config_skips_when_the_credentials_file_fails_its_checks(install: _Install) -> None:
+    """`secrets.file` reports a credentials file that cannot be loaded, with its fix. This check does not repeat it."""
+    _delegating(install, _JOBS_NAME, _STAGING_NAME)
+    write_credentials(Path(install.env[CREDENTIALS_FILE_ENV]), "HF_TOKN=x\n")
+    result = install.check("delegate.config")
+    assert result.result == "skip" and "secrets.file" in result.detail
+
+
+def test_delegate_config_skips_without_a_saved_config(install: _Install) -> None:
+    install.kit.storage.delete("lake", CONFIG_KEY)
+    result = install.check("delegate.config")
+    assert result.result == "skip" and "no saved config" in result.detail
+
+
+def test_new_checks_are_registered() -> None:
+    """Delegation plan Task 12: each new check is in its list, with the text of what it proves."""
+    proves = {check.id: check.proves for check in CHECKS}
+    assert "delegate.config" in CHECK_IDS and len(proves["delegate.config"]) > 20
+    assert len(CHECK_IDS) == 19 and len(set(CHECK_IDS)) == 19
 
 
 # the whole run, the output forms, the exit code

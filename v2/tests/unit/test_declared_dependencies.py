@@ -20,6 +20,7 @@ from sourcekit import V2_ROOT, third_party_imports
 TRANSITIVE_IMPORTS: Final[Mapping[str, str]] = {
     "botocore": "boto3",
     "gevent": "taipy-gui",
+    "httpx2": "huggingface-hub",
     "jinja2": "dbt-core",
     "pandas": "silly-kicks",
     "scipy": "scikit-learn",

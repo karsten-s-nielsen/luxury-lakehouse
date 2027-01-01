@@ -19,10 +19,26 @@ from silly_kicks.backends import (  # pyright: ignore[reportMissingTypeStubs]
     backend_report,
 )
 
-__all__ = ["BACKEND_TOLERANCE", "NumbaUnavailableError", "backend_report", "numba_active", "pitch_control_backend"]
+__all__ = [
+    "BACKEND_TOLERANCE",
+    "CPU_MODEL_CELL_ROWS",
+    "CPU_MODEL_CELL_TOLERANCE",
+    "CPU_MODEL_TOLERANCE",
+    "NumbaUnavailableError",
+    "backend_report",
+    "numba_active",
+    "pitch_control_backend",
+]
 
 #: The largest accepted absolute difference of `control_fraction` between the numba and numpy backends (spec §7.1).
 BACKEND_TOLERANCE: Final[float] = 1e-9
+#: The largest accepted absolute difference of `control_fraction` between two CPU models, with one backend
+#: (delegation spec P6). A few rows can differ by more: one row in `CPU_MODEL_CELL_ROWS`, up to
+#: `CPU_MODEL_CELL_TOLERANCE` (spec P22). A player that reaches a grid cell at the time of the ball has all or no
+#: influence on it, so a last bit can switch the cell, and one of the 1,600 cells moves the grid mean by its share.
+CPU_MODEL_TOLERANCE: Final[float] = 1e-6
+CPU_MODEL_CELL_TOLERANCE: Final[float] = 1 / 1600
+CPU_MODEL_CELL_ROWS: Final[int] = 10_000
 
 #: The silly-kicks kernel family of the pitch-control scorer.
 _FAMILY: Final = "PITCH_CONTROL"

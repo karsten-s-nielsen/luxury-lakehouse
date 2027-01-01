@@ -3,14 +3,19 @@
 Every page, every selector label and the public page take their text of these three kinds from here, so a reader
 sees one form. The module imports no Taipy and no lake package: a service makes a selector label too, and the public
 page must import no Taipy.
+
+One more text is here, for an error and not for a page: the fields that a model refused.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-__all__ = ["duration_text", "usd_text", "utc_text"]
+if TYPE_CHECKING:
+    from pydantic import ValidationError
+
+__all__ = ["duration_text", "refused_fields", "spend_text", "usd_text", "utc_text"]
 
 #: The smallest cost that six decimals show. A cost above zero and below it is shown as "below" this value.
 _SMALLEST_SHOWN_USD: Final = 0.000001
@@ -58,3 +63,18 @@ def usd_text(value: float) -> str:
     if value < 0.0001:
         return f"{value:.6f} USD"
     return f"{value:.4f} USD"
+
+
+def spend_text(usd: float, *, final: bool | None) -> str:
+    """The spend of HF Jobs in USD. One that is not final, because a job has no recorded end yet, is the most that the
+    jobs can cost: `at most 0.1100 USD`."""
+    return usd_text(usd) if final else f"at most {usd_text(usd)}"
+
+
+def refused_fields(exc: ValidationError, root: str = "") -> str:
+    """Each field that a model refused with its reason, for the text of an error: `<root>.<field>: <reason>`. It holds
+    no input value that the reason does not name. A reason that is of no one field has `root`, or `document`."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in (root, *error['loc']) if part != '') or 'document'}: {error['msg']}"
+        for error in exc.errors(include_url=False, include_input=False)
+    )

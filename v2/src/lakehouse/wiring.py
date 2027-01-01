@@ -39,6 +39,7 @@ from lakehouse.storage.roots import ResolvedRoots, default_bootstrap_file, open_
 if TYPE_CHECKING:
     from lakehouse.install.manifest import InstallManifest
     from lakehouse.ops.doctor import DoctorContext
+    from lakehouse.ops.doctor_hf import StagingSubject
     from lakehouse.services.catalog import CatalogReads
     from lakehouse.services.runs import RunSummary
     from lakehouse.ui.shell import Services
@@ -51,6 +52,7 @@ __all__ = [
     "cache_dir",
     "default_parsers",
     "doctor_context",
+    "local_staging_subject",
     "open_lake",
 ]
 
@@ -155,6 +157,30 @@ def _with_install_credentials(env: Mapping[str, str], manifest: InstallManifest 
     except CredentialsError:
         return chosen
     return trial
+
+
+def local_staging_subject(env: Mapping[str, str]) -> StagingSubject | None:
+    """The lake of the local install of this machine, for the check `hf.staging` of `lakehouse doctor --hf`
+    (delegation spec D19), or None for a machine with no local install. The lake is the lake of the manifest. The
+    environment holds the credentials file of the tasks of the install, so the check has the two tokens that a run of
+    this install reads."""
+    from lakehouse.install.manifest import manifest_path, read_manifest
+    from lakehouse.ops.doctor_hf import StagingSubject
+
+    manifest = read_manifest(manifest_path(env))
+    if manifest is None or manifest.kind != "local":
+        return None
+    lake_env = _with_install_credentials(env, manifest)
+    lake_root, restricted_root = manifest.lake_root, manifest.restricted_root
+
+    def lake() -> Storage:
+        bootstrap = default_bootstrap_file(lake_env)
+        roots = resolve_roots(
+            cli_lake=lake_root, cli_restricted=restricted_root, env=lake_env, bootstrap_file=bootstrap
+        )
+        return open_storage(roots, lake_env)
+
+    return StagingSubject(f"the lake {lake_root} of this install", lake, lake_env)
 
 
 def doctor_context(

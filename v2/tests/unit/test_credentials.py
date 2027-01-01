@@ -17,6 +17,7 @@ from credkit import swap_after_open, swap_before_open
 
 from lakehouse.credentials import (
     CREDENTIALS_FILE_ENV,
+    SECRET_REGISTRY,
     CredentialsError,
     default_credentials_path,
     load_credentials,
@@ -30,7 +31,8 @@ from lakehouse.credentials import (
 from lakehouse.mask import Masker, secret_values
 from lakehouse.schedule.base import check_env
 
-# The spec's list (§4.3), written out by hand: the registry must accept and mask each of these.
+# The spec's list (§4.3) and the staging token of the compute delegation (delegation spec D12), written out by hand:
+# the registry must accept and mask each of these.
 SPEC_NAMES = (
     "LAKEHOUSE_ENCRYPTION_KEY",
     "PINING_FOR_THE_DATA_TOKEN",
@@ -44,7 +46,9 @@ SPEC_NAMES = (
     "GITHUB_TOKEN",
     "HF_LAKE_TEST",
     "LAKEHOUSE_HF_DEPLOY_TOKEN",
+    "LAKEHOUSE_HF_STAGING_TOKEN",
 )
+EXAMPLE = Path(__file__).resolve().parents[2] / "deploy" / "credentials.example"
 VALUE = "fake-value-0123456789abcdef"
 OTHER = "fake-other-fedcba9876543210"
 POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes and owners")
@@ -95,9 +99,45 @@ def _checked(path: Path, *, lake_root: Path | None = None) -> tuple[str, ...]:
 # --- the registry -------------------------------------------------------------------------------------------------
 
 
-def test_registry_holds_the_twelve_secret_names() -> None:
+def test_registry_holds_the_thirteen_secret_names() -> None:
     text = "".join(f"{name}={VALUE}-{index}\n" for index, name in enumerate(SPEC_NAMES))
     assert parse_credentials(text, source="t") == {name: f"{VALUE}-{index}" for index, name in enumerate(SPEC_NAMES)}
+    assert sorted(SECRET_REGISTRY) == sorted(SPEC_NAMES)
+
+
+def test_staging_token_is_a_registry_name() -> None:
+    """Delegation spec D12: the staging token is a secret name of its own. One module reads it, and the entry says
+    what the token is: fine-grained with write on the one staging bucket, and the classic token in the interim."""
+    spec = SECRET_REGISTRY["LAKEHOUSE_HF_STAGING_TOKEN"]
+    assert "delegate/hf.py" in spec.scope
+    assert "fine-grained" in spec.description and "staging bucket" in spec.description
+    assert "classic" in spec.description and "interim" in spec.description
+    assert "local install" in spec.used_by
+
+
+def test_launch_token_names_both_readers() -> None:
+    """Delegation spec D12: the launch token of a fan-out is the job-control token. It has two reader modules, and
+    the local install is one of its places."""
+    spec = SECRET_REGISTRY["LAKEHOUSE_HF_JOBS_TOKEN"]
+    assert "schedule/hf_jobs.py" in spec.scope and "delegate/hf.py" in spec.scope
+    assert "local install" in spec.used_by
+    assert {"HF ops Space", "workstation"} <= set(spec.used_by)  # the places of before stay
+
+
+def test_example_holds_the_staging_token_as_a_comment() -> None:
+    """Delegation spec D12: a release refuses a credentials file with a name that it does not know. So the comment of
+    the staging token in the template names the token and says when its line can go into a file."""
+    lines = EXAMPLE.read_text(encoding="utf-8").splitlines()
+    at = lines.index("LAKEHOUSE_HF_STAGING_TOKEN=")
+    comment: list[str] = []
+    for line in reversed(lines[:at]):
+        if not line.startswith("#"):
+            break
+        comment.append(line)
+    assert any(
+        "LAKEHOUSE_HF_STAGING_TOKEN" in line and "after the install runs release 0.5.0 or later" in line
+        for line in comment
+    )
 
 
 def test_mask_reads_the_registry() -> None:
@@ -338,6 +378,7 @@ def _is_system_icacls(program: str) -> bool:
 def test_a_parse_error_never_echoes_text_that_is_not_a_registry_name() -> None:
     """A mistyped line can hold a value before "=", and no masker knows that value yet: the error names the line and
     the reason, and a name only when it is a registry name (owner decision O12; the security review of PR #676)."""
+    # pragma: allowlist nextline secret
     for line in (f"{VALUE}=x", f" {VALUE}=x", "AKIAFAKEKEYID0123456=x", "export HF_TOKEN=x"):
         with pytest.raises(CredentialsError) as caught:
             parse_credentials(line + "\n", source="t")

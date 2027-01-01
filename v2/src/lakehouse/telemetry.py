@@ -51,10 +51,21 @@ SpanName = Literal[
     "lakehouse.compute.step",
     "lakehouse.compute.match",
     "lakehouse.dbt.model",
+    "lakehouse.delegate.fanout",
+    "lakehouse.delegate.match",
+    "lakehouse.delegate.jobs",
 ]
 #: Span events (telemetry spec B3): the result of one card for one match, a count of items with a reason, and the
-#: totals of one card for one step run.
-EventName = Literal["lakehouse.compute.result", "lakehouse.compute.count", "lakehouse.compute.summary"]
+#: totals of one card for one step run. The three events of a fan-out (delegation spec D17): where the rows of one
+#: card of one match came from, one unit result that the run read, and one row of a job.
+EventName = Literal[
+    "lakehouse.compute.result",
+    "lakehouse.compute.count",
+    "lakehouse.compute.summary",
+    "lakehouse.delegate.source",
+    "lakehouse.delegate.unit",
+    "lakehouse.delegate.job",
+]
 #: Metrics (telemetry spec B1): one counter of items by card, kind and reason.
 MetricName = Literal["lakehouse.compute.items"]
 AttributeName = Literal[
@@ -94,6 +105,46 @@ AttributeName = Literal[
     "lakehouse.error",
     "lakehouse.code_digest",
     "lakehouse.platform_source",
+    # The columns of the four delegate tables that no name above holds (delegation spec D17): a fan-out row, a
+    # source row, a unit row and a job row. A time is an ISO 8601 text, because an attribute holds no time.
+    "lakehouse.delegate.code_id",
+    "lakehouse.delegate.budget_seconds",
+    "lakehouse.delegate.stale_matches",
+    "lakehouse.delegate.job_matches",
+    "lakehouse.delegate.units",
+    "lakehouse.delegate.jobs",
+    "lakehouse.delegate.served_matches",
+    "lakehouse.delegate.compared_matches",
+    "lakehouse.delegate.local_matches",
+    "lakehouse.delegate.no_plan_matches",
+    "lakehouse.delegate.plan_seconds",
+    "lakehouse.delegate.stage_seconds",
+    "lakehouse.delegate.wait_seconds",
+    "lakehouse.delegate.uploaded_bytes",
+    "lakehouse.delegate.comparisons",
+    "lakehouse.delegate.largest_difference",
+    "lakehouse.delegate.differences",
+    "lakehouse.delegate.end_state",
+    "lakehouse.delegate.source",
+    "lakehouse.delegate.unit_seconds",
+    "lakehouse.delegate.period",
+    "lakehouse.delegate.attempt",
+    "lakehouse.delegate.job_id",
+    "lakehouse.delegate.check_seconds",
+    "lakehouse.delegate.build_seconds",
+    "lakehouse.delegate.score_seconds",
+    "lakehouse.delegate.peak_bytes",
+    "lakehouse.delegate.cpu_model",
+    "lakehouse.delegate.row_kind",
+    "lakehouse.delegate.launched_run_id",
+    "lakehouse.delegate.flavor",
+    "lakehouse.delegate.timeout_seconds",
+    "lakehouse.delegate.created_at",
+    "lakehouse.delegate.started_at",
+    "lakehouse.delegate.ended_at",
+    "lakehouse.delegate.end_class",
+    "lakehouse.delegate.rate_usd_per_hour",
+    "lakehouse.delegate.rate_table_date",
 ]
 #: Attributes of the resource: the process that makes the telemetry (telemetry spec B12). `host.arch`,
 #: `host.cpu.model.name` and `os.type` are standard OpenTelemetry names.
@@ -108,7 +159,8 @@ ResourceAttributeName = Literal[
     "host.cpu.model.name",
     "os.type",
 ]
-AttributeValue = str | int
+#: A float is for a time in seconds, a rate and a difference of a comparison (the delegate rows).
+AttributeValue = str | int | float
 
 SPAN_NAMES: Final[frozenset[str]] = frozenset(get_args(SpanName))
 EVENT_NAMES: Final[frozenset[str]] = frozenset(get_args(EventName))

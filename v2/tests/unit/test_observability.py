@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from driverkit import run_group
-from lakekit import LakeKit
+from lakekit import LakeKit, SecondsClock
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 
 from lakehouse import observability
@@ -395,14 +395,6 @@ class _CountingStore:
         return (root, key) in self.objects
 
 
-class _Clock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-
 @pytest.fixture
 def store() -> _CountingStore:
     return _CountingStore()
@@ -451,7 +443,7 @@ def test_a_line_outside_the_loop_is_written_at_once(store: _CountingStore) -> No
 
 
 def test_inside_the_loop_a_line_waits_for_a_tick_after_the_interval(store: _CountingStore) -> None:
-    clock = _Clock()
+    clock = SecondsClock()
     collector = _collector(store, clock=clock)
     collector.hold()
     _emit(collector, "compute match")
@@ -465,7 +457,7 @@ def test_inside_the_loop_a_line_waits_for_a_tick_after_the_interval(store: _Coun
 
 
 def test_the_interval_counts_from_the_oldest_held_line(store: _CountingStore) -> None:
-    clock = _Clock()
+    clock = SecondsClock()
     collector = _collector(store, clock=clock)
     collector.hold()
     _emit(collector, "first")
@@ -500,7 +492,7 @@ def test_the_loop_end_and_a_publish_write_nothing_when_no_line_is_held(store: _C
 def test_the_put_count_of_a_loop_does_not_grow_with_the_matches(store: _CountingStore) -> None:
     def puts(matches: int) -> int:
         store.puts = 0
-        clock = _Clock()
+        clock = SecondsClock()
         collector = _collector(store, clock=clock)
         collector.hold()
         for _ in range(matches):  # the whole loop takes 100 s of the fake clock
@@ -535,7 +527,7 @@ def test_a_failed_write_of_held_lines_keeps_them_for_the_next_write(store: _Coun
 
 def test_a_tick_tries_a_failed_write_again_one_interval_later(store: _CountingStore) -> None:
     # While the bucket does not answer, the loop's ticks must not ask it at every stop check of a scorer.
-    clock = _Clock()
+    clock = SecondsClock()
     collector = _collector(store, clock=clock)
     collector.hold()
     _emit(collector, "first")
@@ -590,7 +582,7 @@ class _LockProbeStore(_CountingStore):
 def test_every_write_of_the_log_object_runs_under_the_handlers_lock() -> None:
     # Two writes cannot overlap and a later write never loses a line: each one holds the lock that `handle` holds
     # around `emit`, whoever asks for it (a line, a tick, a publish, the loop's end).
-    store, clock = _LockProbeStore(), _Clock()
+    store, clock = _LockProbeStore(), SecondsClock()
     collector = _collector(store, clock=clock)
     store.handler = collector
     _emit(collector, "outside the loop")
@@ -635,7 +627,7 @@ def test_the_failed_objects_are_named_with_their_cause_for_the_runs_warning(stor
 
 
 def test_the_cause_of_a_failed_write_is_masked(store: _CountingStore) -> None:
-    secret = "s3cr3t-value-123"  # noqa: S105 - a test fixture value, not a real credential
+    secret = "s3cr3t-value-123"  # noqa: S105 - a test fixture value, not a real credential  # pragma: allowlist secret
     store.fail_text = f"403 for https://bucket.example/object?token={secret}"
     install_secret_masking({"HF_TOKEN": secret})
     try:

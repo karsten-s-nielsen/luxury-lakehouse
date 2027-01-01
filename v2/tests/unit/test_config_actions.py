@@ -4,10 +4,11 @@ page action bypasses dispatch. Actions are gated on the caller's permission (`WR
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from lakekit import LakeKit
+from pagekit import fake_services
 
 from lakehouse.config.model import CompetitionClause
 from lakehouse.services.authz import Principal, Role, Unauthorized
@@ -16,24 +17,15 @@ from lakehouse.services.settings import SettingsService
 from lakehouse.storage.roots import ResolvedRoots
 from lakehouse.ui.actions import ACTION_NAMES, ACTION_OUTCOMES, READ_ONLY_ACTIONS, build_action_registry
 from lakehouse.ui.pages import modules, review, runs, settings
-from lakehouse.ui.shell import Services
 
 _OP = Principal("op", frozenset({Role.OPERATOR}))
 _ANON = Principal(None, frozenset({Role.ANONYMOUS}))
-
-_SERVICE_FIELDS = ("settings", "modules", "filters", "runs", "review", "schedule", "workflows")
-
-
-def _services(**overrides: Any) -> Services:
-    base: dict[str, Any] = {k: cast("Any", object()) for k in _SERVICE_FIELDS}
-    base.update(overrides)
-    return Services(**base)
 
 
 def test_module_toggle_persists(kit: LakeKit) -> None:
     settings = SettingsService(kit.storage, ResolvedRoots(roots=kit.roots, source="cli"))
     settings.save(kit.settings, expected_version=0, operator="setup")  # seed the install defaults (first save)
-    registry = build_action_registry(_services(settings=settings))
+    registry = build_action_registry(fake_services(settings=settings))
     before = {m.module_id: m.active for m in settings.load()[0].modules}
     target = "statsbomb_public"
 
@@ -59,7 +51,7 @@ def test_preview_diffs_the_draft_no_write_private_operator_only() -> None:
     360 option against the saved filter — not a re-listing of the tournaments. It is an operator-only (VIEW_PRIVATE)
     read: it writes nothing, and an anonymous caller is refused."""
     fake = _FakeFilters()
-    registry = build_action_registry(_services(filters=fake))
+    registry = build_action_registry(fake_services(filters=fake))
     clause = CompetitionClause(competition_id="43", seasons=["281"])
 
     result = registry.dispatch(
@@ -94,7 +86,7 @@ class _FakeRuns:
 
 def test_run_now_nonblocking() -> None:
     fake = _FakeRuns()
-    registry = build_action_registry(_services(runs=fake))
+    registry = build_action_registry(fake_services(runs=fake))
 
     assert registry.dispatch("on_run_now", _OP) == "started"  # returns at once, never blocks
     assert fake.n == 1
@@ -113,7 +105,7 @@ class _FakeSchedule:
 
 def test_schedule_save_through_dispatch() -> None:
     fake = _FakeSchedule()
-    registry = build_action_registry(_services(schedule=fake))
+    registry = build_action_registry(fake_services(schedule=fake))
 
     registry.dispatch("on_save_schedule", _OP, cron="@daily", enabled=True, expected_version=3)
     registry.dispatch("on_pause_schedule", _OP, cron="@daily", expected_version=4)
@@ -144,7 +136,7 @@ class _FakeReview:
 
 def test_review_decisions_through_dispatch() -> None:
     fake = _FakeReview()
-    registry = build_action_registry(_services(review=fake))
+    registry = build_action_registry(fake_services(review=fake))
 
     registry.dispatch("on_accept_recommended", _OP, entity=None, batch_filter=None)
     registry.dispatch("on_undo_batch", _OP, batch_id="b1")
@@ -160,7 +152,7 @@ def test_review_decisions_through_dispatch() -> None:
 def test_no_page_action_bypasses_dispatch() -> None:
     from lakehouse.ui.template import action_names
 
-    registry = build_action_registry(_services())
+    registry = build_action_registry(fake_services())
     used: set[str] = set()
     for page in (modules, runs, review, settings):  # filters folded into modules (F7); schedule into settings (F8)
         tokens = set(action_names(page.CONFIG))  # the actions the page declares (its Buttons), not markup grep

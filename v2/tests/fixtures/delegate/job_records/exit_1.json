@@ -1,0 +1,7 @@
+{
+  "stage": "ERROR",
+  "message": "Job failed with exit code: 1. Reason: Error",
+  "created_at": "2026-10-20T02:35:27.261000+00:00",
+  "started_at": "2026-10-20T02:35:32.600000+00:00",
+  "finished_at": "2026-10-20T02:45:46.537000+00:00"
+}

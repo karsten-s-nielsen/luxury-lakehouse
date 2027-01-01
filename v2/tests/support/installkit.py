@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,3 +94,11 @@ def json_lines(output: str) -> list[dict[str, Any]]:
             if isinstance(parsed, dict):
                 found.append(cast("dict[str, Any]", parsed))
     return found
+
+
+def folder_link(link: Path, target: Path) -> None:
+    """Make a link to a folder: a junction on Windows, which needs no right of an administrator."""
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)  # noqa: S603, S607
+    else:
+        link.symlink_to(target, target_is_directory=True)

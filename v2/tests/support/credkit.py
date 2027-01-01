@@ -1,16 +1,48 @@
 """Test helpers for credentials files (local-install plan Tasks 2 and 3): a file that only the current user can read,
-made the real way on each OS, so a test exercises the loader's own checks instead of a stub."""
+made the real way on each OS, so a test exercises the loader's own checks instead of a stub. `token_readers` finds
+the modules that read a token from the environment, for the tests that confine a token to its modules."""
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Final
 
 import pytest
 
 import lakehouse.credentials as credentials
+
+_SOURCE: Final = Path(credentials.__file__).resolve().parent
+
+
+def reads_token(source: str, constant: str, name: str) -> bool:
+    """Whether a module READS the environment variable `name`: by its shared `constant`, or by the literal as the key
+    of a lookup (`env.get("…")`, `os.environ["…"]`). A module that only NAMES the secret in a text for the operator
+    does not read it. Nor does the declaration of the secret registry, `SecretSpec("…", …)` (`credentials.py`,
+    local-install spec §4.3): it names every secret for the masking and the loader, and it never uses one."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Name) and node.id == constant:
+            return True
+        if isinstance(node, ast.Call):
+            declares = isinstance(node.func, ast.Name) and node.func.id == "SecretSpec"
+            if not declares and any(isinstance(arg, ast.Constant) and arg.value == name for arg in node.args):
+                return True
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == name:
+            return True
+    return False
+
+
+def token_readers(constant: str, name: str) -> set[str]:
+    """The modules of the program that read the environment variable `name` (`reads_token`), as paths below
+    `src/lakehouse`."""
+    return {
+        path.relative_to(_SOURCE).as_posix()
+        for path in _SOURCE.rglob("*.py")
+        if reads_token(path.read_text(encoding="utf-8"), constant, name)
+    }
 
 
 def make_owner_only(path: Path) -> None:

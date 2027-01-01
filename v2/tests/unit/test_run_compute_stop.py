@@ -11,37 +11,21 @@ import logging
 from typing import Any
 
 import pytest
+from computekit import run_fake
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 
 import lakehouse.runs.run as run_module
 from lakehouse.catalog.reader import CatalogReader
 from lakehouse.compute.base import COMPUTE_L1_SELECT, ComputeOutcome
 from lakehouse.runs.dbt import DbtResult
-from lakehouse.runs.run import RunResult, run_ingestion
+from lakehouse.runs.run import RunResult
 from lakehouse.telemetry import set_log_holder
 
 MODULE = "idsse_public"
 
 
-def _adapter() -> FakeAdapter:
-    natives = ("J03WPY", "J03WMX")
-    files = {(native, "events"): f"{native}-a\n{native}-b".encode() for native in natives}
-    return FakeAdapter(MODULE, "idsse", "public", [entry(MODULE, native) for native in natives], files)
-
-
 def _run(kit: LakeKit, flag: dict[str, bool], **kwargs: Any) -> RunResult:
-    save_settings(kit.storage, [active(MODULE)])
-    return run_ingestion(
-        storage=kit.storage,
-        trigger="cli",
-        adapters={MODULE: _adapter()},
-        parsers={"idsse": FakeParser("idsse")},
-        now=lambda: NOW,
-        work_dir=kit.base / "work",
-        stop=lambda: flag["stop"],
-        **kwargs,
-    )
+    return run_fake(kit, stop=lambda: flag["stop"], **kwargs)
 
 
 def _dbt(order: list[Any], flag: dict[str, bool], *, stop_on: str | None = None) -> Any:

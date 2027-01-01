@@ -7,9 +7,10 @@ dimension tables with dbt. The design is in `docs/specs/2026-10-26-v2-ingestion-
 ## Architecture
 
 Open [`architecture.html`](architecture.html) in a browser to explore the C4 diagrams (System Context, Containers,
-Components for the Ops Space and the Job, the run and deploy flows, and the Hugging Face and local deployments, with
-the install toolkit: the `lakehouse` CLI, the process wrapper, the credentials file and the install config). The source
-is [`architecture.dsl`](architecture.dsl) (Structurizr DSL).
+Components for the Ops Space and the Job, the run, delegation and deploy flows, and the Hugging Face and local
+deployments, with the install toolkit: the `lakehouse` CLI, the process wrapper, the credentials file and the install
+config, and with the staging bucket and the worker jobs of a compute delegation). The source is
+[`architecture.dsl`](architecture.dsl) (Structurizr DSL).
 
 ## Install
 
@@ -198,8 +199,15 @@ and the token setup are in [`docs/ops/deploy.md`](docs/ops/deploy.md); failures 
 | `lakehouse sweep --allow-large` | Repeats a cleanup that stopped because it would delete more than 10 % of the files. Check the list first. |
 | `lakehouse decisions export <file>` | Writes the review decisions (must-link and cannot-link) to a JSON file. |
 | `lakehouse decisions import <file>` | Adds the decisions of an exported file. |
+| `lakehouse delegate prove --sample` | Computes the smallest and the largest match of each provider in HF Jobs, and compares the rows with the rows of the lake. It writes no row to the lake. |
+| `lakehouse delegate purge` | Cancels the jobs of this lake and empties its staging bucket. It asks for the name of the bucket first. |
 
 `reparse` needs the raw archive (`config set raw_archive true` before the runs that download the data).
+
+The two `delegate` commands belong to the compute delegation (ADR-023): with `delegate.mode hf`, a run gives the
+tracking computes of its stale matches to parallel HF Jobs and writes the same rows. Off is the default, and with
+`off` a run computes everything itself. `docs/ops/deploy.md`, "Compute delegation to HF Jobs", has the settings, the
+two tokens, the first use and the rollback order.
 
 On an HF lake, `restore`, `relocate` and `sweep --allow-large` run only inside an HF Job that the owner launches with
 the gateway key. Without the key, they stop before they write anything.

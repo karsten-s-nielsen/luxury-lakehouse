@@ -9,6 +9,10 @@ and the CLI can both write). A stale save raises `StaleSaveError`, which names t
 A key that v2 no longer reads (`config/retired.py`) is dropped on load, with one warning that names it, so a lake's
 config keeps loading after the release that retired the key; `prune` saves the config without it (local-install
 spec §13.3).
+
+A block that a release added stops a release before it: `Settings` forbids an unknown key, and each save writes
+every block. `prune_block` saves the config without one such block, as a step of a rollback order (delegation spec
+D18; `docs/ops/deploy.md`, "Delegation: the rollback order").
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any, Final, cast
@@ -30,7 +34,7 @@ from lakehouse.errors import ConflictError, StaleSaveError
 from lakehouse.storage.base import Storage
 from lakehouse.storage.roots import normalise_root
 
-__all__ = ["CONFIG_KEY", "HISTORY_PREFIX", "ConfigLock", "ConfigStore", "ConfigVersionInfo"]
+__all__ = ["CONFIG_KEY", "HISTORY_PREFIX", "PRUNABLE_BLOCKS", "ConfigLock", "ConfigStore", "ConfigVersionInfo"]
 
 CONFIG_KEY: Final = "config/settings.json"
 HISTORY_PREFIX: Final = "config/history/"
@@ -40,6 +44,21 @@ _LOCK_TIMEOUT_S: Final = 30.0
 _FIRST_SAVE: Final = "first save"
 # the standard logger: `lakehouse.logging` reaches the masker, and the config is below it
 _log = logging.getLogger("lakehouse.config.store")
+
+
+def _delegate_in_use(settings: Settings) -> str | None:
+    """Why the `delegate` block must stay: a lake that delegates would stop to delegate without a word."""
+    if settings.delegate.mode == "off":
+        return None
+    return (
+        f"delegate.mode is '{settings.delegate.mode}': this lake delegates computes. First "
+        "`lakehouse config set delegate.mode off`, then prune the block"
+    )
+
+
+# The blocks that `prune_block` can remove: each is named in a rollback order of `docs/ops/deploy.md`. The value
+# says why the block of a lake must stay, or None when it can go.
+PRUNABLE_BLOCKS: Final[Mapping[str, Callable[[Settings], str | None]]] = {"delegate": _delegate_in_use}
 
 _registry_lock = threading.Lock()
 _process_locks: dict[str, threading.Lock] = {}
@@ -158,6 +177,13 @@ class ConfigStore:
         except ValidationError as exc:
             raise ValueError(f"{CONFIG_KEY} is not a valid config (check its schema_version): {exc}") from exc
 
+    def _saved(self) -> _Document:
+        """The saved document as it is. Before the first save, raise `FileNotFoundError`."""
+        document = self._read_saved()
+        if document is None:
+            raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY}): save the install defaults first")
+        return document
+
     def _read(self) -> _Document | None:
         document = self._read_saved()
         return None if document is None else self._checked(document, CONFIG_KEY)
@@ -183,9 +209,7 @@ class ConfigStore:
     def load(self) -> tuple[Settings, int]:
         """The saved config and its version. A retired key is dropped, with one warning that names it. Before the
         first save, raise `FileNotFoundError`."""
-        document = self._read_saved()
-        if document is None:
-            raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY}): save the install defaults first")
+        document = self._saved()
         for key in retired_keys_in(document.settings):
             _log.warning(
                 "retired config key",
@@ -196,9 +220,7 @@ class ConfigStore:
     def retired_keys(self) -> list[str]:
         """The retired keys that the saved config still holds (`doctor` warns; `prune` removes them). Before the first
         save, raise `FileNotFoundError`."""
-        document = self._read_saved()
-        if document is None:
-            raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY})")
+        document = self._saved()
         return retired_keys_in(document.settings)
 
     def prune(self, *, operator: str) -> int:
@@ -207,15 +229,42 @@ class ConfigStore:
         if not operator:
             raise ValueError("a config save needs the operator's name")
         with self._lock:
-            document = self._read_saved()
-            if document is None:
-                raise FileNotFoundError(f"no config saved yet in this lake ({CONFIG_KEY})")
+            document = self._saved()
             found = retired_keys_in(document.settings)
             if not found:
                 return document.version
             pruned = self._checked(document, CONFIG_KEY)
             changes = [f"{key}: removed ({RETIRED_KEYS[key]})" for key in found]
             return self._write(pruned.settings, version=document.version + 1, operator=operator, changes=changes)
+
+    def holds_block(self, block: str) -> bool:
+        """Whether the saved config holds the block `block` (`prune_block` removes it). Before the first save, raise
+        `FileNotFoundError`."""
+        document = self._saved()
+        return block in document.settings
+
+    def prune_block(self, block: str, *, operator: str) -> int:
+        """Save the config without the block `block` (`lakehouse config prune --block`, delegation spec D18): the new
+        version, or the current one when the saved config holds no such block (then nothing is written). Every other
+        key stays as it is saved. This release still loads the result: the block then has its defaults. A release
+        without the block refuses a saved config that holds it, so a rollback to such a release needs this save
+        first. A block that the lake uses is refused with the step that comes before (`PRUNABLE_BLOCKS`). The next
+        save of this release writes the block again."""
+        if not operator:
+            raise ValueError("a config save needs the operator's name")
+        in_use = PRUNABLE_BLOCKS.get(block)
+        if in_use is None:
+            raise ValueError(f"{block!r} is no block that a rollback order names: {', '.join(sorted(PRUNABLE_BLOCKS))}")
+        with self._lock:
+            document = self._saved()
+            if block not in document.settings:
+                return document.version
+            refusal = in_use(Settings.model_validate(self._checked(document, CONFIG_KEY).settings))
+            if refusal is not None:
+                raise ValueError(f"the block {block!r} is not removed: {refusal}")
+            settings = {key: value for key, value in document.settings.items() if key != block}
+            changes = [f"{block}: removed (for a rollback to a release without the block)"]
+            return self._write(settings, version=document.version + 1, operator=operator, changes=changes)
 
     def _write(self, settings: dict[str, Any], *, version: int, operator: str, changes: list[str]) -> int:
         document = _Document(

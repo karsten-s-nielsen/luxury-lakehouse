@@ -11,8 +11,8 @@ import json
 from typing import Any
 
 import pytest
+from computekit import run_fake
 from lakekit import LakeKit
-from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings
 
 import lakehouse.runs.run as run_module
 from lakehouse.catalog.maintenance import MaintenanceReport, TableMaintenance
@@ -20,28 +20,9 @@ from lakehouse.catalog.reader import CatalogReader
 from lakehouse.errors import GuardStopError
 from lakehouse.runs.dbt import DbtResult
 from lakehouse.runs.history import read_table
-from lakehouse.runs.run import RunResult, exit_code, run_ingestion
+from lakehouse.runs.run import exit_code
 
 MODULE = "idsse_public"
-
-
-def _adapter() -> FakeAdapter:
-    natives = ("J03WPY", "J03WMX")
-    files = {(native, "events"): f"{native}-a\n{native}-b".encode() for native in natives}
-    return FakeAdapter(MODULE, "idsse", "public", [entry(MODULE, native) for native in natives], files)
-
-
-def _run(kit: LakeKit, **kwargs: Any) -> RunResult:
-    save_settings(kit.storage, [active(MODULE)])
-    return run_ingestion(
-        storage=kit.storage,
-        trigger="cli",
-        adapters={MODULE: _adapter()},
-        parsers={"idsse": FakeParser("idsse")},
-        now=lambda: NOW,
-        work_dir=kit.base / "work",
-        **kwargs,
-    )
 
 
 def _dbt_into(order: list[str]) -> Any:
@@ -68,7 +49,7 @@ def test_maintenance_runs_after_dbt_before_cleanup(kit: LakeKit, monkeypatch: py
 
     monkeypatch.setattr(run_module, "maintain_tables", maintain)
     monkeypatch.setattr(run_module, "run_cleanup", cleanup)
-    assert _run(kit, dbt=_dbt_into(order)).status == "ok"
+    assert run_fake(kit, dbt=_dbt_into(order)).status == "ok"
     assert order == ["dbt", "maintain", "cleanup"]
     assert budgets == [300.0]  # the saved setting's default
 
@@ -80,7 +61,7 @@ def test_no_maintenance_on_a_stopped_run(kit: LakeKit, monkeypatch: pytest.Monke
         calls.append("maintain")
 
     monkeypatch.setattr(run_module, "maintain_tables", spy)
-    _run(kit, dbt=None, stop=lambda: True)
+    run_fake(kit, dbt=None, stop=lambda: True)
     assert calls == []
 
 
@@ -89,7 +70,7 @@ def test_maintenance_guard_stop_fails_the_run(kit: LakeKit, monkeypatch: pytest.
         raise GuardStopError("bronze tables without auto_compact = false: skillcorner_tracking_players")
 
     monkeypatch.setattr(run_module, "maintain_tables", guard)
-    result = _run(kit, dbt=None)
+    result = run_fake(kit, dbt=None)
     assert (result.status, exit_code(result)) == ("failed", 1)
     with CatalogReader(kit.storage).session() as conn:
         errors = read_table(conn, "ops_errors")
@@ -110,6 +91,6 @@ def test_catalog_totals_carry_the_maintenance(
         return report
 
     monkeypatch.setattr(run_module, "maintain_tables", fixed)
-    _run(kit, dbt=None)
+    run_fake(kit, dbt=None)
     [totals] = [json.loads(line) for line in capsys.readouterr().out.splitlines() if '"catalog totals"' in line]
     assert (totals["merged_files"], totals["merge_ms"]) == (39, 21)

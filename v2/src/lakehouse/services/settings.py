@@ -39,6 +39,15 @@ class SettingsService:
         """Save the config without its retired keys: the new version, or the current one when none is left."""
         return self._store.prune(operator=operator)
 
+    def holds_block(self, block: str) -> bool:
+        """Whether the saved config holds the block `block` (delegation spec D18)."""
+        return self._store.holds_block(block)
+
+    def prune_block(self, block: str, *, operator: str) -> int:
+        """Save the config without the block `block`, for a rollback to a release without it: the new version, or
+        the current one when the saved config holds no such block."""
+        return self._store.prune_block(block, operator=operator)
+
     def save(self, draft: Settings, *, expected_version: int, operator: str) -> int:
         return self._store.save(draft, expected_version=expected_version, operator=operator)
 

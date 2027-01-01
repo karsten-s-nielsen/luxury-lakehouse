@@ -33,7 +33,7 @@ from lakehouse.ui.pages._monitoring_data import (
     STEPS_NOTE,
     dependency_note,
     dependency_text,
-    spend_line,
+    run_spend_line,
     step_dict,
 )
 from lakehouse.ui.template import (
@@ -272,7 +272,8 @@ def _fill_detail(state: Any, services: Services, summary: RunSummary) -> None:
     rows = services.runs.task_rows(summary.run_id)
     dependency = services.runs.dependency(summary.run_id)
     # the spend line can hold an error text of the run object: the page shows it as it is written
-    state.runs_detail_header = f"Started {utc_text(summary.started_at)}.\n\n{plain(spend_line(rows))}"
+    spend = run_spend_line(services.runs, summary.run_id, rows)
+    state.runs_detail_header = f"Started {utc_text(summary.started_at)}.\n\n{plain(spend)}"
     state.runs_detail_steps = table_columns([step_dict(row) for row in rows], STEP_HEADERS)
     state.runs_detail_summary = dependency_text(dependency)
     state.runs_detail_dbt = table_columns(

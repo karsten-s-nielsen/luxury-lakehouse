@@ -1,7 +1,7 @@
 """The task environment and the wrapper command of a local install (local-install spec §5, §7, §8; plan Task 8).
 
 The breaks these catch: a task environment built from whatever the installing shell held (the CLI and the web
-composition then differ, and the web's holds secrets: `wiring.py`, spec §3.5); a task that names a credentials file
+composition then differ, and the web's holds secrets, see `wiring.py`, spec §3.5); a task that names a credentials file
 that the install does not have (the default-path rule then cannot apply); and a task command that runs the CLI
 directly instead of under the wrapper, so its output and its failures are lost (the Mac's nightly today).
 """
@@ -15,9 +15,11 @@ from pathlib import Path
 
 import pytest
 from clikit import Cli, FakeBackend, backend_factory
+from credkit import write_credentials
 
 import lakehouse.schedule.base as schedule_base
 import lakehouse.service.base as service_base
+from lakehouse.config.store import ConfigStore
 from lakehouse.credentials import CREDENTIALS_FILE_ENV, SECRET_REGISTRY
 from lakehouse.install.manifest import InstallManifest, manifest_path, read_manifest, write_manifest
 from lakehouse.install.taskenv import (
@@ -29,11 +31,12 @@ from lakehouse.install.taskenv import (
     task_command,
     task_environment,
 )
+from lakehouse.ops.doctor_hf import HF_CHECK_IDS
 from lakehouse.schedule.base import default_command
 from lakehouse.service.base import WEB_CHILD, service_command
 from lakehouse.services.catalog import CatalogReads
 from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
-from lakehouse.wiring import build_services, doctor_context, open_lake
+from lakehouse.wiring import build_services, doctor_context, local_staging_subject, open_lake
 from lakehouse.wrapper.release import SAFE_PATH
 
 ROOT = Path(sys.executable).parent / "install"  # an absolute folder on every OS
@@ -218,7 +221,7 @@ def test_the_cli_and_the_web_composition_build_the_same_task_environment(tmp_pat
         "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "config"),
         "LAKEHOUSE_CACHE_DIR": str(tmp_path / "cache"),
         "TMPDIR": str(tmp_path / "tmp"),
-        "LAKEHOUSE_SESSION_SECRET": "fake-session-secret-0123456789",
+        "LAKEHOUSE_SESSION_SECRET": "fake-session-secret-0123456789",  # pragma: allowlist secret
         "PINING_FOR_THE_DATA_TOKEN": "fake-pining-token-0123456789",
         "HF_TOKEN": "fake-hf-token-0123456789",
     }
@@ -235,3 +238,57 @@ def test_the_cli_and_the_web_composition_build_the_same_task_environment(tmp_pat
     assert cli_env == web_env
     assert not set(web_env) & set(SECRET_REGISTRY)
     assert web_env["TMPDIR"] == str(tmp_path / "tmp")
+
+
+# the lakes of `lakehouse doctor --hf` (delegation spec D19; delegation plan Task 12)
+
+_JOBS_NAME, _STAGING_NAME = "LAKEHOUSE_HF_JOBS_TOKEN", "LAKEHOUSE_HF_STAGING_TOKEN"
+
+
+def test_doctor_hf_gets_the_lake_and_the_tokens_of_the_local_install(tmp_path: Path) -> None:
+    """Ruling T12-7: `hf.staging` checks the lake of the local install as a run of that install uses it: the lake of
+    the manifest, with the two tokens of the credentials file of its tasks. The environment of the command does not
+    hold them. The break: a check with the tokens of the shell, which passes on a workstation and says nothing about
+    the nightly."""
+    env, _root = _initialised(tmp_path, schedule=False)
+    assert local_staging_subject({"LAKEHOUSE_CONFIG_DIR": str(tmp_path / "no-install")}) is None  # no install, no lake
+    manifest = read_manifest(manifest_path(env))
+    assert manifest is not None
+    values = {_JOBS_NAME: "fake-launch-0123456789abcdef", _STAGING_NAME: "fake-staging-0123456789abcdef"}
+    text = "".join(f"{name}={value}\n" for name, value in values.items())
+    credentials = write_credentials(tmp_path / "secrets" / "credentials.env", text)
+    write_manifest(manifest_path(env), manifest.model_copy(update={"credentials_file": str(credentials)}))
+    subject = local_staging_subject(env)
+    assert subject is not None and manifest.lake_root in subject.name
+    assert {name: subject.env.get(name) for name in values} == values
+    assert not set(values) & set(env)  # the environment of the command is not changed
+    assert ConfigStore(subject.open_lake()).load()[0].delegate.mode == "off"  # the lake of the manifest opens
+
+
+def test_doctor_hf_on_a_machine_with_no_hosts_file(tmp_path: Path) -> None:
+    """Rulings T12-7 and T12-8, with the real composition of the CLI: a machine with a local install and no hosts
+    file (the Mac Mini). The six checks of the HF target skip with the reason, and `hf.staging` reads the lake of the
+    local install. No call goes to the Hub here: the lake does not delegate, and then its credentials file has no
+    token. The break: `lakehouse doctor --hf` that ends with a usage error on the one machine that delegates."""
+    env = {
+        "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "config"),
+        "APPDATA": str(tmp_path / "appdata"),  # the config folder of the user, on each OS: it holds no hosts file
+        "HOME": str(tmp_path / "home"),
+    }
+    run = Cli(env)
+    assert run("init", "--lake", str(tmp_path / "lake"))[0] == 0
+    manifest = read_manifest(manifest_path(env))
+    assert manifest is not None
+    code, lines = run("doctor", "--hf", "--json")
+    results = {line["id"]: line for line in lines}
+    assert code == 0 and list(results) == list(HF_CHECK_IDS)
+    for check in HF_CHECK_IDS[:-1]:
+        assert results[check]["result"] == "skip" and "no hosts file" in results[check]["detail"], results[check]
+    staging = results["hf.staging"]
+    assert staging["result"] == "skip" and manifest.lake_root in staging["detail"] and "off" in staging["detail"]
+    for key, value in (("delegate.hf.namespace", "owner"), ("delegate.hf.bucket", "staging"), ("delegate.mode", "hf")):
+        assert run("config", "set", key, value)[0] == 0
+    code, lines = run("doctor", "--hf", "--json")
+    staging = next(line for line in lines if line["id"] == "hf.staging")
+    assert code == 0 and staging["result"] == "skip", staging
+    assert _JOBS_NAME in staging["detail"] and _STAGING_NAME in staging["detail"]

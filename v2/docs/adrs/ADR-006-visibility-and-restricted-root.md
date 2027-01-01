@@ -3,6 +3,8 @@
 ## Status
 
 Accepted (2026-10-26). Owner decisions §29.2, §29.6, §29.7, §29.10, §29.11, §29.12 and §29.14 (spec §9).
+Amended 2026-12-30 (see the amendment at the end): the private staging bucket of a compute delegation is one
+further place of a copy of the bronze rows of a private match.
 
 ## Context
 
@@ -50,3 +52,25 @@ Accepted (2026-10-26). Owner decisions §29.2, §29.6, §29.7, §29.10, §29.11,
   services layer shows this as an error, never as missing data.
 - Move records are pruned only after an event (no kept version names the old key and DuckLake no longer tracks it),
   never after a fixed time.
+
+## Amendment (2026-12-30, compute delegation cycle)
+
+Spec `docs/specs/2026-12-29-v2-compute-delegation-design.md` (D13, D21, R33; owner decisions P4 and P16 of
+2026-12-29) and ADR-023. This amendment extends the item "Two roots".
+
+The restricted root is still the only place of a private match in a lake. A run with `delegate.mode: hf` uploads
+the stored input of a stale match to the private staging bucket of its lake, for public and for private matches in
+the same way. That bucket is the one further place of a copy of the bronze rows of a private match. The copy holds
+names of persons and native ids.
+
+- **Private or nothing.** Before every upload and every launch the run reads the privacy of the bucket. A bucket
+  that is not private stops the fan-out with the error `delegate_not_private`, and nothing is uploaded.
+- **One lake, one bucket.** The bucket holds an owner mark with the id of its lake. A run of another lake stops
+  with the error `delegate_wrong_lake`.
+- **Only while the copy is current.** Each opening of a fan-out deletes a stored part whose address is not the
+  present address of its match, or whose match the lake no longer has. `lakehouse delegate purge` deletes every
+  staged object of the lake.
+- **No job holds a token.** A worker job reads the bucket through a read-only mount and reaches no lake.
+
+A visibility move does not touch the bucket: the stored part of a match has the same place for a public and for a
+private match, and the next opening of a fan-out cleans what is not current.

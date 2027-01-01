@@ -13,6 +13,7 @@ from importlib import import_module
 from types import SimpleNamespace
 from typing import Any
 
+from lakehouse.observability import JobSpend
 from lakehouse.ui import shell
 from lakehouse.ui.pages import monitoring
 
@@ -71,7 +72,10 @@ def _runs_double(recorder: list[object]) -> SimpleNamespace:
     def dependency(run_id: str) -> object:
         return record(SimpleNamespace(run_edges=[("bronze", "dbt")], dbt_edges=[("stg_runs", "mart_runs")], note=None))
 
-    return SimpleNamespace(history=history, task_rows=task_rows, dependency=dependency)
+    def job_spend(run_id: str) -> object:
+        return record(JobSpend(usd=0.11, final=False, jobs=3))
+
+    return SimpleNamespace(history=history, task_rows=task_rows, dependency=dependency, job_spend=job_spend)
 
 
 def test_monitoring_refresh_binds_no_match_identity() -> None:
@@ -82,3 +86,4 @@ def test_monitoring_refresh_binds_no_match_identity() -> None:
     assert "match_key" not in blob and "native_match_id" not in blob, (
         "monitoring declares reads_match_data=False but a value it read or bound carries a match identity"
     )
+    assert "HF Jobs: at most 0.1100 USD" in blob  # the page read the job spend of the run, and bound its line

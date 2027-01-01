@@ -26,7 +26,21 @@ from typing import TYPE_CHECKING, Any, cast
 import duckdb
 import pyarrow as pa
 import pytest
-from driverkit import Row, StoringWriter, collected_lines, collected_spans, fake_catalog, tracking_lake
+from driverkit import (
+    EINTR_TEXT,
+    KEY_SCHEMA,
+    Produce,
+    Recorded,
+    Row,
+    StoringWriter,
+    bronze,
+    collected_lines,
+    collected_spans,
+    eintr,
+    fake_catalog,
+    tally,
+    tracking_lake,
+)
 from lakekit import LakeKit
 
 import lakehouse.catalog.working as working_module
@@ -37,7 +51,6 @@ from lakehouse.compute.base import (
     ComputeOutcome,
     GroupMember,
     GroupResult,
-    MatchBronze,
     SkipReason,
     run_compute,
     run_per_match_group,
@@ -52,29 +65,13 @@ if TYPE_CHECKING:
     from lakehouse.bronze.writers import BronzeWriter
 
 NOW = datetime(2026, 12, 22, 11, 47, tzinfo=UTC)
-#: DuckDB's text of 2026-12-22 in its real form: the lake's folder, a DuckLake data file, the cause last. The file
-#: name is not a real one.
-EINTR_TEXT = (
-    'IO Error: Cannot open file "/Volumes/Development/lakehouse/lake/data/main/gradientsports_matches/'
-    'ducklake-00000000-0000-7000-8000-000000000001.parquet": Interrupted system call'
-)
 MISSING_TEXT = 'IO Error: Cannot open file "/lake/data/main/idsse_matches/x.parquet": No such file or directory'
-_SCHEMA = pa.schema([pa.field("canonical_match_key", pa.int64())])
 _RUN_LOGGER = "lakehouse.runs.run"
-
-
-def _eintr() -> duckdb.IOException:
-    return duckdb.IOException(EINTR_TEXT)
 
 
 def _eintr_at(path: str) -> duckdb.IOException:
     """An interrupted open of the file `path`, so that each try of a test can have its own text."""
     return duckdb.IOException(f'IO Error: Cannot open file "{path}": {INTERRUPTED}')
-
-
-def _bronze(rows: int) -> MatchBronze:
-    table = pa.table({"canonical_match_key": pa.array([0] * rows, pa.int64())})
-    return MatchBronze(data=table, source_hash="h" * 16)
 
 
 class _Writes:
@@ -107,7 +104,7 @@ class _Clock:
 
 
 @dataclass
-class _Ran:
+class _Ran(Recorded):
     """What one call of the loop left behind."""
 
     outcomes: dict[str, ComputeOutcome]
@@ -117,37 +114,6 @@ class _Ran:
     spans: list[Any]
     lines: list[logging.LogRecord]
     written_after: list[int] = field(default_factory=list[int])  # the count of ended spans at each `on_written`
-
-    def of(self, kind: str) -> list[dict[str, Any]]:
-        return [error for error in self.errors if error["kind"] == kind]
-
-    def results(self) -> dict[str, list[dict[str, Any]]]:
-        """Each card's result events of the visit spans. One result event gives one row of `ops_card_matches`."""
-        found: dict[str, list[dict[str, Any]]] = {}
-        for event in self._events("lakehouse.compute.result"):
-            found.setdefault(str(event["lakehouse.card"]), []).append(event)
-        return found
-
-    def counts(self) -> list[tuple[str, str, str, int]]:
-        """Each count event of the visit spans as (card, kind, reason, items), sorted."""
-        return sorted(
-            (
-                str(event["lakehouse.card"]),
-                str(event["lakehouse.kind"]),
-                str(event["lakehouse.reason"]),
-                int(event["lakehouse.items"]),
-            )
-            for event in self._events("lakehouse.compute.count")
-        )
-
-    def visits(self) -> list[Any]:
-        return [span for span in self.spans if span.name == "lakehouse.compute.match"]
-
-    def _events(self, name: str) -> list[dict[str, Any]]:
-        return [dict(event.attributes or {}) for span in self.visits() for event in span.events if event.name == name]
-
-
-Produce = Callable[[Any, int, Visit], Mapping[str, GroupResult]]
 
 
 def _loop(
@@ -179,7 +145,7 @@ def _loop(
         outcomes = run_per_match_group(
             cat if cat is not None else fake_catalog(),
             step="+".join(members),
-            members=tuple(GroupMember(name, f"{name}_values", _SCHEMA) for name in members),
+            members=tuple(GroupMember(name, f"{name}_values", KEY_SCHEMA) for name in members),
             matches=list(matches),
             match_key_of=int,
             produce=produce,
@@ -195,23 +161,12 @@ def _loop(
     return ran
 
 
-def _tally(outcome: ComputeOutcome) -> tuple[int, int, int, int, int]:
-    """(matches, rows, empty, failed, deferred) of one outcome."""
-    return (
-        outcome.matches,
-        outcome.rows,
-        outcome.empty_matches,
-        outcome.failed_matches,
-        outcome.deferred_matches,
-    )
-
-
 # --- the test of the error, and the repeat of one call ---------------------------------------------------------------
 
 
 def test_only_duckdbs_io_error_with_the_text_is_an_interrupted_open() -> None:
     assert INTERRUPTED == "Interrupted system call"
-    assert is_interrupted_open(_eintr())
+    assert is_interrupted_open(eintr())
     assert not is_interrupted_open(duckdb.IOException(MISSING_TEXT))  # a missing file fails at once, as before
     assert not is_interrupted_open(duckdb.InvalidInputException(f"Wrong encryption key: {INTERRUPTED}"))
     # Python repeats its own interrupted call (PEP 475): one that reaches this code is not DuckDB's open
@@ -225,7 +180,7 @@ def test_a_call_is_repeated_after_one_second_and_after_five() -> None:
     def call() -> str:
         calls.append(1)
         if len(calls) < 3:
-            raise _eintr()
+            raise eintr()
         return "read"
 
     assert repeat_interrupted(call, told=lambda tries, text: told.append((tries, text)), sleep=sleeps.append) == "read"
@@ -238,7 +193,7 @@ def test_the_error_of_the_last_try_goes_to_the_caller() -> None:
 
     def call() -> str:
         calls.append(1)
-        raise _eintr()
+        raise eintr()
 
     with pytest.raises(duckdb.IOException, match=INTERRUPTED):
         repeat_interrupted(call, told=lambda tries, text: told.append((tries, text)), sleep=sleeps.append)
@@ -263,7 +218,7 @@ def test_another_error_in_the_second_try_ends_the_repeat_and_is_told() -> None:
     def call() -> int:
         calls.append(1)
         if len(calls) == 1:
-            raise _eintr()
+            raise eintr()
         raise duckdb.IOException(MISSING_TEXT)
 
     with pytest.raises(duckdb.IOException, match="No such file"):
@@ -300,15 +255,15 @@ def test_an_interrupted_open_in_a_visit_succeeds_on_the_second_try(where: str) -
         calls.append(match_key)
         first = len(calls) == 1
         if where == "score":
-            return {"demo": _eintr() if first else _bronze(2)}
+            return {"demo": eintr() if first else bronze(2)}
         with visit.phase(cast("PhaseName", where), "demo"):
             if first:
-                raise _eintr()
-        return {"demo": _bronze(2)}
+                raise eintr()
+        return {"demo": bronze(2)}
 
     ran = _loop(produce, matches=[5662])
     assert calls == [5662, 5662] and ran.sleeps == [1.0]
-    assert _tally(ran.outcomes["demo"]) == (1, 2, 0, 0, 0)
+    assert tally(ran.outcomes["demo"]) == (1, 2, 0, 0, 0)
     assert ran.writer.swapped == [("demo_values", 5662)] and ran.written_after == [1]
     assert ran.errors == [
         {
@@ -335,8 +290,8 @@ def test_three_interrupted_tries_fail_the_match_with_one_error(where: str) -> No
     def produce(row: Any, match_key: int, visit: Visit) -> Mapping[str, GroupResult]:
         calls.append(match_key)
         if where == "raised":
-            raise _eintr()
-        return {"demo": _eintr()}
+            raise eintr()
+        return {"demo": eintr()}
 
     ran = _loop(produce)
     assert len(calls) == 3 and ran.sleeps == [1.0, 5.0]  # the waits are 1 s and 5 s: three tries, never a fourth
@@ -346,7 +301,7 @@ def test_three_interrupted_tries_fail_the_match_with_one_error(where: str) -> No
     [warning] = ran.of("interrupted_open")
     assert warning["severity"] == "warning" and warning["message"] == f"demo: match_key=1: 3 tries: {EINTR_TEXT}"
     assert len(ran.errors) == 2
-    assert _tally(ran.outcomes["demo"]) == (1, 0, 0, 1, 0)
+    assert tally(ran.outcomes["demo"]) == (1, 0, 0, 1, 0)
     [told] = ran.results()["demo"]
     assert (told["lakehouse.outcome"], told["lakehouse.error_type"]) == ("failed", "IOException")
     assert ran.writer.swapped == []
@@ -365,8 +320,8 @@ def test_the_warning_of_a_visit_has_the_text_of_the_first_interrupted_open(where
         if len(calls) == 1:
             return {"one": _eintr_at("/lake/try-1.parquet"), "two": _eintr_at("/lake/try-1-member-2.parquet")}
         if len(calls) == 2:
-            return {"one": _eintr_at("/lake/try-2.parquet"), "two": _bronze(1)}
-        return {"one": _bronze(1), "two": _bronze(1)}
+            return {"one": _eintr_at("/lake/try-2.parquet"), "two": bronze(1)}
+        return {"one": bronze(1), "two": bronze(1)}
 
     ran = _loop(produce, members=("one", "two"))
     first = str(_eintr_at("/lake/try-1.parquet"))
@@ -403,7 +358,7 @@ def test_an_error_that_is_not_an_interrupted_open_is_tried_once(make: Callable[[
     assert calls == [1] and ran.sleeps == []
     [failed] = ran.errors
     assert failed["kind"] == "compute_failed" and type(error).__name__ in failed["message"]
-    assert _tally(ran.outcomes["demo"]) == (1, 0, 0, 1, 0)
+    assert tally(ran.outcomes["demo"]) == (1, 0, 0, 1, 0)
 
 
 def _two_members(
@@ -445,7 +400,7 @@ def _two_members(
                 if scored is not None:
                     scored.append(name)
             if name == "a":
-                results[name] = a_result if a_result is not None else _bronze(2)
+                results[name] = a_result if a_result is not None else bronze(2)
             else:
                 results[name] = b_results[number - 1]
         return results
@@ -470,13 +425,13 @@ def test_a_member_that_finished_is_written_before_the_repeat_and_counts_once(clo
     so the repeated `produce` skips `a`: its score is not lost and not done twice. The item counts of both members are
     those of a match with no repeat. The phase times of each member are those of the try that settled it."""
     writer, scored, written_before = _Writes(), list[str](), list[list[tuple[str, int]]]()
-    produce = _two_members(clock, writer, [_eintr(), _bronze(3)], scored=scored, written_before=written_before)
+    produce = _two_members(clock, writer, [eintr(), bronze(3)], scored=scored, written_before=written_before)
     ran = _loop(produce, members=("a", "b"), writer=writer)
 
     assert written_before == [[], [("a_values", 1)]]  # `a` was swapped in before the second `produce`
     assert scored == ["a", "b", "b"]  # the scorer of `a` ran once
     assert writer.swapped == [("a_values", 1), ("b_values", 1)]
-    assert (_tally(ran.outcomes["a"]), _tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (1, 3, 0, 0, 0))
+    assert (tally(ran.outcomes["a"]), tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (1, 3, 0, 0, 0))
     assert ran.sleeps == [1.0] and ran.of("compute_failed") == []
     [warning] = ran.errors
     assert warning["message"] == f"a+b: match_key=1: 2 tries: {EINTR_TEXT}"
@@ -494,10 +449,10 @@ def test_a_member_that_finished_is_written_before_the_repeat_and_counts_once(clo
 
 def test_the_written_member_stands_when_the_repeats_fail_too(clock: _Clock) -> None:
     writer = _Writes()
-    ran = _loop(_two_members(clock, writer, [_eintr(), _eintr(), _eintr()]), members=("a", "b"), writer=writer)
+    ran = _loop(_two_members(clock, writer, [eintr(), eintr(), eintr()]), members=("a", "b"), writer=writer)
     assert ran.sleeps == [1.0, 5.0]
     assert writer.swapped == [("a_values", 1)]
-    assert (_tally(ran.outcomes["a"]), _tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (1, 0, 0, 1, 0))
+    assert (tally(ran.outcomes["a"]), tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (1, 0, 0, 1, 0))
     [failed] = ran.of("compute_failed")
     assert failed["message"] == f"b: match_key=1 failed: IOException: {EINTR_TEXT}"
     [warning] = ran.of("interrupted_open")
@@ -508,20 +463,20 @@ def test_the_written_member_stands_when_the_repeats_fail_too(clock: _Clock) -> N
 
 
 @pytest.mark.parametrize(
-    ("a_result", "tally", "outcome"),
+    ("a_result", "expected", "outcome"),
     [(ValueError("bad frame"), (1, 0, 0, 1, 0), "failed"), (SkipReason.EMPTY, (1, 0, 1, 0, 0), "empty")],
     ids=["failed", "empty"],
 )
 def test_a_member_that_was_settled_with_no_rows_has_one_result_after_the_repeat(
-    clock: _Clock, a_result: GroupResult, tally: tuple[int, int, int, int, int], outcome: str
+    clock: _Clock, a_result: GroupResult, expected: tuple[int, int, int, int, int], outcome: str
 ) -> None:
     """A member that failed or was empty in the first try has no written result, so the repeated `produce` scores it
     again. The loop ignores that second result: the member has one error, one count and one result."""
     writer, scored = _Writes(), list[str]()
-    produce = _two_members(clock, writer, [_eintr(), _bronze(3)], a_result=a_result, scored=scored)
+    produce = _two_members(clock, writer, [eintr(), bronze(3)], a_result=a_result, scored=scored)
     ran = _loop(produce, members=("a", "b"), writer=writer)
     assert scored == ["a", "b", "a", "b"]  # the repeat scored `a` again
-    assert (_tally(ran.outcomes["a"]), _tally(ran.outcomes["b"])) == (tally, (1, 3, 0, 0, 0))
+    assert (tally(ran.outcomes["a"]), tally(ran.outcomes["b"])) == (expected, (1, 3, 0, 0, 0))
     assert len(ran.of("compute_failed")) == (1 if outcome == "failed" else 0)
     assert [told["lakehouse.outcome"] for told in ran.results()["a"]] == [outcome]
     assert [told["lakehouse.outcome"] for told in ran.results()["b"]] == ["written"]
@@ -534,7 +489,7 @@ def test_a_stop_during_the_wait_ends_the_visit_and_the_written_member_stands(clo
     """The stop is asked after the wait, so a stop request or a hard deadline that comes during the wait counts. The
     member that is not settled is not reached; the written one has one count and one row."""
     writer, scored, waited = _Writes(), list[str](), list[float]()
-    produce = _two_members(clock, writer, [_eintr(), _bronze(3)], scored=scored)
+    produce = _two_members(clock, writer, [eintr(), bronze(3)], scored=scored)
     ran = _loop(
         produce,
         members=("a", "b"),
@@ -546,7 +501,7 @@ def test_a_stop_during_the_wait_ends_the_visit_and_the_written_member_stands(clo
     )
     assert waited == [1.0] and scored == ["a", "b"]  # no second try
     assert writer.swapped == [("a_values", 1)]
-    assert (_tally(ran.outcomes["a"]), _tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (0, 0, 0, 0, 1))
+    assert (tally(ran.outcomes["a"]), tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (0, 0, 0, 0, 1))
     assert [told["lakehouse.outcome"] for told in ran.results()["a"]] == ["written"]
     assert [told["lakehouse.outcome"] for told in ran.results()["b"]] == ["abandoned"]
     assert ran.of("compute_failed") == []
@@ -557,7 +512,7 @@ def test_a_stop_during_the_wait_ends_the_visit_and_the_written_member_stands(clo
 
 def test_a_scorer_that_is_abandoned_in_the_second_try_leaves_the_written_member(clock: _Clock) -> None:
     writer = _Writes()
-    first = _two_members(clock, writer, [_eintr()])
+    first = _two_members(clock, writer, [eintr()])
     tries: list[int] = []
 
     def produce(row: Any, match_key: int, visit: Visit) -> Mapping[str, GroupResult]:
@@ -569,7 +524,7 @@ def test_a_scorer_that_is_abandoned_in_the_second_try_leaves_the_written_member(
     ran = _loop(produce, members=("a", "b"), writer=writer)
     assert tries == [1, 1] and ran.sleeps == [1.0]
     assert writer.swapped == [("a_values", 1)]
-    assert (_tally(ran.outcomes["a"]), _tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (0, 0, 0, 0, 1))
+    assert (tally(ran.outcomes["a"]), tally(ran.outcomes["b"])) == ((1, 2, 0, 0, 0), (0, 0, 0, 0, 1))
     assert [told["lakehouse.outcome"] for told in ran.results()["a"]] == ["written"]
     assert [told["lakehouse.outcome"] for told in ran.results()["b"]] == ["abandoned"]
     assert ran.of("compute_failed") == [] and ran.counts() == [("a", "input", "", 7)]
@@ -646,7 +601,7 @@ def test_the_first_frame_is_not_alive_when_the_second_build_starts(monkeypatch: 
         def shape(frame: Any, **_: Any) -> pa.Table:
             scores.append("shape")
             if len(scores) == 1:
-                raise _eintr()  # raised inside the scorer: its traceback holds `produce` and the frame
+                raise eintr()  # raised inside the scorer: its traceback holds `produce` and the frame
             return _shape_rows()
 
         def record(**told: Any) -> None:
@@ -688,7 +643,7 @@ class _FlakyLookups:
         self.lookups.append(match_key)
         if self._left.get(match_key, 0) > 0:
             self._left[match_key] -= 1
-            raise _eintr()
+            raise eintr()
         return Row([False])
 
 
@@ -717,7 +672,7 @@ class _Step:
 
     def _produce(self, row: Any, match_key: int, visit: Visit) -> Mapping[str, GroupResult]:
         self.visited.append(match_key)
-        return {"demo": _bronze(2)}
+        return {"demo": bronze(2)}
 
     def __call__(
         self, cat: Any, *, run_id: str, caps: Any, now: Any, error: Any, control: ComputeControl
@@ -728,7 +683,7 @@ class _Step:
         (outcome,) = run_per_match_group(
             cat,
             step=self.name,
-            members=(GroupMember(self.name, self.output_table, _SCHEMA),),
+            members=(GroupMember(self.name, self.output_table, KEY_SCHEMA),),
             matches=self._matches,
             match_key_of=int,
             produce=self._produce,
@@ -745,15 +700,12 @@ class _Step:
 
 
 @dataclass
-class _Computed:
+class _Computed(Recorded):
     outcomes: list[ComputeOutcome]
     errors: list[dict[str, Any]]
     sleeps: list[float]
     spans: list[Any]
     lines: list[logging.LogRecord] = field(default_factory=list[logging.LogRecord])
-
-    def of(self, kind: str) -> list[dict[str, Any]]:
-        return [error for error in self.errors if error["kind"] == kind]
 
 
 def _compute(make: Callable[[Callable[[float], None]], _Step], *, conn: Any = None) -> tuple[_Step, _Computed]:
@@ -789,7 +741,7 @@ def test_an_interrupted_visibility_lookup_is_repeated_and_every_match_is_visited
     assert step.visited == [1, 2, 3, 4]
     assert conn.lookups == [1, 2, 2, 3, 4] and computed.sleeps == [1.0]
     [outcome] = computed.outcomes
-    assert _tally(outcome) == (4, 8, 0, 0, 0)
+    assert tally(outcome) == (4, 8, 0, 0, 0)
     [warning] = computed.errors
     assert (warning["kind"], warning["severity"]) == ("interrupted_open", "warning")
     assert warning["message"] == f"demo: match_key=2: 2 tries: {EINTR_TEXT}"
@@ -801,7 +753,7 @@ def test_a_lookup_that_stays_interrupted_fails_that_match_alone() -> None:
     assert step.visited == [1, 3, 4]  # the third and the fourth match are visited
     assert conn.lookups == [1, 2, 2, 2, 3, 4] and computed.sleeps == [1.0, 5.0]
     [outcome] = computed.outcomes
-    assert _tally(outcome) == (4, 6, 0, 1, 0)
+    assert tally(outcome) == (4, 6, 0, 1, 0)
     [failed] = computed.of("compute_failed")
     assert failed["message"] == f"demo: match_key=2 failed: IOException: {EINTR_TEXT}"
     [warning] = computed.of("interrupted_open")
@@ -833,12 +785,12 @@ def test_another_error_of_the_lookup_ends_the_step_as_before() -> None:
 def test_an_interrupted_discovery_query_calls_the_step_again() -> None:
     def discover(call: int) -> None:
         if call == 1:
-            raise _eintr()
+            raise eintr()
 
     step, computed = _compute(lambda sleep: _Step([1, 2], sleep, discover=discover))
     assert step.calls == 2 and step.visited == [1, 2] and computed.sleeps == [1.0]
     [outcome] = computed.outcomes
-    assert _tally(outcome) == (2, 4, 0, 0, 0)
+    assert tally(outcome) == (2, 4, 0, 0, 0)
     assert computed.errors == [
         {"kind": "interrupted_open", "severity": "warning", "native": None, "message": f"demo: 2 tries: {EINTR_TEXT}"}
     ]
@@ -849,7 +801,7 @@ def test_an_interrupted_discovery_query_calls_the_step_again() -> None:
 
 def test_a_discovery_query_that_stays_interrupted_fails_the_step() -> None:
     def discover(call: int) -> None:
-        raise _eintr()
+        raise eintr()
 
     step, computed = _compute(lambda sleep: _Step([1, 2], sleep, discover=discover))
     assert step.calls == 3 and step.visited == [] and computed.sleeps == [1.0, 5.0] and computed.outcomes == []
@@ -864,7 +816,7 @@ def test_an_interrupted_open_after_the_first_match_does_not_call_the_step_again(
     call it again: the error is the step's failure, as before."""
 
     def after() -> None:
-        raise _eintr()
+        raise eintr()
 
     step, computed = _compute(lambda sleep: _Step([1, 2], sleep, after=after))
     assert step.calls == 1 and step.visited == [1, 2] and computed.sleeps == []
@@ -899,7 +851,7 @@ def test_an_interrupted_attach_succeeds_on_the_second_try_with_a_log_line(
     try:
         cat.conn.execute("CREATE TABLE lake.main.kept AS SELECT 7 AS n")
         cat.detach()
-        calls, sleeps = _flaky_attach(monkeypatch, [_eintr()]), list[float]()
+        calls, sleeps = _flaky_attach(monkeypatch, [eintr()]), list[float]()
         with collected_lines("lakehouse.catalog.working") as lines:
             cat.attach(sleep=sleeps.append)
         assert calls == ["ATTACH", "ATTACH"] and sleeps == [1.0]

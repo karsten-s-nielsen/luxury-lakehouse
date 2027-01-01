@@ -7,7 +7,8 @@ both reviewers; round 4 got APPROVE from A and REQUEST CHANGES (one finding) fro
 CONSIDERs (a line reference, the §9 guard count) are applied. This doc records the owner decisions of 2026-11-06
 (§0) and answers every finding (§12-§15). No code until this doc is approved and a plan is
 written, reviewed, and approved. **Amended 2026-11-23 (§7.4a, owner "Go ahead"):** the lever K reads push the match
-filter down. It is A/B delta-reviewed before code.
+filter down. It is A/B delta-reviewed before code. **Amended 2026-12-30 (§0.1, ADR-023):** a run can delegate the
+tracking computes to parallel HF Jobs; owner decisions 1 and 4 get their present sense.
 
 **Spec owner:** Karsten. **Author session:** calc-layer (branch `feat/v2-calc-tracking-metrics`).
 
@@ -33,6 +34,21 @@ These came from the owner after the round-1 and round-2 reviews. They set the ba
 5. **No downsampling.** "Gold standard with no loss in quality." Every tracking frame is scored. Round 1's lever B
    (frame-resolution scope change) is withdrawn. If the measured design needs more nights than expected, the
    backfill takes more nights. More speed then comes from the owner's later HF scale-out, never from fewer frames.
+
+### 0.1 Amendment 2026-12-30: the HF scale-out (compute delegation, ADR-023)
+
+The "owner-scheduled future work" of decision 4 is the compute delegation cycle (spec
+`docs/specs/2026-12-29-v2-compute-delegation-design.md`; owner decisions of 2026-12-29).
+
+- **Decision 1.** "The lake holds only public data, so HF is acceptable" is about the HF lake, which still holds
+  public data only. A delegated compute uploads the stored input of a match, public or private, to a private
+  staging bucket of the lake that runs it. The bucket is private or nothing is uploaded.
+- **Decision 4.** The rule "A run processes one heavy match at a time" holds for each process: the coordinator
+  and each worker of a job hold one frame at a time. The coordinator has no in-process parallelism. The parallel
+  work is in `cpu-upgrade` jobs, with the period as the unit.
+- **Decision 5.** No downsampling: a delegated unit scores every frame of its period with the unchanged step.
+- **§7.4, the skip key.** No digested module changed, and no key changed. One hash pass for the four frame reads
+  now serves both layers of a run, with delegation on and off (ADR-017, amendment 2026-12-30).
 
 ## 1. Intent — why this exists
 

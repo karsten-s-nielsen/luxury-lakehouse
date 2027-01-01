@@ -13,6 +13,9 @@ The rules of every text (spec C8 and C9.6, and the UI rule of the repository):
   stat card). So a text of this module is a paragraph or a list: it holds no title, no label line before a list, and
   no word for the place of another element.
 - **One form for a time, a duration and a cost.** Each comes from `lakehouse.formats`.
+- **Work of an HF Job never reads as work of the run** (delegation spec D23). A match whose rows a job computed
+  has no build time and no score time in the run: its cells say `in a job`, the match times and the distribution
+  chart leave it out, and each cost names the job spend beside the process cost.
 - **Text from data cannot add markup.** A text of the detail view is Markdown (CommonMark; the page shows a raw
   HTML tag as text). `plain` makes a text from the lake inert in running text, and `code` puts it in a code span. A
   table cell and a figure of the stats bar are plain text and need neither. The text of a card (its name,
@@ -26,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from lakehouse.formats import duration_text, usd_text, utc_text
+from lakehouse.formats import duration_text, spend_text, usd_text, utc_text
 from lakehouse.services.workflows import (
     MATCH_LIST_CAP,
     RUN_LIST_CAP,
@@ -34,6 +37,7 @@ from lakehouse.services.workflows import (
     CardDetail,
     CardRecord,
     CardRun,
+    CardVisit,
     TimelineItem,
     WorkflowStats,
     breach_message,
@@ -55,6 +59,7 @@ __all__ = [
     "card_row",
     "detail_texts",
     "filter_records",
+    "match_seconds",
     "node_marks",
     "run_rows",
     "stats_cells",
@@ -96,13 +101,33 @@ RUN_HEADERS: Final = (
     "First match",
     "Median",
     "90th pct",
+    "From jobs",
     "Cost",
     "Changed",
 )
-VISIT_HEADERS: Final = ("Match", "Outcome", "Rows", "Check", "Build", "Score", "Write", "Rejected", "Error")
+VISIT_HEADERS: Final = (
+    "Match",
+    "Outcome",
+    "Rows",
+    "Check",
+    "Build",
+    "Score",
+    "Write",
+    "Computed in",
+    "Rejected",
+    "Error",
+)
 #: The filter value that keeps every card.
 ALL: Final = "all"
 FRESHNESS_FILTER: Final = (ALL, "fresh", "stale", "never run", "no limit")
+
+#: What each cost help says about the jobs part of a cost figure (delegation plan, Task 13).
+_JOBS_HELP: Final = (
+    "The jobs part is the card's share of the run time of its HF Jobs at the rate of each job. "
+    '"At most" means that the end of a job is not known yet, so its whole time limit counts.'
+)
+#: The match times are of the matches that the run computed.
+_JOB_MATCH_LEFT_OUT: Final = "A match whose rows an HF Job computed is left out: the run did not compute it."
 
 #: One text for each table header: what the figure is, its unit, and the good direction (spec C8).
 HELP: Final[Mapping[str, str]] = {
@@ -122,7 +147,8 @@ HELP: Final[Mapping[str, str]] = {
     "First match": (
         "The time for the first match that the card wrote in its last run, with its unit (ms, s, min or h). It holds "
         "one-time start cost: the compile of numba code for the first card of the process that uses it, and cold "
-        "caches. A later card of the same run has warm caches. Lower is better; it is often above the median."
+        "caches. A later card of the same run has warm caches. Lower is better; it is often above the median. "
+        f"{_JOB_MATCH_LEFT_OUT}"
     ),
     "Guard Duration": (
         "The time spent on the checks whether stored results are current (the skip checks), over the last run, with "
@@ -130,7 +156,8 @@ HELP: Final[Mapping[str, str]] = {
     ),
     "Workflow Duration": (
         "The time of work in the last run, with its unit (ms, s, min or h): build, score and write for a compute "
-        "card; the model builds for a view or the mart; the module runs for a source. Lower is better."
+        "card; the model builds for a view or the mart; the module runs for a source. Lower is better. A match "
+        "from an HF Job adds only its write time: the cell then says how many matches came from jobs."
     ),
     "Entities": (
         "Matches of the last run by outcome. written: new rows. done: the stored result was current (skipped work: "
@@ -138,10 +165,13 @@ HELP: Final[Mapping[str, str]] = {
     ),
     "Cost (30d)": (
         f"The sum of the card's cost estimates over the last {WINDOW_DAYS} days in USD: its process time at the dated "
-        "rate of the platform. An estimate, not a bill. Only a compute card is priced. Lower is better."
+        "rate of the platform. An estimate, not a bill. Only a compute card is priced. Lower is better. A card "
+        f"with HF Jobs has two parts, named apart and never added: process and jobs. {_JOBS_HELP}"
     ),
     "Avg/Run": (
-        f"The mean cost estimate of one run of the card in the last {WINDOW_DAYS} days, in USD. Lower is better."
+        f"The mean cost estimate of one run of the card in the last {WINDOW_DAYS} days, in USD. Lower is better. A "
+        "card with HF Jobs has two parts, named apart and never added: process and jobs. The process part is the "
+        f"mean over the runs with a known cost; the jobs part is the mean over every run. {_JOBS_HELP}"
     ),
     "Freshness": (
         "The age of the card's last run with no failure, with its unit (s, min or h), against the card's limit. "
@@ -159,7 +189,9 @@ STAT_HELP: Final[Mapping[str, str]] = {
     ),
     f"Compute cost ({WINDOW_DAYS} days)": (
         f"The sum of the cost estimates of the compute cards over the last {WINDOW_DAYS} days in USD, at the rates of "
-        "the dated rate table. An estimate; the spend of a whole run is on the Monitoring page. Lower is better."
+        "the dated rate table. An estimate; the spend of a whole run is on the Monitoring page. Lower is better. "
+        "With HF Jobs the figure is the process cost plus the job spend, and the line under it names the two parts. "
+        f"{_JOBS_HELP}"
     ),
     "Last full run": (
         "The start (UTC) of the newest run in which every active compute card ended with no failed and no deferred "
@@ -167,12 +199,18 @@ STAT_HELP: Final[Mapping[str, str]] = {
     ),
     "Median first match": (
         "The median over the compute cards of the time for the first written match of the last run, with its unit "
-        "(ms, s, min or h). Lower is better."
+        f"(ms, s, min or h). Lower is better. {_JOB_MATCH_LEFT_OUT}"
     ),
     "Limits breached": "The number of card limits that the last run broke (a rejected share, or a time). None is good.",
 }
 _NOT_COMPUTE: Final = "not a compute card"
 _NO_VISIT: Final = "no match visited"
+#: A value of a lake that the release before the compute delegation wrote (delegation plan, decision 30).
+_NOT_RECORDED: Final = "not recorded"
+_NO_WRITE: Final = "no match written"
+#: A run that wrote matches and computed none of them: HF Jobs computed their rows.
+_NOT_COMPUTED_HERE: Final = "no match computed in this run"
+_IN_A_JOB: Final = "in a job"
 
 
 def _seconds(value: float | None, missing: str) -> str:
@@ -187,6 +225,41 @@ def _usd(value: float | None, note: str | None) -> str:
     if value == 0 and note:
         return f"{usd_text(value)} ({note})"
     return usd_text(value)
+
+
+def _with_jobs(process: str, spend: float | None, final: bool | None) -> str:
+    """A cost figure with the spend of HF Jobs beside its process part (delegation spec D23). The two parts are
+    named apart and never added: the mean of each part has its own runs. With no job spend the figure is the process
+    part alone, as before the delegation. A spend that is not final is the most that the jobs can cost. A spend that
+    is not known (a job with no rate) is said in words: the process part alone would read as the whole cost."""
+    if spend is None and final is False:
+        return f"{process} process + a job spend that is not known"
+    if not spend:
+        return process
+    return f"{process} process + {spend_text(spend, final=final)} jobs"
+
+
+def _stored(run: CardRun) -> int:
+    """The matches of a run with a stored result: written or empty. A match from a job is one of them."""
+    return run.matches.get("written", 0) + run.matches.get("empty", 0)
+
+
+def _from_jobs(run: CardRun, *, compute: bool) -> str:
+    """How many matches of the run came from HF Jobs, of the matches with a stored result."""
+    if not compute:
+        return _NOT_COMPUTE
+    if run.served_matches is None:
+        return _NOT_RECORDED
+    if not run.served_matches:
+        return "none"
+    return f"{run.served_matches} of {_stored(run)} matches"
+
+
+def _no_match_time(run: CardRun, *, compute: bool) -> str:
+    """Why a run has no time of a written match. A run that wrote matches from jobs only computed none itself."""
+    if not compute:
+        return _NOT_COMPUTE
+    return _NOT_COMPUTED_HERE if run.served_matches and run.matches.get("written") else _NO_WRITE
 
 
 def _entities(run: CardRun) -> str:
@@ -231,8 +304,9 @@ def card_row(record: CardRecord) -> dict[str, str]:
     """One card as a row of the table: a text for every header, never an empty cell or a bare zero."""
     card, run = record.card, record.last_run
     compute = card.type == "compute"
-    cost = _usd(record.cost_30d_usd, record.cost_note)
-    mean = _usd(record.mean_cost_usd, record.cost_note)
+    final = record.job_spend_final
+    cost = _with_jobs(_usd(record.cost_30d_usd, record.cost_note), record.job_spend_30d_usd, final)
+    mean = _with_jobs(_usd(record.mean_cost_usd, record.cost_note), record.mean_job_spend_usd, final)
     row = {
         "Name": _name(record),
         "Type": card.type,
@@ -247,7 +321,6 @@ def card_row(record: CardRecord) -> dict[str, str]:
             row[header] = missing
         row["Workflow Duration"] = missing
         return {header: row[header] for header in TABLE_HEADERS}
-    no_write = "no match written" if compute else _NOT_COMPUTE
     # A compute card that visited no match (its provider has no match, or the deadline left every match for the next
     # run) has two durations of zero. The cells give the reason, not a bare zero.
     idle = compute and not sum(number for outcome, number in run.matches.items() if outcome != "deferred")
@@ -256,7 +329,7 @@ def card_row(record: CardRecord) -> dict[str, str]:
         "Trigger": run.trigger or "not known yet",
         "Status": run.state,
         "Last Run": utc_text(run.started_at),
-        "First match": _seconds(run.first_written_seconds, no_write),
+        "First match": _seconds(run.first_written_seconds, _no_match_time(run, compute=compute)),
         "Guard Duration": _NO_VISIT if idle else _seconds(run.check_seconds, "no skip check for this card"),
         "Workflow Duration": _NO_VISIT if idle else _work(run, compute=compute),
         "Entities": _entities(run),
@@ -266,11 +339,17 @@ def card_row(record: CardRecord) -> dict[str, str]:
 
 def _work(run: CardRun, *, compute: bool) -> str:
     """The work time of a run of a card. A compute card that found every match current did no work: the cell says
-    so, because a zero with no reason reads as a missing value. It is the usual case of a night with no new match."""
+    so, because a zero with no reason reads as a missing value. It is the usual case of a night with no new match.
+
+    A match from an HF Job adds only its write time to the work time. Beside the count of written matches that reads
+    as a fast compute of the run, so the cell names the matches from jobs."""
     visited = {outcome: number for outcome, number in run.matches.items() if outcome != "deferred" and number}
     if compute and not run.work_seconds and set(visited) == {"done"}:
         return f"{duration_text(0.0)} (every match was current)"
-    return _seconds(run.work_seconds, "not known yet")
+    work = _seconds(run.work_seconds, "not known yet")
+    if compute and run.served_matches:
+        return f"{work} ({run.served_matches} of {_stored(run)} matches from jobs)"
+    return work
 
 
 @dataclass(frozen=True)
@@ -298,19 +377,37 @@ def stats_cells(stats: WorkflowStats) -> list[StatFigure]:
         f"{fresh.get('stale', 0)} stale, {fresh.get('never run', 0)} never run, "
         f"{fresh.get('no limit', 0)} with no limit"
     )
-    if stats.cost_30d_usd is None:
-        cost = ("no priced run", "")
-    else:
-        dated = f" at the rates of {stats.rate_table_date}" if stats.rate_table_date else ""
-        cost = (usd_text(stats.cost_30d_usd), f"estimate{dated}")
+    cost = _stat_cost(stats)
     full = "no full run yet" if stats.last_full_run_at is None else utc_text(stats.last_full_run_at)
-    first = _seconds(stats.median_first_match_seconds, "no match written")
+    # with no match time and matches from jobs, "no match written" is false: the run wrote those matches
+    no_first = "matches came from jobs" if stats.served_matches_last_run else _NO_WRITE
+    first = _seconds(stats.median_first_match_seconds, no_first)
     if stats.breaches_last_run is None:
         breached = ("no run to check", "")
     else:
         breached = (str(stats.breaches_last_run) if stats.breaches_last_run else "none", _IN_THE_LAST_RUN)
     figures = ((str(total), by_type), (freshness, others), cost, (full, ""), (first, _IN_THE_LAST_RUN), breached)
     return [StatFigure(label, value, detail) for label, (value, detail) in zip(STATS, figures, strict=True)]
+
+
+def _stat_cost(stats: WorkflowStats) -> tuple[str, str]:
+    """The cost figure of the stats bar and the line under it. With a job spend the figure is one number, the
+    process cost plus the job spend, and the line names the two parts. A process cost of None counts as 0 in the
+    number. A job spend that is not final makes the number an upper limit. A job spend that is not known is not in
+    the number: the line says that the number is the process cost only."""
+    if stats.cost_30d_usd is None:
+        process, estimate = "no priced run", ""
+    else:
+        dated = f" at the rates of {stats.rate_table_date}" if stats.rate_table_date else ""
+        process, estimate = usd_text(stats.cost_30d_usd), f"estimate{dated}"
+    spend = stats.job_spend_30d_usd
+    if spend is None and stats.job_spend_final is False:
+        return process, ", ".join(part for part in ("process only: a job spend is not known", estimate) if part)
+    if not spend:
+        return process, estimate
+    total = spend_text((stats.cost_30d_usd or 0.0) + spend, final=stats.job_spend_final)
+    parts = f"{process} process + {usd_text(spend)} jobs"
+    return total, ", ".join(part for part in (parts, estimate) if part)
 
 
 def filter_records(
@@ -358,20 +455,46 @@ def trend_points(detail: CardDetail) -> list[tuple[str, float]]:
 def run_rows(detail: CardDetail) -> list[dict[str, str]]:
     """The last runs of a card as table rows (`RUN_HEADERS`), the newest first."""
     compute = detail.record.card.type == "compute"
-    no_write = "no match written" if compute else _NOT_COMPUTE
     return [
         {
             "Started": utc_text(run.started_at),
             "Status": run.state,
             "Duration": _seconds(run.duration_seconds, "not ended"),
             "Entities": _entities(run),
-            "First match": _seconds(run.first_written_seconds, no_write),
-            "Median": _seconds(run.median_written_seconds, no_write),
-            "90th pct": _seconds(run.p90_written_seconds, no_write),
-            "Cost": _usd(run.cost_usd, run.cost_note),
+            "First match": _seconds(run.first_written_seconds, _no_match_time(run, compute=compute)),
+            "Median": _seconds(run.median_written_seconds, _no_match_time(run, compute=compute)),
+            "90th pct": _seconds(run.p90_written_seconds, _no_match_time(run, compute=compute)),
+            "From jobs": _from_jobs(run, compute=compute),
+            "Cost": _with_jobs(_usd(run.cost_usd, run.cost_note), run.job_spend_usd, run.job_spend_final),
             "Changed": ", ".join(run.changed) if run.changed else "nothing",
         }
         for run in detail.runs
+    ]
+
+
+def _computed_in(visit: CardVisit) -> str:
+    """Where the rows of a visit were computed. A visit from a job has the compute time of its units and their
+    processor: the lake holds them when the run read the results of the units."""
+    if visit.computed_in is None:
+        return _NOT_RECORDED
+    if visit.computed_in != "job":
+        return "this run"
+    seconds = "compute time not recorded" if visit.unit_seconds is None else duration_text(visit.unit_seconds)
+    return f"a job ({seconds}, {visit.cpu_model or 'processor not recorded'})"
+
+
+def _run_part(visit: CardVisit, milliseconds: int) -> str:
+    """The build time or the score time of a visit. A visit from a job has none in the run: a zero would read as a
+    fast compute of the run."""
+    return _IN_A_JOB if visit.computed_in == "job" else duration_text(milliseconds / 1000)
+
+
+def match_seconds(detail: CardDetail) -> list[float]:
+    """The match times of the distribution chart: the process time of each written match that the last run
+    computed. A failed visit has no match time. A match from an HF Job has only the time of its check and its
+    write: as a bar of the chart it would read as a fast compute of the run."""
+    return [
+        visit.process_ms / 1000 for visit in detail.visits if visit.outcome == "written" and visit.computed_in != "job"
     ]
 
 
@@ -383,9 +506,10 @@ def visit_rows(detail: CardDetail) -> list[dict[str, str]]:
             "Outcome": visit.outcome,
             "Rows": f"{visit.rows} rows" if visit.rows else "no row",
             "Check": duration_text(visit.check_ms / 1000),
-            "Build": duration_text(visit.build_ms / 1000),
-            "Score": duration_text(visit.score_ms / 1000),
+            "Build": _run_part(visit, visit.build_ms),
+            "Score": _run_part(visit, visit.score_ms),
             "Write": duration_text(visit.write_ms / 1000),
+            "Computed in": _computed_in(visit),
             "Rejected": f"{visit.rejected_items} items" if visit.rejected_items else "none",
             "Error": visit.error_type or "none",
         }
@@ -432,7 +556,7 @@ def detail_texts(detail: CardDetail) -> DetailTexts:
         flow_reads=_bullets(_relations(card.inputs.tables, card.inputs.views), "nothing in the lake: it is an input"),
         flow_writes=_bullets(_relations(card.outputs.tables, card.outputs.views), "nothing yet"),
         execution=_execution(detail),
-        charts=_CHARTS if measured else "",
+        charts=_charts(detail) if measured else "",
         measures=_bullets(_measures(detail), "the card declares no measure"),
         breaches=_bullets([plain(breach_message(breach)) for breach in detail.record.breaches], "none"),
         limit_notes=_bullets(
@@ -452,15 +576,21 @@ def detail_texts(detail: CardDetail) -> DetailTexts:
 
 def _visit_lists(detail: CardDetail) -> tuple[str, str, str]:
     """Three lists of the visits of the card's last run: the failed visits by error type (the most frequent type
-    first), the five slowest visits, and the five matches with the most rejected items."""
+    first), the five slowest visits that the run computed, and the five matches with the most rejected items."""
     failed = Counter(visit.error_type or "no error type" for visit in detail.visits if visit.outcome == "failed")
-    slow = sorted(detail.visits, key=lambda visit: visit.process_ms, reverse=True)[:5]
+    computed = [visit for visit in detail.visits if visit.computed_in != "job"]
+    slow = sorted(computed, key=lambda visit: visit.process_ms, reverse=True)[:5]
+    slowest = [f"{plain(visit.match)}: {duration_text(visit.process_ms / 1000)}" for visit in slow]
+    # A visit from a job has only the time of its check and its write. In this list it would read as a fast compute
+    # of the run, so the list leaves it out and says so.
+    if slowest and len(computed) < len(detail.visits):
+        slowest.append("A match from a job is not in this list: the run did not compute it.")
     rejected = sorted(
         (visit for visit in detail.visits if visit.rejected_items), key=lambda visit: visit.rejected_items, reverse=True
     )[:5]
     return (
         _bullets([f"{code(kind)}: {number} visits" for kind, number in failed.most_common()], "none"),
-        _bullets([f"{plain(visit.match)}: {duration_text(visit.process_ms / 1000)}" for visit in slow], "no visit"),
+        _bullets(slowest, "none: each match came from a job" if detail.visits else "no visit"),
         _bullets([f"{plain(visit.match)}: {visit.rejected_items} items" for visit in rejected], "none"),
     )
 
@@ -495,6 +625,13 @@ _CHARTS: Final = (
     "The distribution chart shows the match times of the last run. The trend chart shows the median match time over "
     "the last runs; lower is better."
 )
+#: What the text of the charts adds when a visit of the last run came from a job.
+_CHART_JOBS: Final = "A match from a job is not in the distribution chart: the run did not compute it."
+
+
+def _charts(detail: CardDetail) -> str:
+    served = any(visit.computed_in == "job" for visit in detail.visits)
+    return f"{_CHARTS} {_CHART_JOBS}" if served else _CHARTS
 
 
 def _execution(detail: CardDetail) -> str:
@@ -527,8 +664,11 @@ def _execution(detail: CardDetail) -> str:
     else:
         columns = (
             "In the run table, First match, Median and 90th pct are the time for one written match: lower is "
-            "better. Cost is an estimate in USD. Changed names what differs from the card's previous finished run "
-            "(for example the instance type, the code or a library version), so it can explain a slower run."
+            "better. From jobs is the number of matches whose rows HF Jobs computed, of the matches with a stored "
+            "result. The three match times leave those matches out: the run did not compute them. Cost is an "
+            "estimate in USD; with HF Jobs it names the process part and the jobs part. Changed names what differs "
+            "from the card's previous finished run (for example the instance type, the code or a library version), "
+            "so it can explain a slower run."
         )
     return _blocks(_bullets(facts, "no fact"), cut, columns)
 
@@ -580,7 +720,10 @@ def _visits_note(detail: CardDetail) -> str:
     columns = (
         "The visit table lists the match visits of the last run, in the order of the run. Check, Build, Score and "
         "Write are the four parts of the time of a visit: the skip check, the build of the input, the calculation, "
-        "and the write of the result. Rejected is the number of input items that the card did not use: none is good."
+        "and the write of the result. Computed in says where the rows of a visit were computed: this run, or an HF "
+        "Job with the compute time of its units and their processor. A visit from a job reads `in a job` for Build "
+        "and Score: the run did not do that work. Rejected is the number of input items that the card did not use: "
+        "none is good."
         if detail.visits
         else ""
     )
@@ -605,16 +748,20 @@ def _cost(detail: CardDetail) -> str:
         if run and run.rate_usd_per_hour is not None
         else "no rate: the platform `local` is free, or the instance type is not in the rate table"
     )
+    final = record.job_spend_final
+    last = _with_jobs(_usd(run.cost_usd, run.cost_note), run.job_spend_usd, run.job_spend_final) if run else "no run"
     figures = [
-        f"Cost estimate of the last run: {plain(_usd(run.cost_usd, run.cost_note)) if run else 'no run'}",
-        f"Sum over the last {WINDOW_DAYS} days: {plain(_usd(record.cost_30d_usd, record.cost_note))}",
-        f"Mean for a run: {plain(_usd(record.mean_cost_usd, record.cost_note))}",
+        f"Cost estimate of the last run: {plain(last)}",
+        f"Sum over the last {WINDOW_DAYS} days: "
+        f"{plain(_with_jobs(_usd(record.cost_30d_usd, record.cost_note), record.job_spend_30d_usd, final))}",
+        f"Mean for a run: "
+        f"{plain(_with_jobs(_usd(record.mean_cost_usd, record.cost_note), record.mean_job_spend_usd, final))}",
         f"Rate: {rate}",
     ]
     return _blocks(
         _bullets(figures, "no figure"),
-        "The figure is the card's process time at a dated rate. It is an estimate, not billed cost. The spend of a "
-        "whole run is on the Monitoring page.",
+        "The process part is the card's process time at a dated rate. It is an estimate, not billed cost. "
+        f"{_JOBS_HELP} The spend of a whole run is on the Monitoring page.",
     )
 
 

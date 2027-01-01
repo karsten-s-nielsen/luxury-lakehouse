@@ -8,8 +8,17 @@ import subprocess
 import sys
 from typing import Any
 
-from lakehouse.observability import RATE_TABLE_DATE, DependencyView, TaskRow
-from lakehouse.ui.pages._monitoring_data import STEPS_NOTE, dependency_note, dependency_text, spend_line, step_dict
+import pytest
+
+from lakehouse.observability import RATE_TABLE_DATE, DependencyView, JobSpend, JobSpendUnknownError, TaskRow
+from lakehouse.ui.pages._monitoring_data import (
+    STEPS_NOTE,
+    dependency_note,
+    dependency_text,
+    run_spend_line,
+    spend_line,
+    step_dict,
+)
 
 
 def _row(**over: Any) -> TaskRow:
@@ -39,6 +48,81 @@ def test_spend_line_cases() -> None:
     assert spend_line([_row()]) == "Spend: not available for this run"
     # a cost that is not zero never shows as zero: with two decimals this one was "$0.00"
     assert spend_line([_row(cost_usd=0.0035)]) == f"Spend: est. 0.0035 USD at {RATE_TABLE_DATE} rates (process time)"
+
+
+_TODAY = f"Spend: est. 0.0200 USD at {RATE_TABLE_DATE} rates (process time)"
+
+
+def test_spend_line_with_jobs() -> None:
+    """T40: the spend of a run names the spend of its HF Jobs beside the estimate of its process time. A spend that
+    is not final has "at most". With no job the line is the line of before. No form holds the word that the public
+    page refuses. The break: a run of the Mac Mini that paid for jobs and reads `0 USD`."""
+    rows = [_row(cost_usd=0.02)]
+    final, not_final = JobSpend(usd=0.11, final=True, jobs=3), JobSpend(usd=0.11, final=False, jobs=3)
+    forms = [spend_line(rows), spend_line(rows, None), spend_line(rows, final), spend_line(rows, not_final)]
+    assert forms == [_TODAY, _TODAY, f"{_TODAY} + 0.1100 USD of jobs", f"{_TODAY} + at most 0.1100 USD of jobs"]
+    local = spend_line([_row(cost_usd=0.0)], final)
+    assert local == f"Spend: est. 0 USD at {RATE_TABLE_DATE} rates (process time) + 0.1100 USD of jobs"
+    # jobs that never ran cost nothing: the line has nothing to add
+    assert spend_line(rows, JobSpend(usd=0.0, final=True, jobs=2)) == _TODAY
+    for line in (*forms, local):
+        assert "match" not in line.lower(), line
+
+
+def test_a_spend_line_with_no_process_estimate_names_the_jobs_apart() -> None:
+    """A run with no process estimate has words in place of a number. The job spend is then a sentence of its own:
+    behind a `+` it would read as a part of the reason."""
+    spend = JobSpend(usd=0.11, final=False, jobs=1)
+    assert spend_line([_row()], spend) == "Spend: not available for this run. HF Jobs: at most 0.1100 USD"
+    told = spend_line([_row(cost_error="missing flavour")], JobSpend(usd=0.11, final=True, jobs=1))
+    assert told == "Spend: not available — missing flavour. HF Jobs: 0.1100 USD"
+
+
+class _Spends:
+    """The part of the run service that the spend line of a run reads."""
+
+    def __init__(self, spend: JobSpend | None, *, unknown: bool = False) -> None:
+        self._spend = spend
+        self._unknown = unknown
+        self.asked: list[str] = []
+
+    def job_spend(self, run_id: str) -> JobSpend | None:
+        self.asked.append(run_id)
+        if self._unknown:
+            raise JobSpendUnknownError(f"the job j1 of the run {run_id} has no spend")
+        return self._spend
+
+
+def test_the_spend_line_of_a_run_reads_the_job_spend_of_that_run() -> None:
+    runs = _Spends(JobSpend(usd=0.11, final=True, jobs=3))
+    assert run_spend_line(runs, "r7", [_row(cost_usd=0.02)]) == f"{_TODAY} + 0.1100 USD of jobs"
+    assert runs.asked == ["r7"]
+    assert run_spend_line(_Spends(None), "r7", [_row(cost_usd=0.02)]) == _TODAY
+
+
+@pytest.mark.parametrize(
+    ("row", "line"),
+    [
+        ({"cost_usd": 0.02}, f"{_TODAY} + a job spend that is not known"),
+        ({}, "Spend: not available for this run. HF Jobs: a spend that is not known"),
+    ],
+)
+def test_a_job_spend_that_is_not_known_is_said_in_the_spend_line(row: dict[str, float], line: str) -> None:
+    """A job with no rate has no spend (`run_job_spend` refuses it). The page shows the line with words for the
+    jobs: the process estimate alone would read as the whole spend, and an error would take the page down."""
+    assert run_spend_line(_Spends(None, unknown=True), "r7", [_row(**row)]) == line
+
+
+def test_another_error_of_the_job_spend_read_is_not_hidden() -> None:
+    """Only the error of a spend that is not known becomes words of the line. Another error of the read is a
+    fault, and the page fails on it: words in its place would hide the fault."""
+
+    class _Broken:
+        def job_spend(self, run_id: str) -> JobSpend | None:
+            raise ValueError("another fault of the read")
+
+    with pytest.raises(ValueError, match="another fault of the read"):
+        run_spend_line(_Broken(), "r7", [_row(cost_usd=0.02)])
 
 
 def test_a_step_row_has_the_one_form_of_a_duration() -> None:

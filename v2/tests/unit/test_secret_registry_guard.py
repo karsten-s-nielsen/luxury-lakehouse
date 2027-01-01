@@ -27,7 +27,19 @@ NOT_SECRETS: Final[dict[str, str]] = {
     "SECRET_KEY": "Flask's config key for the session signing key (web/app.py); its value is LAKEHOUSE_SESSION_SECRET",
     "JOBS_TOKEN_ENV": "the name of a Python constant that test_jobs_token_confinement.py looks for in the AST",
     "DEPLOY_TOKEN_ENV": "the name of a Python constant that test_deploy_token_confinement.py looks for in the AST",
+    "STAGING_TOKEN_ENV": "the name of a Python constant that test_delegate_hf.py looks for in the AST",
+    # pragma: allowlist nextline secret
+    "SECRET": "the word with which the delegation worker finds the secret names of its environment for its start "
+    "line (delegate/worker.py); the line holds names only, and no secret has this name",
+    # pragma: allowlist nextline secret
+    "AWS_SECRET_ACCESS_KEY": "a secret name of another program that test_delegate_worker.py sets, to prove that the "
+    "start line of the worker names it; v2 never reads it",
+    "TOKEN_PATH": "a test input of test_delegate_worker.py: a name that the start line of the worker must not name",
+    "KEY_CHECK_SHARE": "the share of a whole-match unit that the check of the input keys takes in a job "
+    "(delegate/limits.py)",
+    # pragma: allowlist nextline secret
     "SECRET_REGISTRY": "the name of the registry itself, which test_docs_install.py looks for in AGENTS.md",
+    # pragma: allowlist nextline secret
     "FOO_SECRET": "a made-up secret-like name that test_install_manifest.py gives the manifest guard to refuse",
     "LAKEHOUSE_TEST_SECRET": "a dummy secret name on the owner's throwaway HF test job; test_space_hf_live.py checks "
     "that the name survives a reschedule and that no value leaks; v2 never reads it",

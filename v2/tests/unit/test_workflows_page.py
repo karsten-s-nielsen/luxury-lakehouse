@@ -16,6 +16,8 @@ from typing import Any, cast, get_args
 import defusedxml.ElementTree
 import pytest
 from colourkit import LINE_MINIMUM, TEXT_MINIMUM, contrast
+from lakekit import LakeKit
+from workflowkit import as_release_before, create_views, seed, unit, visit
 
 from lakehouse.cards import SLICE_CARDS, CardLimits, WorkflowCard
 from lakehouse.observability import LogRecord
@@ -31,6 +33,7 @@ from lakehouse.services.workflows import (
     TimelineItem,
     WorkflowOverview,
     WorkflowPage,
+    WorkflowService,
     WorkflowStats,
 )
 from lakehouse.ui import filter_state
@@ -109,6 +112,9 @@ def _run(**changes: Any) -> CardRun:
         rate_usd_per_hour=0.01,
         rate_table_date="2026-10-26",
         median_done_check_seconds=0.05,
+        served_matches=0,
+        job_spend_usd=0.0,
+        job_spend_final=True,
     )
     return replace(base, **changes)
 
@@ -127,6 +133,9 @@ def _record(
         freshness_hours=24.0,
         breaches=(),
         limit_notes={},
+        job_spend_30d_usd=0.0,
+        mean_job_spend_usd=0.0,
+        job_spend_final=True,
     )
     return replace(base, **changes)
 
@@ -141,6 +150,9 @@ def _missing(card_id: str, missing: str) -> CardRecord:
         cost_note="not priced",
         freshness="never run",
         freshness_hours=None,
+        job_spend_30d_usd=None,
+        mean_job_spend_usd=None,
+        job_spend_final=None,
     )
 
 
@@ -160,6 +172,9 @@ def _visit(match: str, outcome: str = "written", **changes: Any) -> CardVisit:
         started_at=T0,
         span_id="a" * 16,
         rejected_items=0,
+        computed_in="run",
+        unit_seconds=None,
+        cpu_model=None,
     )
     made = replace(base, **changes)
     if "process_ms" in changes:
@@ -197,6 +212,9 @@ def _stats(**changes: Any) -> WorkflowStats:
         last_full_run_at=T0,
         median_first_match_seconds=4.5,
         breaches_last_run=1,
+        job_spend_30d_usd=0.0,
+        job_spend_final=True,
+        served_matches_last_run=0,
     )
     return replace(base, **changes)
 
@@ -214,6 +232,15 @@ _DETAIL_SECTIONS = (
 )
 #: The variable of a text of the detail view is this prefix and the name of its field in `DetailTexts`.
 _DETAIL = "workflows_detail_"
+
+
+def _distribution_words(detail: CardDetail) -> list[str]:
+    """The texts of the distribution chart of the page, for `pitch_control` with this detail."""
+    fake, state = _Workflows(_all_records(), details={"pitch_control": detail}), _state()
+    workflows.refresh(state, _services(fake))
+    workflows.on_pick_card(state, _services(fake), "pitch_control")
+    chart = defusedxml.ElementTree.fromstring(str(state.workflows_distribution_html))
+    return [node.text or "" for node in chart.iter() if node.tag.endswith("text")]
 
 
 def _detail_view() -> Section:
@@ -973,12 +1000,7 @@ def test_the_distribution_and_the_slowest_visits_use_the_process_time_of_the_vis
         "- C v D, 2024-06-15: 42.0 s",
         "- A v B, 2024-06-14: 7.0 s",
     ]
-    fake = _Workflows(_all_records(), details={"pitch_control": detail})
-    state = _state()
-    workflows.refresh(state, _services(fake))
-    workflows.on_pick_card(state, _services(fake), "pitch_control")
-    chart = defusedxml.ElementTree.fromstring(str(state.workflows_distribution_html))
-    words = [node.text or "" for node in chart.iter() if node.tag.endswith("text")]
+    words = _distribution_words(detail)
     assert "7.0 s" in words and "42.0 s" in words  # the two ends of the axis: the shortest and the longest match
 
 
@@ -1627,3 +1649,318 @@ def test_a_selection_that_is_no_card_falls_back_to_the_first_card() -> None:
     workflows.refresh(state, _services(fake))
     assert state.workflows_selected == SLICE_CARDS[0].id
     assert fake.calls == [("page", "a_card_that_is_gone")]  # the service picks the card: no second read
+
+
+# --- the HF Jobs of a card: served visits and the job spend (delegation spec D23; plan decisions 26 and 30) -----------
+
+_SERVED: dict[str, Any] = {"check_ms": 5, "build_ms": 0, "score_ms": 0, "write_ms": 95, "computed_in": "job"}
+_LOCAL_NOTE = "no charge for a local run"
+#: The two sentences that each cost help of the page holds (plan Task 13).
+_JOBS_PART = "The jobs part is the card's share of the run time of its HF Jobs at the rate of each job."
+_AT_MOST = '"At most" means that the end of a job is not known yet, so its whole time limit counts.'
+_COST_STAT = "Compute cost (30 days)"
+
+
+def _cost_stat(**changes: Any) -> tuple[str, str]:
+    [cell] = [cell for cell in stats_cells(_stats(**changes)) if cell.label == _COST_STAT]
+    return cell.value, cell.detail
+
+
+def test_served_visit_row() -> None:
+    """T40: a served visit has no build time and no score time of the run. A zero in those cells reads as a fast
+    compute of the run, so they read `in a job`, and the column "Computed in" gives the compute time of the units
+    and their processor. A visit that the run computed reads as before, with `this run`."""
+    served = _visit("A v B, 2024-06-14", **_SERVED, unit_seconds=812.0, cpu_model="AMD EPYC 7R13")
+    local = _visit("C v D, 2024-06-15")
+    by_job, by_run = visit_rows(_detail(visits=(served, local)))
+    assert list(by_job) == list(VISIT_HEADERS)
+    assert VISIT_HEADERS[VISIT_HEADERS.index("Rejected") - 1] == "Computed in"
+    assert (by_job["Build"], by_job["Score"]) == ("in a job", "in a job")
+    assert by_job["Computed in"] == "a job (13.5 min, AMD EPYC 7R13)"  # 812 s in the one form of a duration
+    assert (by_job["Check"], by_job["Write"]) == ("5.0 ms", "95 ms")  # the run did the check and the write
+    assert (by_run["Build"], by_run["Score"], by_run["Computed in"]) == ("100 ms", "800 ms", "this run")
+
+
+def test_a_served_visit_with_no_unit_fact_says_what_is_not_recorded() -> None:
+    """A served visit whose unit rows the lake does not hold has no unit second and no CPU model. The cell says so
+    in words, never with an empty place or `None`."""
+    [row] = visit_rows(_detail(visits=(_visit("A v B, 2024-06-14", **_SERVED),)))
+    assert row["Computed in"] == "a job (compute time not recorded, processor not recorded)"
+
+
+def test_the_processor_of_a_served_visit_is_plain_text_in_its_cell() -> None:  # Review Focus 3
+    """The CPU model comes from a file that a job wrote. A table cell is plain text, so the name is in it as it is
+    written, as the other cells with text from data."""
+    odd = _visit("A v B, 2024-06-14", **_SERVED, unit_seconds=60.0, cpu_model="Xeon(R) *Gold* <6140>")
+    [row] = visit_rows(_detail(visits=(odd,)))
+    assert row["Computed in"] == "a job (60.0 s, Xeon(R) *Gold* <6140>)"
+
+
+def test_run_row_cost() -> None:
+    """T40: the cost of a run names the process cost and the spend of its HF Jobs apart. A spend that is not final
+    has "at most". A run with no job reads as before. The break: a run of the Mac Mini that paid for jobs and
+    reads `0 USD (no charge for a local run)`."""
+    runs = (
+        _run(cost_usd=0.02, job_spend_usd=0.11, job_spend_final=True),
+        _run(cost_usd=0.02, job_spend_usd=0.11, job_spend_final=False),
+        _run(cost_usd=0.02),
+        _run(cost_usd=0.0, cost_note=_LOCAL_NOTE, job_spend_usd=0.11, job_spend_final=True),
+        _run(cost_usd=None, cost_note="unknown instance type", job_spend_usd=0.11, job_spend_final=True),
+        _run(cost_usd=0.02, job_spend_usd=None, job_spend_final=False),  # a job with no rate
+    )
+    assert [row["Cost"] for row in run_rows(_detail(runs=runs))] == [
+        "0.0200 USD process + 0.1100 USD jobs",
+        "0.0200 USD process + at most 0.1100 USD jobs",
+        "0.0200 USD",
+        "0 USD (no charge for a local run) process + 0.1100 USD jobs",
+        "unknown instance type process + 0.1100 USD jobs",
+        "0.0200 USD process + a job spend that is not known",
+    ]
+
+
+def test_run_row_from_jobs() -> None:
+    """T40: the run row says how many of its matches came from jobs, of the matches that the run stored a result
+    for (written or empty). The three match times are of the matches that the run computed: when each came from a
+    job, the cells say so, and not that no match was written."""
+    served = _run(matches={"written": 38, "done": 60, "empty": 2, "failed": 1, "deferred": 0}, served_matches=12)
+    every = _run(
+        matches={"written": 2, "done": 0, "empty": 0, "failed": 0, "deferred": 0},
+        served_matches=2,
+        first_written_seconds=None,
+        median_written_seconds=None,
+        p90_written_seconds=None,
+    )
+    nothing = _run(first_written_seconds=None, median_written_seconds=None, p90_written_seconds=None)
+    rows = run_rows(_detail(runs=(served, _run(), every, nothing)))
+    assert list(rows[0]) == list(RUN_HEADERS)
+    assert RUN_HEADERS[RUN_HEADERS.index("90th pct") + 1] == "From jobs"
+    assert [row["From jobs"] for row in rows] == ["12 of 40 matches", "none", "2 of 2 matches", "none"]
+    times = ("First match", "Median", "90th pct")
+    assert [rows[2][name] for name in times] == ["no match computed in this run"] * 3
+    assert [rows[3][name] for name in times] == ["no match written"] * 3
+    assert [rows[0][name] for name in times] == ["3.0 s", "2.0 s", "2.8 s"]
+    assert card_row(_record(run=every))["First match"] == "no match computed in this run"
+    assert card_row(_record(run=nothing))["First match"] == "no match written"
+
+
+def test_the_first_match_figure_says_when_the_matches_came_from_jobs() -> None:
+    """The median first match of the stats bar is over the matches that the last run computed. When no card has
+    such a time and HF Jobs computed matches, the figure says so: `no match written` is false beside the matches
+    that the run wrote from jobs."""
+
+    def figure(**changes: Any) -> tuple[str, str]:
+        [cell] = [cell for cell in stats_cells(_stats(**changes)) if cell.label == "Median first match"]
+        return cell.value, cell.detail
+
+    assert figure(median_first_match_seconds=None, served_matches_last_run=12) == (
+        "matches came from jobs",
+        "in the last run",
+    )
+    assert figure(median_first_match_seconds=None) == ("no match written", "in the last run")
+    assert figure(median_first_match_seconds=None, served_matches_last_run=None) == (
+        "no match written",
+        "in the last run",
+    )
+    assert figure(served_matches_last_run=12) == ("4.5 s", "in the last run")
+    left_out = "A match whose rows an HF Job computed is left out"
+    assert left_out in STAT_HELP["Median first match"] and left_out in HELP["First match"]
+
+
+def test_a_run_of_a_card_that_is_not_a_compute_card_has_no_match_from_a_job() -> None:
+    model = _run(matches={}, rows=None, cost_usd=None, cost_note="not priced", served_matches=None)
+    detail = _detail(_record("fct_actions", run=model, cost_note="not priced"), runs=(model,), visits=())
+    [row] = run_rows(detail)
+    assert (row["From jobs"], row["Cost"]) == ("not a compute card", "not priced")
+
+
+def test_the_work_time_of_a_run_with_served_matches_names_them() -> None:
+    """The work time of a card is the build, score and write time of the run. With served matches it holds only
+    their write time: next to "40 written" that reads as a fast compute of the run. So the cell names the matches
+    from jobs. A run with no served match reads as before."""
+    served = _run(
+        matches={"written": 38, "done": 60, "empty": 2, "failed": 1, "deferred": 0}, served_matches=12, work_seconds=1.2
+    )
+    assert card_row(_record(run=served))["Workflow Duration"] == "1.2 s (12 of 40 matches from jobs)"
+    assert card_row(_record())["Workflow Duration"] == "3.9 s"
+    assert "A match from an HF Job adds only its write time" in HELP["Workflow Duration"]
+
+
+@pytest.mark.parametrize(("final", "mark"), [(True, ""), (False, "at most ")])
+def test_cost_figures_name_the_jobs(final: bool, mark: str) -> None:
+    """T40, Review Focus 7: each of the seven cost figures of a card names its job spend beside its process cost,
+    with "at most" when a spend in it is not final. The two parts are never added in the figure of a card: the mean
+    of each part has its own runs."""
+    run = _run(cost_usd=0.02, job_spend_usd=0.11, job_spend_final=final)
+    record = _record(
+        run=run,
+        cost_30d_usd=0.06,
+        mean_cost_usd=0.03,
+        job_spend_30d_usd=0.18,
+        mean_job_spend_usd=0.09,
+        job_spend_final=final,
+    )
+    row = card_row(record)
+    assert row["Cost (30d)"] == f"0.0600 USD process + {mark}0.1800 USD jobs"
+    assert row["Avg/Run"] == f"0.0300 USD process + {mark}0.0900 USD jobs"
+    lines = detail_texts(_detail(record, runs=(run,))).cost.splitlines()
+    assert f"- Cost estimate of the last run: 0.0200 USD process + {mark}0.1100 USD jobs" in lines
+    assert f"- Sum over the last 30 days: 0.0600 USD process + {mark}0.1800 USD jobs" in lines
+    assert f"- Mean for a run: 0.0300 USD process + {mark}0.0900 USD jobs" in lines
+    # the stats figure is one number: the process cost of the compute cards plus their job spend
+    assert _cost_stat(cost_30d_usd=0.42, job_spend_30d_usd=0.18, job_spend_final=final) == (
+        f"{mark}0.6000 USD",
+        "0.4200 USD process + 0.1800 USD jobs, estimate at the rates of 2026-10-26",
+    )
+
+
+def test_a_card_with_no_job_has_the_cost_figures_of_before() -> None:
+    record = _record()  # a job spend of 0, final: the card had runs and no job
+    row = card_row(record)
+    assert (row["Cost (30d)"], row["Avg/Run"]) == ("0.0360 USD", "0.0012 USD")
+    lines = detail_texts(_detail(record)).cost.splitlines()
+    assert "- Cost estimate of the last run: 0.0012 USD" in lines
+    assert "- Sum over the last 30 days: 0.0360 USD" in lines
+    assert "- Mean for a run: 0.0012 USD" in lines
+    assert _cost_stat() == ("0.4200 USD", "estimate at the rates of 2026-10-26")
+    assert [row["Cost"] for row in run_rows(_detail(record))] == ["0.0012 USD"]
+
+
+def test_cost_figures_of_an_install_with_no_process_cost_name_the_jobs() -> None:
+    """Review Focus 7: the process cost of the Mac Mini is 0, with its reason. After a night that paid for jobs, no
+    cost figure reads as a bare zero: each names the job spend, and the stats figure is the job spend."""
+    run = _run(cost_usd=0.0, cost_note=_LOCAL_NOTE, job_spend_usd=0.11, job_spend_final=True, platform="local")
+    record = _record(
+        run=run,
+        cost_30d_usd=0.0,
+        mean_cost_usd=0.0,
+        cost_note=_LOCAL_NOTE,
+        job_spend_30d_usd=0.18,
+        mean_job_spend_usd=0.09,
+        job_spend_final=True,
+    )
+    row = card_row(record)
+    assert row["Cost (30d)"] == "0 USD (no charge for a local run) process + 0.1800 USD jobs"
+    assert row["Avg/Run"] == "0 USD (no charge for a local run) process + 0.0900 USD jobs"
+    lines = detail_texts(_detail(record, runs=(run,))).cost.splitlines()
+    assert "- Cost estimate of the last run: 0 USD (no charge for a local run) process + 0.1100 USD jobs" in lines
+    assert "- Sum over the last 30 days: 0 USD (no charge for a local run) process + 0.1800 USD jobs" in lines
+    assert "- Mean for a run: 0 USD (no charge for a local run) process + 0.0900 USD jobs" in lines
+    assert _cost_stat(cost_30d_usd=0.0, job_spend_30d_usd=0.18) == (
+        "0.1800 USD",
+        "0 USD process + 0.1800 USD jobs, estimate at the rates of 2026-10-26",
+    )
+    # no run of the window has a process cost: the figure is the job spend, and the detail says so
+    assert _cost_stat(cost_30d_usd=None, job_spend_30d_usd=0.18, job_spend_final=False) == (
+        "at most 0.1800 USD",
+        "no priced run process + 0.1800 USD jobs",
+    )
+
+
+def test_a_job_spend_that_is_not_known_is_said_in_each_cost_figure() -> None:
+    """A job with no rate has no spend. No figure shows the process cost alone as if it were the whole cost, and
+    none shows a zero for the jobs."""
+    run = _run(cost_usd=0.02, job_spend_usd=None, job_spend_final=False)
+    unknown: dict[str, Any] = {"job_spend_30d_usd": None, "mean_job_spend_usd": None, "job_spend_final": False}
+    record = _record(run=run, cost_30d_usd=0.06, mean_cost_usd=0.03, **unknown)
+    row = card_row(record)
+    assert row["Cost (30d)"] == "0.0600 USD process + a job spend that is not known"
+    assert row["Avg/Run"] == "0.0300 USD process + a job spend that is not known"
+    assert "- Mean for a run: 0.0300 USD process + a job spend that is not known" in (
+        detail_texts(_detail(record, runs=(run,))).cost.splitlines()
+    )
+    assert _cost_stat(job_spend_30d_usd=None, job_spend_final=False) == (
+        "0.4200 USD",
+        "process only: a job spend is not known, estimate at the rates of 2026-10-26",
+    )
+
+
+def test_cost_help_names_the_jobs() -> None:
+    closing = detail_texts(_detail()).cost.split("\n\n")[-1]
+    for text in (HELP["Cost (30d)"], HELP["Avg/Run"], STAT_HELP[_COST_STAT], closing):
+        assert _JOBS_PART in text and _AT_MOST in text, text
+    assert closing.startswith("The process part is the card's process time at a dated rate.")
+    assert "The figure is the card's process time" not in closing
+
+
+def test_the_two_new_columns_are_explained_on_the_page() -> None:
+    """Each new column has a sentence that says what it is, in the text of its table."""
+    texts = detail_texts(_detail())
+    assert (
+        "From jobs is the number of matches whose rows HF Jobs computed, of the matches with a stored result."
+        in texts.execution
+    )
+    assert "The three match times leave those matches out: the run did not compute them." in texts.execution
+    assert "Computed in says where the rows of a visit were computed" in texts.visits_note
+    assert "A visit from a job reads `in a job` for Build and Score: the run did not do that work." in texts.visits_note
+
+
+def test_the_distribution_chart_leaves_out_served_visits() -> None:
+    """The distribution chart shows the match times of the last run. A served visit has the time of a check and a
+    write only: as a bar of the chart it reads as a fast compute of the run (owner condition P11). The chart is of
+    the visits that the run computed, and its text says so when a visit came from a job."""
+    visits = (
+        _visit("A v B, 2024-06-14", process_ms=7_000),
+        _visit("C v D, 2024-06-15", process_ms=42_000),
+        _visit("E v F, 2024-06-16", **_SERVED, unit_seconds=812.0, cpu_model="AMD EPYC 7R13"),  # 100 ms in the run
+    )
+    detail = _detail(visits=visits)
+    words = _distribution_words(detail)
+    assert "7.0 s" in words and "42.0 s" in words and "100 ms" not in words
+    said = "A match from a job is not in the distribution chart: the run did not compute it."
+    assert said in detail_texts(detail).charts
+    assert said not in detail_texts(_detail()).charts  # no visit from a job: the text of before
+
+
+def test_the_slowest_visits_leave_out_served_visits() -> None:
+    """The list of the slowest visits gives the process time of each. A served visit has the time of a check and a
+    write only: in the list it reads as a fast compute of the run (owner condition P11). The list has the visits that
+    the run computed, and it says so when a visit came from a job. With no other visit it does not read "no visit"."""
+    served = _visit("E v F, 2024-06-16", **_SERVED, unit_seconds=812.0, cpu_model="AMD EPYC 7R13")
+    computed = (
+        _visit("A v B, 2024-06-14", process_ms=7_000),
+        _visit("C v D, 2024-06-15", process_ms=42_000),
+    )
+    assert detail_texts(_detail(visits=(*computed, served))).slowest_visits.splitlines() == [
+        "- C v D, 2024-06-15: 42.0 s",
+        "- A v B, 2024-06-14: 7.0 s",
+        "- A match from a job is not in this list: the run did not compute it.",
+    ]
+    assert detail_texts(_detail(visits=(served,))).slowest_visits == "- none: each match came from a job"
+    assert detail_texts(_detail(visits=computed)).slowest_visits.splitlines() == [
+        "- C v D, 2024-06-15: 42.0 s",
+        "- A v B, 2024-06-14: 7.0 s",
+    ]
+
+
+def test_page_on_a_lake_of_the_release_before(kit: LakeKit) -> None:
+    """Plan decision 30: between the deploy of this release and its first run, the lake has the views of the
+    release before. The two new columns read `not recorded`; each other cell and each cost figure reads as it did
+    before this release."""
+    cat = kit.catalog(run_id="seed")
+    try:
+        create_views(cat.conn)
+        seed(
+            cat.conn,
+            visits=[visit("r1", "pitch_control", 1, times=(0, 0, 1_800_000, 0))],
+            units=[unit("r1", "pitch_control")],
+        )
+        as_release_before(cat.conn)
+        kit.commit(cat)
+    finally:
+        cat.close()
+    cards = tuple(_BY_ID.values())
+    service = WorkflowService(kit.storage, cards=cards, clock=lambda: T0 + timedelta(days=1), catalog=kit.reads)
+    view = service.page("pitch_control")
+    [run_row] = run_rows(view.detail)
+    [visit_row] = visit_rows(view.detail)
+    assert (run_row["From jobs"], visit_row["Computed in"]) == ("not recorded", "not recorded")
+    assert (run_row["Cost"], run_row["Median"]) == ("0.0050 USD", "30.0 min")
+    assert (visit_row["Build"], visit_row["Score"]) == ("0 s", "30.0 min")
+    row = card_row(view.detail.record)
+    assert (row["Cost (30d)"], row["Avg/Run"], row["Workflow Duration"]) == ("0.0050 USD", "0.0050 USD", "30.0 min")
+    lines = detail_texts(view.detail).cost.splitlines()
+    assert "- Cost estimate of the last run: 0.0050 USD" in lines
+    assert "- Sum over the last 30 days: 0.0050 USD" in lines
+    assert "- Mean for a run: 0.0050 USD" in lines
+    [cost] = [cell for cell in stats_cells(view.overview.stats) if cell.label == _COST_STAT]
+    assert (cost.value, cost.detail) == ("0.0050 USD", "estimate at the rates of 2026-10-26")

@@ -11,10 +11,10 @@ from typing import Final
 import pytest
 import zstandard
 from cryptography.exceptions import InvalidTag
+from lakekit import local_storage
 
 from lakehouse.raw.archive import Delivery, RawArchive, raw_key
 from lakehouse.raw.encryption import decrypt_raw
-from lakehouse.storage.keys import RootMap, StorageRootInfo
 from lakehouse.storage.local import LocalStorage
 
 _KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"  # pragma: allowlist secret
@@ -50,16 +50,6 @@ _GOLDEN_PLAIN: Final = (
 )
 
 
-def _storage(base: Path) -> LocalStorage:
-    roots = RootMap(
-        lake=StorageRootInfo(local_path=base / "lake", hf_bucket=None, s3_bucket_path=None),
-        restricted=StorageRootInfo(local_path=base / "lake-restricted", hf_bucket=None, s3_bucket_path=None),
-    )
-    (base / "lake").mkdir(parents=True, exist_ok=True)
-    (base / "lake-restricted").mkdir(parents=True, exist_ok=True)
-    return LocalStorage(roots)
-
-
 def _delivery() -> Delivery:
     raw = b"<data>" + _MARKER * 100 + b"</data>"
     return Delivery.received(
@@ -75,7 +65,7 @@ def _delivery() -> Delivery:
 
 
 def test_raw_encrypted_at_rest_and_reads_back(tmp_path: Path) -> None:
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     delivery = _delivery()
     arch = RawArchive(storage, enabled=True, key=_KEY)
     key = arch.store(delivery)
@@ -88,7 +78,7 @@ def test_raw_encrypted_at_rest_and_reads_back(tmp_path: Path) -> None:
 
 
 def test_raw_unencrypted_is_plain_zstd(tmp_path: Path) -> None:
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     delivery = _delivery()
     arch = RawArchive(storage, enabled=True, key=None)
     key = arch.store(delivery)
@@ -101,7 +91,7 @@ def test_raw_unencrypted_is_plain_zstd(tmp_path: Path) -> None:
 def test_encrypted_raw_uses_the_single_lake_root(tmp_path: Path) -> None:
     """Encrypted-local is a single root (spec S1 A-prime): a private raw delivery goes to the lake root, protected
     by the encryption, not to a restricted root. Unencrypted-local keeps the two-root split."""
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     private = Delivery.received(
         provider="skillcorner",
         channel="pining",
@@ -122,7 +112,7 @@ def test_encrypted_raw_round_trip_preserves_both_classifications(tmp_path: Path)
     """S1-IMPL-05: a public and a private delivery both round-trip through the keyed single-root archive — each is
     stored (in the lake root), located and read back by its own content hash, so the public/private classification
     is not lost when the two-root split collapses to one encrypted root."""
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     archive = RawArchive(storage, enabled=True, key=_KEY)
     deliveries = {
         vis: Delivery.received(
@@ -144,7 +134,7 @@ def test_encrypted_raw_round_trip_preserves_both_classifications(tmp_path: Path)
 
 
 def test_wrong_key_cannot_read(tmp_path: Path) -> None:
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     delivery = _delivery()
     RawArchive(storage, enabled=True, key=_KEY).store(delivery)
     with pytest.raises(Exception):  # noqa: B017 - GCM auth failure on a wrong key
@@ -153,7 +143,7 @@ def test_wrong_key_cannot_read(tmp_path: Path) -> None:
 
 def _golden_lake(tmp_path: Path, blob: str) -> tuple[LocalStorage, str]:
     """A lake that holds the stored object `blob` (base64) of the golden payload; returns the payload's sha256."""
-    storage = _storage(tmp_path)
+    storage = local_storage(tmp_path)
     sha256 = hashlib.sha256(_GOLDEN_PAYLOAD).hexdigest()
     storage.put_if_absent("lake", raw_key(sha256), base64.b64decode(blob))
     return storage, sha256

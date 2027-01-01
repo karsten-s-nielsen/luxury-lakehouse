@@ -15,8 +15,16 @@ from typing import Any
 import pyarrow as pa
 
 from lakehouse.bronze.schemas import BronzeTable, bronze_table
-from lakehouse.config.model import AllClause, CheckpointConfig, ModuleConfig, ModuleId, Settings, load_defaults
-from lakehouse.config.store import ConfigStore
+from lakehouse.config.model import (
+    AllClause,
+    CheckpointConfig,
+    DelegateConfig,
+    ModuleConfig,
+    ModuleId,
+    Settings,
+    load_defaults,
+)
+from lakehouse.config.store import HISTORY_PREFIX, ConfigStore
 from lakehouse.entries import ArtifactRef, SourceEntry
 from lakehouse.errors import UnmappedFieldError
 from lakehouse.ids.keys import match_key
@@ -24,6 +32,7 @@ from lakehouse.ids.native import Channel, Provider
 from lakehouse.parsers.base import CoordinateSystem, NamesBundle, ParsedMatch
 from lakehouse.parsers.columns import with_audit
 from lakehouse.raw.archive import Delivery
+from lakehouse.runs.dbt import DbtResult
 from lakehouse.sources.base import PreviewResult
 from lakehouse.storage.base import Storage
 
@@ -221,6 +230,23 @@ def save_settings(
         version = 0
     store.save(settings, expected_version=version, operator="test")
     return settings
+
+
+def save_delegate(storage: Storage, delegate: DelegateConfig) -> int:
+    """Put a `delegate` block into the saved config of the lake, and give the new version of the config."""
+    store = ConfigStore(storage)
+    settings, version = store.load()
+    return store.save(settings.model_copy(update={"delegate": delegate}), expected_version=version, operator="test")
+
+
+def config_history(storage: Storage) -> list[str]:
+    """The key of each saved version of the config, sorted."""
+    return sorted(info.key for info in storage.list("lake", HISTORY_PREFIX))
+
+
+def good_dbt(cat: Any, *, run_id: str, caps: Any, select: str | None = None) -> DbtResult:
+    """The `dbt` of a run that builds no model and succeeds."""
+    return DbtResult(success=True, results=[], run_results_key=f"runs/dbt/{run_id}/run_results.json")
 
 
 def _no_errors(**_: Any) -> None:

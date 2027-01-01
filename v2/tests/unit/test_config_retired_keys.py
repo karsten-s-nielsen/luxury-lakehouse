@@ -14,16 +14,15 @@ from dataclasses import fields
 from pathlib import Path
 
 import pytest
-from clikit import Cli
+from clikit import lake_cli
 from lakekit import LakeKit
-from runkit import active, save_settings
+from runkit import active, config_history, save_settings
 
 from lakehouse.compute.control import ComputeControl
 from lakehouse.config.model import ComputeConfig
 from lakehouse.config.retired import RETIRED_KEYS
-from lakehouse.config.store import CONFIG_KEY, HISTORY_PREFIX, ConfigStore
+from lakehouse.config.store import CONFIG_KEY, ConfigStore
 from lakehouse.storage.base import Storage
-from lakehouse.storage.roots import LAKE_ROOT_ENV, RESTRICTED_ROOT_ENV
 
 RETIRED = "compute.check_every_frames"
 
@@ -35,10 +34,6 @@ def _with_the_retired_key(storage: Storage) -> int:
     document["settings"]["compute"]["check_every_frames"] = 500
     storage.put("lake", CONFIG_KEY, json.dumps(document).encode("utf-8"))
     return int(document["version"])
-
-
-def _history(storage: Storage) -> list[str]:
-    return sorted(info.key for info in storage.list("lake", HISTORY_PREFIX))
 
 
 def test_the_retired_key_is_named_with_its_reason() -> None:
@@ -72,20 +67,13 @@ def test_prune_saves_without_the_retired_key(kit: LakeKit, caplog: pytest.LogCap
 def test_prune_without_a_retired_key_changes_nothing(kit: LakeKit) -> None:
     save_settings(kit.storage, [active("idsse_public")])
     store = ConfigStore(kit.storage)
-    before, version = _history(kit.storage), store.load()[1]
-    assert store.prune(operator="ops") == version and _history(kit.storage) == before
+    before, version = config_history(kit.storage), store.load()[1]
+    assert store.prune(operator="ops") == version and config_history(kit.storage) == before
 
 
 def test_config_prune_from_the_cli(kit: LakeKit, tmp_path: Path) -> None:
     version = _with_the_retired_key(kit.storage)
-    lake, restricted = kit.roots.lake.local_path, kit.roots.restricted.local_path
-    assert lake is not None and restricted is not None
-    env = {LAKE_ROOT_ENV: str(lake), RESTRICTED_ROOT_ENV: str(restricted), "LAKEHOUSE_CONFIG_DIR": str(tmp_path / "c")}
-
-    def open_kit(resolved: object, env: object) -> Storage:
-        return kit.storage
-
-    code, [line] = Cli(env, open_storage=open_kit)("config", "prune")
+    code, [line] = lake_cli(kit, tmp_path)("config", "prune")
     assert code == 0 and line["version"] == version + 1 and line["removed"] == [RETIRED]
 
 

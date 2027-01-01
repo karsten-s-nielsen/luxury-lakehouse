@@ -1,0 +1,8 @@
+{
+  "note": "NOT a real record. No record of a job that passed its scheduling timeout exists. The stage is the terminal stage of a failed job in huggingface_hub 2.8.0 (JobStage.ERROR), and the field names are those of its JobInfo and JobStatus. The message text is an assumption, by analogy with the real message 'Job timeout'. Replace this file when a run shows a real record (delegation plan, Task 19).",
+  "stage": "ERROR",
+  "message": "Job scheduling timeout",
+  "created_at": "2026-12-30T00:00:00+00:00",
+  "started_at": null,
+  "finished_at": "2026-12-30T00:10:00+00:00"
+}

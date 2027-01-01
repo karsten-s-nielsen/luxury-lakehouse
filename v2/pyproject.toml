@@ -1,6 +1,6 @@
 [project]
 name = "lakehouse"
-version = "0.4.4"
+version = "0.5.0"
 description = "Lakehouse v2: ingestion of open soccer data into a DuckLake catalog with typed bronze and conformed dimensions."
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -60,8 +60,12 @@ build-backend = "hatchling.build"
 packages = ["src/lakehouse"]
 
 # The dbt project travels in the wheel for the HF images (plan Task 23; lakehouse.runs.dbt.project_dir).
+# The two release files travel too: the code archive of a compute job holds them, so that the job installs the
+# locked packages of its coordinator (delegation spec D20; lakehouse.delegate.archive).
 [tool.hatch.build.targets.wheel.force-include]
 "dbt" = "lakehouse/_dbt"
+"pyproject.toml" = "lakehouse/_release/pyproject.toml"
+"uv.lock" = "lakehouse/_release/uv.lock"
 
 [tool.uv]
 # v1 ADR-083: taipy 4.1.1 pins flask-socketio below 5.5.1; the override lifts it.
@@ -100,9 +104,10 @@ norecursedirs = ["reference", ".venv", "*.egg-info"]
 markers = [
     "live: reads public network sources",
     "heavy: downloads or parses a full tracking file (Mac Mini only, always with live or bench)",
-    "hf: uses real Hugging Face resources (Gate G-B); always with hf_job or hf_space",
+    "hf: uses real Hugging Face resources (Gate G-B); always with hf_job, hf_space or hf_launch",
     "hf_job: runs inside an owner-launched HF Job with the Job secrets",
     "hf_space: runs inside an owner-launched HF Job that holds only the Space token",
+    "hf_launch: launches real HF jobs from this machine; needs LAKEHOUSE_HF_JOBS_TOKEN and LAKEHOUSE_HF_STAGING_TOKEN",
     "bench: production-scale benchmark (Mac Mini)",
     "install: runs on a real local install, outside CI (local-install spec 16)",
     "secrets(*names, optional=()): the registry secrets that an opt-in test needs (local-install spec 13.1)",
@@ -174,8 +179,23 @@ ignored_imports = [
     "lakehouse.schedule.hf_jobs -> huggingface_hub",
     "lakehouse.deploy.hf -> huggingface_hub",
     "lakehouse.ops.doctor_hf -> huggingface_hub",
+    "lakehouse.delegate.hf -> huggingface_hub",
 ]
 unmatched_ignored_imports_alerting = "none"
+
+[[tool.importlinter.contracts]]
+# The compute loop knows the delegation only by the protocols of compute/base.py; runs/run.py gives it the object.
+name = "The compute package does not import the delegation package (delegation spec D1)"
+type = "forbidden"
+source_modules = ["lakehouse.compute"]
+forbidden_modules = ["lakehouse.delegate"]
+
+[[tool.importlinter.contracts]]
+# A job has no token and makes no client of the Hub: the code that runs in a job never loads the HF ports.
+name = "The delegation worker and its unit code do not import the HF ports (delegation spec D20)"
+type = "forbidden"
+source_modules = ["lakehouse.delegate.worker", "lakehouse.delegate.unit"]
+forbidden_modules = ["lakehouse.delegate.hf"]
 
 [[tool.importlinter.contracts]]
 name = "Channel adapters and provider parsers are independent (spec section 6)"

@@ -407,6 +407,8 @@ The restore test (§23.6) restores to the state before the last run. It checks t
 
 Config values for DuckDB `threads` and `memory_limit` and for the pyarrow CPU count. Defaults: 4 threads and 3 GB (the values the spike used on the AI-PC). A run processes one heavy match at a time and avoids extra in-memory copies of large tables.
 
+**Amended (2026-12-30, owner decisions of 2026-12-29; ADR-023):** the rule holds for each process. With `delegate.mode: hf`, a run computes its stale tracking matches in parallel HF Jobs. The coordinator still holds one frame at a time, and so does each worker process of a job. A job runs several workers: a worker starts only when a core is free and the predicted peaks of the running units and of the new unit fit under the memory limit of the job minus 4 GiB (delegation spec `2026-12-29-v2-compute-delegation-design.md`, D14).
+
 These caps do not cover the Python parse. One IDSSE positions file is 354.5 MB of XML with 3.2 M player rows, and its parse runs outside DuckDB's `memory_limit`. The builder must measure the peak RSS of one IDSSE parse and one SkillCorner parse (on the Mac Mini, not the AI-PC), record the budget in ADR-002, and add a benchmark that fails above it (§26 item 13).
 
 ## 11. Data model

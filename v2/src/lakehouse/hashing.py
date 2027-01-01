@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import bz2
 import hashlib
+import re
 import zlib
 from typing import Final, Literal
 
@@ -20,6 +21,8 @@ from lakehouse.errors import IntegrityError
 Wrapper = Literal["none", "gzip", "bz2"]
 
 MAX_DECODED_BYTES: Final = 4 * 1024**3
+#: The text form of a SHA-256, for `fullmatch`.
+SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
 _GZIP_MAGIC: Final = b"\x1f\x8b"
 _BZ2_MAGIC: Final = b"BZh"
 _CHUNK: Final = 1024 * 1024
@@ -92,3 +95,12 @@ def content_sha256(data: bytes) -> str:
 def delivery_sha256(data: bytes) -> str:
     """SHA-256 of the bytes exactly as delivered."""
     return hashlib.sha256(data).hexdigest()
+
+
+def checked_bytes(data: bytes, *, name: str, size: int, sha256: str | None) -> bytes:
+    """`data` when it has the size and the SHA-256 that a manifest gives for it; else a `ValueError` with `name`."""
+    if len(data) != size:
+        raise ValueError(f"{name}: the size is {len(data)} bytes, and the manifest says {size}")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"{name}: the SHA-256 is not that of the manifest")
+    return data

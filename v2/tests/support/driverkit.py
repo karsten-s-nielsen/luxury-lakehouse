@@ -5,7 +5,8 @@ catalog and a fake bronze writer. It returns the spans that the run finished and
 The spans go to an exporter that this module holds, so a test can also see the order in which they end.
 
 `collected_spans` and `collected_lines` give the same two records to a test that drives the loop itself, and
-`tracking_lake` is the in-memory lake of the real tracking step drivers.
+`tracking_lake` is the in-memory lake of the real tracking step drivers, with `tracking_frame` as the built frame of
+its match.
 """
 
 from __future__ import annotations
@@ -38,27 +39,46 @@ from lakehouse.telemetry import current_trace_ids, install_providers
 
 __all__ = [
     "CLOCK",
+    "EINTR_TEXT",
+    "KEY_SCHEMA",
     "RUN_LOGGER",
     "Conn",
+    "CountingCall",
+    "Produce",
+    "Recorded",
     "Row",
     "StoringWriter",
     "Writer",
+    "answering_control",
+    "bronze",
     "collected_lines",
     "collected_spans",
+    "eintr",
     "fake_catalog",
     "points",
     "run_group",
     "run_group_with_reader",
+    "tally",
+    "tracking_frame",
     "tracking_lake",
 ]
 
 CLOCK = datetime(2026, 11, 25, tzinfo=UTC)
 RUN_LOGGER = "lakehouse.runs.run"
-_SCHEMA = pa.schema([pa.field("canonical_match_key", pa.int64())])
+#: The schema of the rows that `bronze` gives.
+KEY_SCHEMA = pa.schema([pa.field("canonical_match_key", pa.int64())])
+#: DuckDB's text of 2026-12-22 in its real form: the lake's folder, a DuckLake data file, the cause last. The file
+#: name is not a real one.
+EINTR_TEXT = (
+    'IO Error: Cannot open file "/Volumes/Development/lakehouse/lake/data/main/gradientsports_matches/'
+    'ducklake-00000000-0000-7000-8000-000000000001.parquet": Interrupted system call'
+)
 #: A digested module that every test can name: its digest is what a summary event must hold.
 DEFAULT_CODE_MODULES = ("lakehouse.compute.control",)
 #: What a member gives for a match: `written` (two rows), `done`, `empty`, or the exception that its scorer raised.
 MemberResult = str | Exception
+#: The function that gives the result of each member for one match.
+Produce = Callable[[Any, int, Visit], Mapping[str, GroupResult]]
 
 
 class Row:
@@ -168,6 +188,42 @@ def collected_spans() -> Generator[list[ReadableSpan], None, None]:
         install_providers("off")
 
 
+class Recorded:
+    """The reads of what a scripted compute recorded, for a class that keeps its spans and its errors."""
+
+    spans: list[Any]
+    errors: list[dict[str, Any]]
+
+    def of(self, kind: str) -> list[dict[str, Any]]:
+        """Each recorded error of the kind `kind`, in order."""
+        return [error for error in self.errors if error["kind"] == kind]
+
+    def visits(self) -> list[Any]:
+        return [span for span in self.spans if span.name == "lakehouse.compute.match"]
+
+    def _events(self, name: str) -> list[dict[str, Any]]:
+        return [dict(event.attributes or {}) for span in self.visits() for event in span.events if event.name == name]
+
+    def results(self) -> dict[str, list[dict[str, Any]]]:
+        """Each card's result events, in order. One result event gives one row of `ops_card_matches`."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        for event in self._events("lakehouse.compute.result"):
+            found.setdefault(str(event["lakehouse.card"]), []).append(event)
+        return found
+
+    def counts(self) -> list[tuple[str, str, str, int]]:
+        """Each count event as (card, kind, reason, items), sorted."""
+        return sorted(
+            (
+                str(event["lakehouse.card"]),
+                str(event["lakehouse.kind"]),
+                str(event["lakehouse.reason"]),
+                int(event["lakehouse.items"]),
+            )
+            for event in self._events("lakehouse.compute.count")
+        )
+
+
 @contextmanager
 def collected_lines(logger_name: str = RUN_LOGGER) -> Generator[list[logging.LogRecord], None, None]:
     """The records that the logger `logger_name` gets inside the block, from the level INFO."""
@@ -214,8 +270,47 @@ def tracking_lake() -> duckdb.DuckDBPyConnection:
     return c
 
 
-def _bronze(rows: int) -> MatchBronze:
-    return MatchBronze(data=pa.table({"canonical_match_key": pa.array([0] * rows, pa.int64())}), source_hash="h" * 16)
+class CountingCall:
+    """A frame builder or a scorer of a tracking step: it gives `result` or raises `exc`, and it keeps its calls."""
+
+    def __init__(self, result: Any = None, exc: BaseException | None = None) -> None:
+        self.calls = 0
+        self.kwargs: list[dict[str, Any]] = []
+        self.result = result
+        self.exc = exc
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls += 1
+        self.kwargs.append(kwargs)
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+def tracking_frame() -> Any:
+    """One built frame of the match of `tracking_lake`: a player of each team (home 100, away 200) and the ball."""
+    import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
+
+    return pd.DataFrame(
+        {"game_id": [7, 7, 7], "team_id": [100, 200, None], "is_ball": [False, False, True], "frame_id": [0, 0, 0]}
+    )
+
+
+def bronze(rows: int, source_hash: str = "h" * 16) -> MatchBronze:
+    """The rows of one card for one match."""
+    return MatchBronze(
+        data=pa.table({"canonical_match_key": pa.array([0] * rows, pa.int64())}), source_hash=source_hash
+    )
+
+
+def eintr() -> duckdb.IOException:
+    """A file open that the operating system interrupted."""
+    return duckdb.IOException(EINTR_TEXT)
+
+
+def tally(outcome: ComputeOutcome) -> tuple[int, int, int, int, int]:
+    """(matches, rows, empty, failed, deferred) of one outcome."""
+    return (outcome.matches, outcome.rows, outcome.empty_matches, outcome.failed_matches, outcome.deferred_matches)
 
 
 class _Group:
@@ -255,7 +350,7 @@ class _Group:
             if isinstance(result, Exception):
                 given[name] = result
             else:
-                given[name] = {"written": _bronze(2), "done": SkipReason.DONE, "empty": SkipReason.EMPTY}[result]
+                given[name] = {"written": bronze(2), "done": SkipReason.DONE, "empty": SkipReason.EMPTY}[result]
         return given
 
     def __call__(
@@ -264,7 +359,7 @@ class _Group:
         return run_per_match_group(
             cat,
             step="+".join(self.names),
-            members=tuple(GroupMember(name, f"{name}_values", _SCHEMA) for name in self.names),
+            members=tuple(GroupMember(name, f"{name}_values", KEY_SCHEMA) for name in self.names),
             matches=self._matches,
             match_key_of=int,
             produce=self._produce,
@@ -276,22 +371,29 @@ class _Group:
         )
 
 
-def _control(may_start: Sequence[bool] | None, on_written: Callable[[], None] | None) -> ComputeControl:
-    """A control with no deadline. `may_start` gives the answers of `may_start_match` in order; its last answer
-    stands for every later call. It is a `ComputeControl`, so the driver can make its own copy of it
-    (`dataclasses.replace`), and the copy gives the same answers."""
-    answers = list(may_start) if may_start is not None else [True]
+def answering_control(
+    *,
+    may_start: Sequence[bool] = (True,),
+    stop: Sequence[bool] = (False,),
+    on_written: Callable[[], None] = lambda: None,
+) -> ComputeControl:
+    """A control with no deadline. `may_start` and `stop` give the answers of `may_start_match` and `should_stop` in
+    order; the last answer of each stands for every later call. It is a `ComputeControl`, so the driver can make its
+    own copy of it (`dataclasses.replace`), and the copy gives the same answers."""
+    starts, stops = list(may_start), list(stop)
+
+    def answer(answers: list[bool]) -> bool:
+        return answers.pop(0) if len(answers) > 1 else answers[0]
 
     class _Answering(ComputeControl):
         def may_start_match(self) -> bool:
-            return answers.pop(0) if len(answers) > 1 else answers[0]
+            return answer(starts)
+
+        def should_stop(self) -> bool:
+            return answer(stops)
 
     return _Answering(
-        soft_deadline=None,
-        hard_deadline=None,
-        now=lambda: CLOCK,
-        stop=lambda: False,
-        on_written=on_written if on_written is not None else (lambda: None),
+        soft_deadline=None, hard_deadline=None, now=lambda: CLOCK, stop=lambda: False, on_written=on_written
     )
 
 
@@ -300,11 +402,11 @@ def run_group(
     matches: Sequence[int],
     results: Mapping[str, MemberResult] | BaseException,
     members: Sequence[str] | None = None,
-    may_start: Sequence[bool] | None = None,
+    may_start: Sequence[bool] = (True,),
     code_modules: Mapping[str, tuple[str, ...]] | None = None,
     counts: Sequence[tuple[str, ItemKind, str, int]] = (),
     warns: Sequence[type[Warning]] = (),
-    on_written: Callable[[], None] | None = None,
+    on_written: Callable[[], None] = lambda: None,
     on_span_end: Callable[[str], None] | None = None,
     install: bool = True,
     private: bool = False,
@@ -334,7 +436,7 @@ def run_group(
     def error(**kw: Any) -> None:
         recorded.append(kw)
 
-    control = _control(may_start, on_written)
+    control = answering_control(may_start=may_start, on_written=on_written)
     cat = fake_catalog(private=private)
     try:
         run_compute(

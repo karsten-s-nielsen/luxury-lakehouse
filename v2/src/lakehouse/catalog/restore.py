@@ -18,8 +18,6 @@ pre-restore `CURRENT`, plus its own. Before it publishes, it checks that every f
 from __future__ import annotations
 
 import os
-import socket
-import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -38,13 +36,13 @@ from lakehouse.catalog.tables import table_exists
 from lakehouse.catalog.visibility import reapply_visibility
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.config.model import Settings, load_defaults
-from lakehouse.errors import ConflictError, GuardStopError, IntegrityError
+from lakehouse.errors import GuardStopError, IntegrityError
 from lakehouse.logging import get_logger
 from lakehouse.runs.history import read_table, read_visibility_changes, set_match_visibility, write_visibility_changes
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import resolve_encryption_key
 from lakehouse.storage.keys import CanonicalKey, canonical_key
-from lakehouse.storage.lease import Lease, anchor_intervals, remove_anchors
+from lakehouse.storage.lease import Lease, anchor_intervals, command_lease, remove_anchors
 from lakehouse.telemetry import step_span
 
 __all__ = ["RESTORES_TABLE", "RestoreRecord", "read_restores", "restore"]
@@ -211,17 +209,11 @@ def restore(
     """Point `CURRENT` at a copy of version `target_seq` (§10.8). Takes and releases the lease."""
     if not operator:
         raise ValueError("a restore needs the operator's name")
-    run_id = f"restore-{uuid.uuid4().hex[:12]}"
-    lease = Lease.acquire(storage, holder_id=f"restore@{socket.gethostname()}:{os.getpid()}", run_id=run_id)
-    if lease is None:
-        raise ConflictError("restore needs the lease, and a run holds it: try again after that run")
-    try:
+    with command_lease(storage, "restore") as (lease, run_id):
         with step_span("lakehouse.restore", {"lakehouse.run_id": run_id}, log=_log) as step:
             record = _restore_held(storage, lease, target_seq, operator, settings, env, work_dir)
             step.set("lakehouse.catalog_seq", record.new_seq)
             return record
-    finally:
-        lease.release()
 
 
 def _restore_held(

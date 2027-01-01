@@ -15,7 +15,7 @@ from typing import Final
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 SRC: Final = ROOT / "src" / "lakehouse"
-EXPECTED: Final = {"cli.py", "mask.py", "schedule/windows.py", "web/__main__.py"}
+EXPECTED: Final = {"cli.py", "delegate/worker.py", "mask.py", "schedule/windows.py", "web/__main__.py"}
 
 
 def _is_main_guard(test: ast.expr) -> bool:

@@ -10,6 +10,8 @@ Amended 2026-11-26 (see the amendment at the end): the two scorers are in the de
 row order, the run checks its budget against the job's own limit, and the calibration reads from the lake.
 Amended 2026-12-25 (see the second amendment at the end): a skip-key library moves only in a re-key cycle, and the
 weekly review reports its age.
+Amended 2026-12-30 (see the third amendment at the end): a run can delegate the tracking computes to parallel HF
+Jobs, and a delegated unit is outside the skip key in three named points.
 
 ## Context
 
@@ -296,3 +298,32 @@ scheduled run is that of Monday 2027-05-10, if no re-key cycle runs before.
 - *duckdb 2.0.1 and xxhash 4.1.0 in this cycle* (O1). Each of them re-keys every match, so the owner holds both.
 - *A hold with no notice.* A hold that nothing reports becomes permanent, and nobody decides that. The weekly table
   and the bound make the age of the hold visible.
+
+## Amendment (2026-12-30, compute delegation cycle)
+
+Spec `docs/specs/2026-12-29-v2-compute-delegation-design.md` (D8, D16, D21, R29, R30; owner decisions P1 to P16 of
+2026-12-29) and ADR-023. This amendment extends item 4 (the skip key) and two sentences of the context. Item 5
+(the deadlines) does not change.
+
+- **"HF governs (the lake holds public data only)".** The sentence is about the HF lake, which still holds public
+  data only. A delegated compute is another thing: it uploads the stored input of a match, public or private, to a
+  private staging bucket of the lake that runs it (owner, 2026-12-29). ADR-006 has the amendment for that place.
+- **"No in-process parallelism this cycle (HF scale-out ... is later, owner-scheduled work)".** That later work is
+  ADR-023. A run with `delegate.mode: hf` computes its stale tracking matches in parallel `cpu-upgrade` jobs. The
+  coordinator still computes one match at a time, and every limit of this ADR (the budget, the two deadlines, the
+  finish reserve) holds for it unchanged.
+- **The skip key and a delegated unit.** No digested module changed, so no key changed. A delegated unit runs the
+  step object of the registry, unchanged, on the input of one period or one match. Three things are outside the
+  skip key: the load of one period, the join of the periods, and the key functions that `delegate/steps.py` names.
+  Four things hold them. The code id is the SHA-256 of the coordinator's code archive, and a result of another code
+  id is never taken. Each class of result (card, provider, unit form, CPU model) is compared with a local match in
+  each fan-out before a result of that class is served. The equality tests hold the period form against the whole
+  match. `lakehouse delegate prove` compares chosen matches of a real lake.
+- **One hash pass.** `input_key.read_content_hash` keeps the hash of each of the four frame reads for the compute
+  phase of one run. The frame group and `line_breaking` then hash a match one time, not two. This applies with
+  delegation on and off. A test computes the view closure of the reads and fails when it holds an output table of
+  a compute step, so the kept hash is the hash that a second pass gives.
+- **The tolerance between CPU models.** `CPU_MODEL_TOLERANCE = 1e-6` is new in `compute/backend.py`, for
+  `control_fraction` of `pitch_control` between the coordinator and a job (owner, P6). At most one row in 10,000 of a
+  match can differ by more, up to one grid cell of a frame, 1/1600 (owner, P22; ADR-023). `BACKEND_TOLERANCE` keeps
+  its value and its meaning: numba against numpy.

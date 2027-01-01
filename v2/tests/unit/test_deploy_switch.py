@@ -19,6 +19,7 @@ from pathlib import Path
 import psutil
 import pytest
 from holdkit import Acker
+from installkit import folder_link
 from lakekit import LakeKit
 from runkit import FakeAdapter, FakeParser, active, entry, save_settings
 
@@ -41,13 +42,6 @@ from lakehouse.wrapper.release import SAFE_PATH
 
 NOW = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
 OLD, NEW = "1" * 40, "2" * 40
-
-
-def _link(link: Path, target: Path) -> None:
-    if sys.platform == "win32":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)  # noqa: S603, S607
-    else:
-        link.symlink_to(target, target_is_directory=True)
 
 
 def _release(root: Path, name: str, *, at: datetime, previous: BuildStamp | None = None) -> BuildStamp:
@@ -114,7 +108,7 @@ def install(tmp_path: Path) -> Path:
     root = tmp_path / "install"
     older = _release(root, OLD, at=NOW - timedelta(days=1))
     _release(root, NEW, at=NOW, previous=older)
-    _link(root / "current", root / "releases" / OLD)
+    folder_link(root / "current", root / "releases" / OLD)
     return root
 
 
@@ -258,7 +252,7 @@ def test_a_scheduled_run_during_the_switch_is_skipped_with_the_deploy_named(kit:
 
 def test_rollback_switches_to_the_previous_release(kit: LakeKit, install: Path) -> None:
     os.rmdir(install / "current") if sys.platform == "win32" else (install / "current").unlink()
-    _link(install / "current", install / "releases" / NEW)
+    folder_link(install / "current", install / "releases" / NEW)
     result = activate(
         install, OLD, rollback=True, storage=kit.storage, holder="deploy@test:1", hold=_Hold([]), clock=lambda: NOW
     )
@@ -280,7 +274,7 @@ def test_retention_keeps_current_previous_and_every_release_in_use(kit: LakeKit,
     stamp: BuildStamp | None = None
     for index, name in enumerate(names):
         stamp = _release(root, name, at=NOW + timedelta(hours=index), previous=stamp)
-    _link(root / "current", root / "releases" / names[3])
+    folder_link(root / "current", root / "releases" / names[3])
     (root / "releases" / ("f" * 40)).mkdir()  # a folder with no stamp: a deploy that a cut stopped, never removed
     in_use = {names[0]}
     result = activate(

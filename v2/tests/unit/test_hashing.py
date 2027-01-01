@@ -9,7 +9,7 @@ import hashlib
 import pytest
 
 from lakehouse.errors import IntegrityError
-from lakehouse.hashing import content_sha256, decode_transport, delivery_sha256
+from lakehouse.hashing import checked_bytes, content_sha256, decode_transport, delivery_sha256
 
 PAYLOAD = b'{"frame": 1, "x": 12.34}\n' * 2000
 
@@ -70,3 +70,17 @@ def test_decompression_bomb_refused() -> None:
 def test_magic_bytes_only_not_headers() -> None:
     # a text that merely starts like a gzip name is not gzip; only the two magic bytes count
     assert decode_transport(b"gzip-like text")[1] == "none"
+
+
+def test_checked_bytes_refuses_other_bytes() -> None:
+    """The bytes of a stored file are the bytes that its manifest names. The break: a file that was cut or changed is
+    taken for the file."""
+    data = b"0123456789"
+    digest = hashlib.sha256(data).hexdigest()
+    assert checked_bytes(data, name="tables/a.parquet", size=len(data), sha256=digest) == data
+    with pytest.raises(ValueError, match=r"tables/a\.parquet.*size"):
+        checked_bytes(data[:-1], name="tables/a.parquet", size=len(data), sha256=digest)
+    with pytest.raises(ValueError, match=r"tables/a\.parquet.*SHA-256"):
+        checked_bytes(b"0123456780", name="tables/a.parquet", size=len(data), sha256=digest)
+    with pytest.raises(ValueError, match=r"tables/a\.parquet.*SHA-256"):
+        checked_bytes(data, name="tables/a.parquet", size=len(data), sha256=None)

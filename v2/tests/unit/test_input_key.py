@@ -14,10 +14,11 @@ import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import duckdb
 import pytest
-from lakekit import LakeKit
+from lakekit import CountingConnection, LakeKit
 
 from lakehouse.catalog.working import WorkingCatalog
 from lakehouse.compute import input_key as ik
@@ -370,3 +371,99 @@ def test_lake_table_present_branch_flip_changes_the_key(kit: LakeKit, working: W
         conn, match_key=canonical, provider="idsse", reads=FRAME_INPUT_READS, code_modules=(), record_keys=record_keys
     )
     assert after != before
+
+
+# --- the memo of a run (delegation spec D16; plan Task 1) -----------------------------------------------------------
+
+_T4_LABELS = InputRead(
+    name="t4_labels", sql="SELECT label FROM lake.main.t4 WHERE canonical_match_key = ?", with_provider=False
+)
+_T4_TEAMS = InputRead(
+    name="t4",
+    sql="SELECT * FROM lake.main.t4 WHERE canonical_match_key = ? AND list_contains(?::BIGINT[], team_key)",
+    with_provider=False,
+    with_record_keys=True,
+)
+
+
+def _hash(
+    c: CountingConnection,
+    read: InputRead = _T4,
+    *,
+    match: int = _MK,
+    provider: str = "idsse",
+    record_keys: tuple[int, ...] = (),
+) -> str:
+    return ik.read_content_hash(cast(duckdb.DuckDBPyConnection, c), read, match, provider, record_keys=record_keys)
+
+
+def test_kept_hash_is_read_once(conn: duckdb.DuckDBPyConnection) -> None:
+    """T14: inside a block, the second call for the same read of the same match executes nothing."""
+    counting = CountingConnection(conn)
+    outside = _hash(counting)
+    counting.executed.clear()
+    with ik.kept_hashes((_T4,)):
+        first = _hash(counting)
+        second = _hash(counting)
+    assert counting.executed == [ik.sums_sql(_T4)]
+    assert first == second == outside
+
+
+def test_kept_hash_key_holds_every_argument(conn: duckdb.DuckDBPyConnection) -> None:
+    counting = CountingConnection(conn)
+    with ik.kept_hashes((_T4_TEAMS,)):
+        one_team = _hash(counting, _T4_TEAMS, record_keys=(100,))
+        _hash(counting, _T4_TEAMS, match=8, record_keys=(100,))
+        _hash(counting, _T4_TEAMS, provider="skillcorner", record_keys=(100,))
+        two_teams = _hash(counting, _T4_TEAMS, record_keys=(100, 200))
+        assert len(counting.executed) == 4
+        assert _hash(counting, _T4_TEAMS, record_keys=(100,)) == one_team
+        assert _hash(counting, _T4_TEAMS, record_keys=(100, 200)) == two_teams
+        assert len(counting.executed) == 4
+    assert one_team != two_teams  # a key without the record keys would give one of them the value of the other
+
+
+def test_read_not_named_is_not_kept(conn: duckdb.DuckDBPyConnection) -> None:
+    """A block keeps its own reads only. A read with the name of a kept read and another SQL text is not kept."""
+    assert _T4_TEAMS.name == _T4.name
+    counting = CountingConnection(conn)
+    with ik.kept_hashes((_T4_TEAMS, _T4_LABELS)):
+        _hash(counting)
+        _hash(counting)
+    assert len(counting.executed) == 2
+
+
+def test_two_reads_with_one_name_keep_their_own_hash(conn: duckdb.DuckDBPyConnection) -> None:
+    """The IDSSE SPADL step and the frame builder each have a read with the name `fct_match_params`. Two such reads
+    of one match, one provider and one list of record keys have two values."""
+    counting = CountingConnection(conn)
+    with ik.kept_hashes((_T4, _T4_TEAMS)):
+        every_team = _hash(counting, _T4, record_keys=(100,))
+        one_team = _hash(counting, _T4_TEAMS, record_keys=(100,))
+        assert _hash(counting, _T4, record_keys=(100,)) == every_team
+        assert _hash(counting, _T4_TEAMS, record_keys=(100,)) == one_team
+    assert counting.executed == [ik.sums_sql(_T4), ik.sums_sql(_T4_TEAMS)]
+    assert every_team != one_team
+
+
+def test_no_block_keeps_nothing(conn: duckdb.DuckDBPyConnection) -> None:
+    counting = CountingConnection(conn)
+    with ik.kept_hashes((_T4,)):
+        _hash(counting)
+    _hash(counting)
+    _hash(counting)
+    assert len(counting.executed) == 3
+
+
+def test_nested_block_drops_its_entries(conn: duckdb.DuckDBPyConnection) -> None:
+    counting = CountingConnection(conn)
+    with ik.kept_hashes((_T4,)):
+        _hash(counting)
+        with ik.kept_hashes((_T4_LABELS,)):
+            _hash(counting, _T4_LABELS)
+            _hash(counting, _T4_LABELS)
+            _hash(counting)  # an entry of the outer block is found from the inner block
+            assert counting.executed == [ik.sums_sql(_T4), ik.sums_sql(_T4_LABELS)]
+        _hash(counting, _T4_LABELS)  # the entry of the inner block is gone
+        _hash(counting)  # the entry of the outer block stays
+        assert counting.executed == [ik.sums_sql(_T4), ik.sums_sql(_T4_LABELS), ik.sums_sql(_T4_LABELS)]

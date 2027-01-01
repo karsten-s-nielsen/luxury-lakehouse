@@ -19,6 +19,9 @@ also hold owner requirements of 2026-11-24 (§5 B11 to B13). No code until a pla
   run-level spend rule stays);
 - ADR-009, ADR-012 (the store, the write pattern, the per-card share) and ADR-017.
 
+**Amended 2026-12-30 (§21, Amendment 2; ADR-023):** four ops tables record a compute delegation, a served visit
+has the item counts of its units, and the pages mark a job-computed match and name the job spend.
+
 **Owner decisions (2026-11-24 and 2026-11-25):**
 - "Go ahead with the silly-kicks upgrade."
 - "I also want to make sure that the calculation layer is done properly, so we utilize open telemetry to log relevant
@@ -1641,3 +1644,27 @@ Reviewer A gave two points to consider. Revision 9 applies both.
 |---|---|---|
 | CALT-AM1-A-C23 a failure of condition 1 or 2 on the Mac must stop the step before the go request | CONSIDER | Applied. "O15, the tree of the rule" and plan Task 41 Step 4 say so. |
 | CALT-AM1-A-C24 the last step does not run the live tier again | CONSIDER | Applied. The commit request names the tree that the live tier ran on, and says so if the staged tree differs from it (plan Task 41 Step 5). |
+
+## 21. Amendment 2 (2026-12-30): a run that delegates computes to HF Jobs
+
+The compute delegation cycle (spec `docs/specs/2026-12-29-v2-compute-delegation-design.md`, D17 and D23; ADR-023;
+the amendment of ADR-019 of the same date) adds to this design. Every other value and word of the pages stays.
+
+- **The store.** Four append-only ops tables, filled through the span buffer of this design and made with the card
+  tables: `ops_delegate_fanouts`, `ops_delegate_matches`, `ops_delegate_units` and `ops_delegate_jobs`. No table of
+  this design got a column.
+- **A served visit.** A match whose rows came from jobs has a visit with the outcome `written` or `empty`. Its
+  `build` and `score` times are 0. Its item counts are the sums over its units, so the rejected-share limits (§6 C5)
+  judge a delegated run as they judge a local run. The timing limits leave out a served visit.
+- **The views.** `fct_workflow_matches` has `computed_in` (`run` or `job`), the unit seconds and the CPU model of a
+  served card. `fct_workflow_runs` has the job spend of the card in the run, whether that spend is final, and the
+  number of served matches.
+- **The pages** (through the template, C9). The Workflows page shows "in a job" with the unit seconds in place of a
+  zero for Build and Score of a served visit. The median and the 90th percentile of a run count the visits that the
+  run computed, and the row says how many matches came from jobs. The distribution chart and the list of the slowest
+  visits leave out a served visit, and the text of each says so. The cost of a card is its process cost plus its job
+  spend, and the text names both. The spend line of a run (Monitoring, Runs and the public page) names the job spend
+  beside the process cost. A job spend that is not final reads "at most". A cell with no record, on a lake whose
+  newest run is of an older release, reads `not recorded`.
+- **Never a silent zero** (the rule of the view `fct_workflow_runs` for a cost). A local run that paid for jobs is
+  not shown as free, and a job-computed match is not shown as a fast local compute.
