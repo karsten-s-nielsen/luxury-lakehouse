@@ -19,23 +19,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, NamedTuple, Protocol
 
-from huggingface_hub.errors import HfHubHTTPError
-
 from lakehouse.catalog.publish import read_current
 from lakehouse.config.model import DelegateHfConfig
 from lakehouse.config.store import ConfigStore
 from lakehouse.delegate.health import Bucket, bucket_findings
 from lakehouse.delegate.identity import read_lake_id
 from lakehouse.delegate.ports import Executor, StagingStore
-from lakehouse.deploy.hf import SpaceApi, deploy_token, deploy_token_set, space_stamp
+from lakehouse.deploy.hf import JOB_RESUME, SpaceApi, deploy_token, deploy_token_set, space_stamp
 from lakehouse.deploy.hosts import HfTarget
-from lakehouse.errors import LakehouseError
+from lakehouse.errors import HttpStatusError, LakehouseError
 from lakehouse.mask import Masker, secret_values
 from lakehouse.ops.doctor import CheckResult, CheckState
 from lakehouse.runs.failures import newest_failure_records
 from lakehouse.schedule.base import ScheduleStatus
 from lakehouse.schedule.hf_jobs import SCHEDULED_JOB_ID_ENV, jobs_token_set
 from lakehouse.storage.base import Storage
+from lakehouse.storage.hub import no_clear_answer
 from lakehouse.storage.roots import HF_TOKEN_ENV
 
 __all__ = [
@@ -157,7 +156,7 @@ def _schedule(ctx: HfDoctorContext) -> Finding:
     _token(jobs_token_set(ctx.env), _JOBS_TOKEN)
     try:
         spec = ctx.jobs().spec()
-    except (LakehouseError, HfHubHTTPError) as exc:
+    except HttpStatusError as exc:
         fix = f"check scheduled_job_id in the hosts file and {_JOBS_TOKEN}"
         return "fail", f"the scheduled job {target.scheduled_job_id} cannot be read: {exc}", fix
     detail = f"cron {spec.cron}, {spec.flavor}, timeout {spec.timeout} s, {'suspended' if spec.suspended else 'active'}"
@@ -176,8 +175,7 @@ def _schedule(ctx: HfDoctorContext) -> Finding:
     else:
         detail += f"; the Space variable is not compared without {_DEPLOY_TOKEN}"
     if spec.suspended:
-        fix = "resume it once its image builds: HfApi().resume_scheduled_job (deploy.md: Job image and scheduled job)"
-        return "warn", f"the scheduled job is suspended ({detail})", fix
+        return "warn", f"the scheduled job is suspended ({detail})", JOB_RESUME
     return "ok", detail, None
 
 
@@ -224,7 +222,7 @@ def _bucket(ctx: HfDoctorContext) -> Finding:
         return (
             "fail",
             f"the lake bucket {target.lake_bucket} does not answer a read: {exc}",
-            f"check {HF_TOKEN_ENV}",
+            None if no_clear_answer(exc) else f"check {HF_TOKEN_ENV}",
         )
     return "ok", f"the lake bucket answers: catalog version {current.seq}", None
 

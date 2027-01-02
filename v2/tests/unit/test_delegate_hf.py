@@ -14,7 +14,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +25,8 @@ import httpx2
 import pytest
 from credkit import token_readers
 from delegatekit import FANOUT_TEST_CONFIG, FakeTime, add_small_match, small_lake
-from huggingface_hub import HfApi, Volume, set_client_factory
+from hubwire import BUCKET, LABELS, LIMITS, Wire, hub_wire
+from huggingface_hub import HfApi, Volume
 from huggingface_hub.errors import BucketBatchError, HfHubHTTPError
 from huggingface_hub.utils import are_progress_bars_disabled
 from lakekit import lake_roots
@@ -54,16 +55,11 @@ V2: Final = Path(__file__).resolve().parents[2]
 SRC: Final = V2 / "src" / "lakehouse"
 RECORDS: Final = V2 / "tests" / "fixtures" / "delegate" / "job_records"
 CONFIG: Final = DelegateHfConfig(namespace="acct", bucket="stage")
-BUCKET: Final = "acct/stage"
 CODE: Final = "c" * 64
 JOB_FILE: Final = "in/fanouts/run-1/frames/jobs/1.json"
-LABELS: Final = {"lake": "lake-1", "run": "run-1", "step": "frames"}
 LABEL_VALUE: Final = re.compile(r"[a-zA-Z0-9_-]{1,100}")
 #: The value that a test with the real client gives as its token. It is no token of a person.
 WIRE_TOKEN: Final = "a-made-up-value-of-a-test"  # noqa: S105 - a made-up value, not a secret
-#: The timeouts that each request of a port call has (plan Task 11, ruling T11-2).
-TIMEOUTS: Final = {"connect": 10.0, "read": 60.0, "write": 60.0, "pool": 10.0}
-NO_TIMEOUTS: Final = {"connect": None, "read": None, "write": None, "pool": None}
 T0: Final = datetime(2026, 12, 30, 8, 0, tzinfo=UTC)
 #: The class of each stored job record (spec D11). `not_scheduled` is no real record (its file says so).
 RECORD_CLASSES: Final[dict[str, EndClass]] = {
@@ -698,17 +694,16 @@ def test_store_puts_files_in_one_call() -> None:
 
 def test_an_upload_draws_no_progress_bar(monkeypatch: pytest.MonkeyPatch) -> None:
     """The client draws a progress bar for each upload, and each redraw is a line of a log file. Run 2 wrote 110 KB of
-    them for 54 files. The setting of the process is as before after the call. The break: a night whose log holds a
-    few real lines among thousands."""
+    them for 54 files. The setting of the process stays off after the call. The break: a night whose log holds a few
+    real lines among thousands."""
     seen: list[bool] = []
 
     def batch(_self: HfApi, _bucket_id: str, **_told: Any) -> None:
         seen.append(are_progress_bars_disabled())
 
     monkeypatch.setattr(HfApi, "batch_bucket_files", batch)
-    before = are_progress_bars_disabled()
     hf.HubClient("no-token").batch_bucket_files(BUCKET, add=[(b"x", "in/x")])
-    assert (before, seen, are_progress_bars_disabled()) == (False, [True], False)
+    assert (seen, are_progress_bars_disabled()) == ([True], True)
 
 
 def test_store_puts_lists_and_deletes() -> None:
@@ -881,84 +876,9 @@ def test_an_upload_and_a_delete_are_not_repeated_by_the_port() -> None:
     assert ports.world.told("batch_bucket_files")[-1]["add"] == [(b"1", "in/code/abc"), (b"", "out/.keep")]
 
 
-class Wire:
-    """A mock transport for the real client: it keeps each request, and it answers by the route."""
-
-    def __init__(self) -> None:
-        self.seen: list[tuple[str, str, dict[str, Any]]] = []  # the method, the path and the timeouts
-        self.urls: list[tuple[str, str, str | None]] = []  # the method, the URL with its query, the authorization
-        self.bodies: list[Any] = []
-        self.statuses: list[int] = []  # the status of the next answers; then each answer is that of its route
-        self.paged = False  # the first answer of a listing names a next page
-
-    def answer(self, request: httpx2.Request) -> httpx2.Response:
-        path = request.url.path
-        self.seen.append((request.method, path, dict(request.extensions["timeout"])))
-        self.urls.append((request.method, str(request.url), request.headers.get("authorization")))
-        if request.content and request.headers.get("content-type", "").startswith("application/json"):
-            self.bodies.append(json.loads(request.content))
-        if self.statuses:
-            return httpx2.Response(self.statuses.pop(0), json={"error": "the answer of a test"}, request=request)
-        job = {
-            "id": "j1",
-            "createdAt": "2026-12-30T08:00:00.000Z",
-            "owner": {"id": "o1", "name": "acct", "type": "user"},
-            "status": {"stage": "RUNNING", "message": None},
-            "labels": dict(LABELS),
-        }
-        listing = self._listing(path, job) if request.method == "GET" else None
-        if listing is not None:
-            more = self.paged and "cursor" not in request.url.params
-            link = {"Link": f'<https://huggingface.co{path}?cursor=2>; rel="next"'} if more else {}
-            return httpx2.Response(200, json=listing, headers=link, request=request)
-        if path in ("/api/jobs/acct", "/api/jobs/acct/j1"):
-            return httpx2.Response(200, json=job, request=request)
-        if path in ("/api/jobs/acct/j1/cancel", "/api/buckets/acct/stage/batch"):
-            return httpx2.Response(200, json={}, request=request)
-        if path == "/api/buckets/acct/stage":
-            info = {"id": BUCKET, "private": True, "createdAt": "2026-12-01T00:00:00.000Z", "size": 9, "totalFiles": 1}
-            return httpx2.Response(200, json=info, request=request)
-        if path == "/buckets/acct/stage/resolve/out/results/a/rows.parquet":
-            return httpx2.Response(200, content=b"rows", request=request)
-        return httpx2.Response(404, json={"error": f"no route of the test for {path}"}, request=request)
-
-    @staticmethod
-    def _listing(path: str, job: dict[str, Any]) -> list[Any] | None:
-        if path == "/api/jobs/acct":
-            return [job]
-        if path.startswith("/api/buckets/acct/stage/tree"):
-            # The Hub lists the folders of a recursive tree listing too. A folder has no size, and it is no object.
-            return [
-                {"type": "directory", "path": "out/results/a", "uploadedAt": "2026-12-01T00:00:00.000Z"},
-                {"type": "file", "path": "out/results/a/rows.parquet", "size": 4, "xetHash": "0" * 64},
-            ]
-        if path in ("/api/buckets/acct", "/api/datasets", "/api/models"):
-            return []
-        return None
-
-    def routes(self) -> list[tuple[str, str]]:
-        return [(method, path) for method, path, _timeouts in self.seen]
-
-
 @pytest.fixture
-def wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[Wire]:
-    """The shared session of the client on a mock transport, and the default session again after the test.
-
-    The client puts its telemetry into the `User-Agent`. For that, the first request of a process asks the Hub for a
-    list that `HF_HOME` keeps for one day. So a test would see one more request on a fresh machine, or once a day. The
-    fixture switches the telemetry off."""
-    from huggingface_hub import constants
-    from huggingface_hub.utils._http import default_client_factory
-
-    monkeypatch.setattr(constants, "HF_HUB_DISABLE_TELEMETRY", True)
-    wire = Wire()
-    set_client_factory(
-        lambda: httpx2.Client(transport=httpx2.MockTransport(wire.answer), follow_redirects=True, timeout=None)
-    )
-    try:
-        yield wire
-    finally:
-        set_client_factory(default_client_factory)
+def wire(monkeypatch: pytest.MonkeyPatch) -> Wire:
+    return hub_wire(monkeypatch)
 
 
 def test_calls_have_timeouts_and_repeats(wire: Wire) -> None:
@@ -974,7 +894,7 @@ def test_calls_have_timeouts_and_repeats(wire: Wire) -> None:
     assert (state.job_id, state.stage, state.labels) == ("j1", "running", LABELS)
     assert state.created_at == T0
     assert wire.routes() == [("GET", "/api/jobs/acct/j1")] * 3
-    assert [timeouts for _, _, timeouts in wire.seen] == [TIMEOUTS] * 3
+    assert wire.limits() == [LIMITS] * 3
     assert sleeps == [2.0, 4.0]
     wire.statuses = [503, 503, 503, 503]
     assert _unavailable(lambda: executor.state("j1")) == (NO_ANSWER, "state")
@@ -984,12 +904,10 @@ def test_calls_have_timeouts_and_repeats(wire: Wire) -> None:
     assert executor.state("j1") is None
 
 
-def test_each_port_call_sets_the_timeouts_and_no_other_call_does(wire: Wire) -> None:
-    """Ruling T11-2, with the real client on a mock transport: each request of a port call has the four timeouts,
-    and a request of the same client outside a port call has none, as before this cycle. So the calls of the lake
-    storage keep their behaviour. The launch sends no secret and no environment. A `put` is not here: its bytes go
-    over xet, which a mock transport cannot answer. The break: a port call with no bound, or a change of every
-    Hub call of the process."""
+def test_each_port_call_has_the_limits(wire: Wire) -> None:
+    """With the real client on a mock transport: each request of a port call has the four time limits (ADR-024). The
+    launch sends no secret and no environment. A `put` is not here: its bytes go over xet, which a mock transport
+    cannot answer. The break: a port call with no limit."""
     executor = hf.HfExecutor(CONFIG, WIRE_TOKEN, sleep=lambda _seconds: None)
     store = hf.HfStagingStore(CONFIG, WIRE_TOKEN, sleep=lambda _seconds: None)
     assert executor.launch(_request()) == "j1"
@@ -1012,7 +930,7 @@ def test_each_port_call_sets_the_timeouts_and_no_other_call_does(wire: Wire) -> 
         ("GET", "/buckets/acct/stage/resolve/out/results/a/rows.parquet"),
         ("POST", "/api/buckets/acct/stage/batch"),
     ]
-    assert [timeouts for _, _, timeouts in wire.seen] == [TIMEOUTS] * 10
+    assert wire.limits() == [LIMITS] * 10
     assert {authorization for _, _, authorization in wire.urls} == {f"Bearer {WIRE_TOKEN}"}
     (launch,) = wire.bodies
     assert not launch.get("secrets") and not launch.get("environment")
@@ -1029,8 +947,6 @@ def test_each_port_call_sets_the_timeouts_and_no_other_call_does(wire: Wire) -> 
         ("out", "/out", False),
     ]
     assert WIRE_TOKEN not in json.dumps(launch)
-    HfApi(token=WIRE_TOKEN).bucket_info(BUCKET)  # a call outside a port, as the lake storage makes it
-    assert wire.seen[-1] == ("GET", "/api/buckets/acct/stage", NO_TIMEOUTS)
 
 
 def test_a_listing_is_one_request_for_a_page(wire: Wire) -> None:
@@ -1101,7 +1017,7 @@ def test_the_batch_call_of_the_pinned_client_repeats_by_itself(wire: Wire, monke
     wire.statuses = [503, 503]
     store.delete(["in/code/abc"])
     assert wire.routes() == [("POST", "/api/buckets/acct/stage/batch")] * 3
-    assert [timeouts for _, _, timeouts in wire.seen] == [TIMEOUTS] * 3
+    assert wire.limits() == [LIMITS] * 3
     assert pauses_of_the_client == [1, 2]
     assert pauses_of_the_port == []
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.runs.run import EXIT_CODES
 from lakehouse.ui.pages import schedule, settings
 from lakehouse.ui.template import Prose, Section, Table, Text, action_names, iter_elements
@@ -86,6 +87,7 @@ def _full_settings_services(version: int) -> Any:
         maintenance=SimpleNamespace(merge_budget_seconds=60),
         raw_archive=True,
         auto_accept_recommended=False,
+        schedule=SimpleNamespace(enabled=True, cron="0 3 * * *"),
     )
     roots = SimpleNamespace(
         lake=SimpleNamespace(local_path=Path("/lake"), hf_bucket=None),
@@ -186,23 +188,36 @@ def test_the_settings_times_have_the_one_form_of_a_time() -> None:
     assert unplanned.rows["Next run"] == ["—"]  # no next run: the cell says so, as before
 
 
+def _refreshed_with(error: Exception) -> Any:
+    """The state of the Settings page after the read of the schedule status failed with `error`."""
+
+    def state_of_the_schedule() -> Any:
+        raise error
+
+    services = _full_settings_services(version=3)
+    services.schedule = SimpleNamespace(state=state_of_the_schedule)
+    state = SimpleNamespace()
+    settings.refresh(state, services)
+    return state
+
+
+def test_a_missing_answer_of_the_schedule_does_not_blame_the_token() -> None:
+    """T9 (Hub client limits spec D7). With no answer of the Hub, the page says so and keeps the rest. The draft holds
+    the saved setting, so a button of the section sends what the operator asked for. The break: an empty draft, which
+    a later "Save schedule" writes over the saved schedule."""
+    state = _refreshed_with(NoAnswerError("scheduled job s1: status: ReadTimeout"))
+    assert state.schedule_status_note == (
+        "> **Schedule status unavailable.** Hugging Face gave no answer. The saved settings below are complete. Load "
+        "the page again in a few minutes."
+    )
+    assert (state.draft_cron, state.draft_enabled, state.schedule_version) == ("0 3 * * *", True, 3)
+    assert "1 of 2 sources active" in state.cfg_prose
+
+
 def test_the_unavailable_note_shows_the_error_text_as_it_is_written() -> None:
     """Spec O11: the error text of the schedule backend holds a name from outside (a job, a URL). The note is a
     Markdown quote, so the text is made inert."""
-    from lakehouse.errors import HttpStatusError
-
-    class _Broken:
-        def get(self) -> Any:
-            raise HttpStatusError(403, "https://hf.example/jobs/my_job_*1*")
-
-        def state(self) -> Any:
-            return self.get()
-
-    services = _full_settings_services(version=3)
-    services.schedule = _Broken()
-    state = SimpleNamespace()
-    settings.refresh(state, services)
-    note: str = state.schedule_status_note
+    note: str = _refreshed_with(HttpStatusError(403, "https://hf.example/jobs/my_job_*1*")).schedule_status_note
     assert note.startswith(
         "> **Schedule status unavailable** (HTTP 403 from https://hf.example/jobs/my\\_job\\_\\*1\\*)."
     )

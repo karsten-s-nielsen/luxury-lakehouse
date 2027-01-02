@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from taipy.gui import Markdown  # pyright: ignore[reportMissingTypeStubs]
 
-from lakehouse.errors import HttpStatusError
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.formats import utc_text
 from lakehouse.ui.pages import schedule
 from lakehouse.ui.template import (
@@ -153,11 +153,17 @@ def _history_dicts(services: Services) -> list[dict[str, str]]:
 def refresh(state: Any, services: Services) -> None:
     """Fill the schedule status + draft and the read-only config view (§4). The schedule section is editable; the
     config section is display-only. A schedule-backend read error (for example the job-control token lacks job access)
-    is isolated: the schedule section shows an "unavailable" note and the config section still renders — one refused
+    is isolated: the schedule section shows an "unavailable" note and the config section still renders — one failed
     HF call never blanks the saved config, lake roots, retention and history, none of which touch the job API."""
     try:
         view = schedule.schedule_view(services)  # the status table, the draft and the optimistic-concurrency version
         state.schedule_status_note = ""
+    except NoAnswerError:
+        view = schedule.unavailable_view(services)
+        state.schedule_status_note = (
+            "> **Schedule status unavailable.** Hugging Face gave no answer. The saved settings below are complete. "
+            "Load the page again in a few minutes."
+        )
     except HttpStatusError as exc:
         view = schedule.unavailable_view(services)
         state.schedule_status_note = (

@@ -39,6 +39,16 @@ def test_roundtrip_both_buckets(job: HfStorage, root: Root) -> None:
     assert not job.exists(root, gateway_key)
 
 
+def test_a_second_delete_of_one_object_is_no_failure(job: HfStorage) -> None:
+    """After a lost answer the Hub client repeats a delete that can have landed (ADR-024, limits spec §8). The break:
+    the Hub reports the missing object as a failure, so the repeat fails a delete that worked."""
+    key = f"runs/_live-{RUN}/deleted-twice.json"
+    job.put("lake", key, b"{}")
+    job.delete("lake", key)
+    job.delete("lake", key, missing_ok=True)
+    assert not job.exists("lake", key)
+
+
 def _race(job: HfStorage, key: str, payloads: list[bytes | Path]) -> list[bool]:
     barrier = threading.Barrier(len(payloads))
     results: list[bool] = [False] * len(payloads)

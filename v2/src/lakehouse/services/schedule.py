@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Final, Protocol, runtime_checkable
 
 from lakehouse.config.model import ScheduleConfig
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.runs.run import EXIT_CODES
 from lakehouse.schedule.base import (
     Drift,
@@ -90,11 +91,12 @@ class ScheduleState:
 
 @dataclass(frozen=True)
 class ScheduleSaved:
-    """What saving the schedule did: the OS task's status and, on a macOS system-mode install, the root helper's
-    result (None elsewhere)."""
+    """What saving the schedule did after the setting was saved. `applied` is the root helper's result on a macOS
+    system-mode install. `unconfirmed` says why HF did not confirm the change of the scheduled job: it refused the
+    change, or it gave no answer. Both are None elsewhere."""
 
-    status: ScheduleStatus
     applied: SystemApply | None = None
+    unconfirmed: str | None = None
 
 
 def applied_text(applied: SystemApply) -> str:
@@ -261,14 +263,16 @@ class ScheduleService:
         )
         backend = self._backend
         if isinstance(backend, HfSchedule):
-            if cfg.enabled and cfg.cron is not None:
-                backend.reschedule(cfg.cron)
-                backend.resume()
-            else:
-                backend.suspend()
+            try:
+                if cfg.enabled and cfg.cron is not None:
+                    backend.reschedule(cfg.cron)
+                    backend.resume()
+                else:
+                    backend.suspend()
+            except (HttpStatusError, NoAnswerError) as exc:
+                return ScheduleSaved(unconfirmed=str(exc))
         elif self.helper_mode:
-            applied = self.apply() if cfg.enabled and cfg.cron is not None else self.remove()
-            return ScheduleSaved(backend.status(), applied)
+            return ScheduleSaved(applied=self.apply() if cfg.enabled and cfg.cron is not None else self.remove())
         elif self._system:
             if cfg.enabled and cfg.cron is not None:
                 self.stage()
@@ -276,4 +280,4 @@ class ScheduleService:
             backend.install(cfg.cron, system=False, env=self._env, run_as=self._run_as)
         else:
             backend.uninstall()
-        return ScheduleSaved(backend.status())
+        return ScheduleSaved()

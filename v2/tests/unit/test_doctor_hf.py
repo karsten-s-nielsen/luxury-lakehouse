@@ -12,19 +12,22 @@ and a machine with no `[hf]` in its hosts file that cannot check the staging buc
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shlex
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from clikit import Cli, refused_commands
 from delegatekit import FolderStore, ScriptedExecutor
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from lakekit import LakeKit, lake_roots
+from ledgerkit import http_error
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_delegate, save_settings
 from spacekit import FakeJobs, FakeSpaceApi
 
@@ -36,6 +39,7 @@ from lakehouse.delegate.identity import check_owner, lake_id, read_lake_id
 from lakehouse.delegate.layout import OWNER_MARK
 from lakehouse.delegate.ports import NO_ANSWER, TOKEN, Executor, PortUnavailable, StagingStore
 from lakehouse.deploy.hosts import HfTarget
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.install.stamp import BuildStamp
 from lakehouse.ops.doctor import CheckResult
 from lakehouse.ops.doctor_hf import (
@@ -217,6 +221,39 @@ def test_doctor_hf_warns_on_a_suspended_job(kit: LakeKit) -> None:
     assert result.result == "warn" and "suspended" in result.detail
 
 
+def test_doctor_hf_gives_the_token_advice_for_a_refusal_only(kit: LakeKit) -> None:
+    """T13 (Hub client limits spec D7). A missing answer says nothing about the token, so the check does not send the
+    operator to change one that works."""
+
+    def result_for(error: Exception) -> CheckResult:
+        jobs = FakeJobs()
+
+        def spec() -> SimpleNamespace:
+            raise error
+
+        jobs.spec = spec  # type: ignore[method-assign]
+        return _results(_context(_lake(kit), _api(), jobs))["hf.schedule"]
+
+    refused = result_for(HttpStatusError(403, "scheduled job s1: spec"))
+    assert refused.result == "fail" and "LAKEHOUSE_HF_JOBS_TOKEN" in str(refused.fix)
+    missing = result_for(NoAnswerError("scheduled job s1: spec: ReadTimeout"))
+    assert missing.result == "fail" and "ReadTimeout" in missing.detail
+    assert "TOKEN" not in f"{missing.detail} {missing.fix}"
+
+
+@pytest.mark.parametrize(("status", "blamed"), [(403, True), (504, False)])
+def test_the_lake_check_gives_the_token_advice_for_a_refusal_only(kit: LakeKit, status: int, blamed: bool) -> None:
+    """ADR-024, the same rule for the lake bucket. The break: a 504 of the Hub sends the operator to `HF_TOKEN`."""
+
+    def no_read() -> Storage:
+        raise http_error(HfHubHTTPError, status)
+
+    context = dataclasses.replace(_context(kit.storage, _api(), FakeJobs()), open_lake=no_read)
+    result = _results(context)["hf.bucket"]
+    assert result.result == "fail" and f"HTTP {status}" in result.detail
+    assert ("HF_TOKEN" in str(result.fix)) is blamed
+
+
 def test_doctor_hf_never_prints_a_token(kit: LakeKit) -> None:
     results = run_hf_checks(_context(_lake(kit), _api(ops_stage="BUILD_ERROR"), FakeJobs(last_result="ERROR")))
     text = json.dumps([result.__dict__ for result in results])
@@ -253,8 +290,6 @@ def _no_real_hub(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_the_jobs_seam_gives_the_scheduled_job_spec() -> None:
     """doctor --hf check 2 reads the cron, flavour, timeout and suspended state through the jobs seam."""
-    from types import SimpleNamespace
-
     from lakehouse.schedule.hf_jobs import HfJobsSchedule, ScheduledJobSpec, jobs_token_set
 
     job_spec = SimpleNamespace(flavor=SimpleNamespace(value="cpu-basic"), timeout=21600)

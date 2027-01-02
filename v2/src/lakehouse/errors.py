@@ -20,6 +20,7 @@ __all__ = [
     "LedgerConflictError",
     "LedgerUnavailableError",
     "MissingRootError",
+    "NoAnswerError",
     "RateLimitedError",
     "RootMismatchError",
     "ServiceError",
@@ -114,8 +115,9 @@ class DeployError(LakehouseError):
 
 
 class ServiceError(LakehouseError):
-    """The OS manager did not do what a `service` command needs (local-install spec §8), for example a web service that
-    still runs after its end was asked. The message names the reason and the next step; the CLI exits 1."""
+    """A service did not do what a command or a page asked: the OS manager (local-install spec §8), for example a web
+    service that still runs after its end was asked, or the scheduler, for example a start that HF refused. The message
+    names the reason; the CLI exits 1."""
 
 
 class StorageLimitError(LakehouseError):
@@ -131,6 +133,11 @@ class HttpStatusError(LakehouseError):
         self.status = status
         self.url = url
         super().__init__(f"HTTP {status} from {url}" + (f": {detail}" if detail else ""))
+
+
+class NoAnswerError(LakehouseError):
+    """Hugging Face gave no clear answer to a request: none came in time, or its server gave up. A change that the
+    request asked for can have happened, so the reader looks before the change is asked for again."""
 
 
 class RateLimitedError(HttpStatusError):

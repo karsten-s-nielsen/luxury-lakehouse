@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
+from lakehouse.errors import NoAnswerError
 from lakehouse.services.authz import ActionRegistry, Unauthorized
 from lakehouse.web.sessions import ConnectionRegistry
 
@@ -121,6 +122,13 @@ def install_live_actions(
             result = registry.dispatch(name, principal, **kwargs)
         except Unauthorized:
             _notify(state, "You do not have permission for that action.")
+            return
+        except NoAnswerError:
+            _notify(
+                state,
+                "Hugging Face gave no clear answer, so it is not known whether the action applied. Load the page again "
+                "and look before you repeat it.",
+            )
             return
         except Exception as exc:  # noqa: BLE001 - surface every service/validation error to the operator (ADR-002), never swallow
             _notify(state, f"That action did not apply: {exc}")

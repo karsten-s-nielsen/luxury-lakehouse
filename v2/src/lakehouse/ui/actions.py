@@ -12,8 +12,10 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from lakehouse.config.model import Clause, ModuleId, ScheduleConfig
+from lakehouse.errors import ServiceError
 from lakehouse.services.authz import ActionRegistry, Permission, Principal
 from lakehouse.services.filters import FilterDiff
+from lakehouse.services.runs import TriggerResult
 from lakehouse.services.schedule import ScheduleSaved, applied_text
 from lakehouse.ui.pages.filters import diff_text
 
@@ -61,9 +63,15 @@ def _fixed(message: str) -> ActionOutcome:
 
 def _schedule_outcome(message: str) -> ActionOutcome:
     """A schedule action's notice: the fixed message and, on a macOS system-mode install, what the root helper did,
-    with launchd's error or the one setup command when the OS task is stale (local-install spec §7, O19)."""
+    with launchd's error or the one setup command when the OS task is stale (local-install spec §7, O19). On HF a
+    change that HF did not confirm has its own message: the setting is saved, and the job can be as before."""
 
     def outcome(state: Any, result: Any) -> str:
+        if isinstance(result, ScheduleSaved) and result.unconfirmed is not None:
+            return (
+                f"the setting is saved, but Hugging Face did not confirm it ({result.unconfirmed}). Look at the "
+                "schedule status below. If it is not what you want, check the fields and press the same button again"
+            )
         if isinstance(result, ScheduleSaved) and result.applied is not None:
             return f"{message}; {applied_text(result.applied)}"
         return message
@@ -105,8 +113,11 @@ def build_action_registry(services: Services) -> ActionRegistry:
     `VIEW_PRIVATE` (§6.2, §8)."""
     registry = ActionRegistry()
 
-    def on_run_now(principal: Principal) -> Any:
-        return services.runs.trigger()
+    def on_run_now(principal: Principal) -> TriggerResult:
+        result = services.runs.trigger()
+        if not result.started:
+            raise ServiceError(result.message)
+        return result
 
     def on_module_active(principal: Principal, *, module_id: ModuleId, active: bool) -> int:
         return services.settings.set_module_active(module_id, active=active, operator=_operator(principal))

@@ -30,9 +30,15 @@ class FakeSpaceApi:
         variables: Mapping[str, Mapping[str, str]] | None = None,
         events: list[str] | None = None,
         download_error: BaseException | None = None,
+        upload_error: Exception | None = None,
+        upload_lands: bool = False,
+        runtime_errors: Sequence[Exception | None] = (),
     ) -> None:
         self.stamps = dict(stamps or {})
         self.download_error = download_error  # `hf_hub_download` raises it, after the call is recorded
+        self.upload_error = upload_error  # `upload_folder` raises it
+        self.upload_lands = upload_lands  # it does so after its first commit landed
+        self.runtime_errors = list(runtime_errors)  # the next reads of the state raise these, in turn; None answers
         self.runtimes = {repo: list(stages) for repo, stages in (runtimes or {}).items()}
         self.variables = dict(variables or {})
         self.events = events if events is not None else []
@@ -70,14 +76,21 @@ class FakeSpaceApi:
     ) -> object:
         self._call("upload", repo_id, token)
         assert repo_type == "space" and delete_patterns == ["**"]
+        if self.upload_error is not None and not self.upload_lands:
+            raise self.upload_error
         root = Path(folder_path)
         self.uploads[repo_id] = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
         self.uploaded[repo_id] = BuildStamp.model_validate_json((root / BUILD_FILE).read_text(encoding="utf-8"))
         self.stamps[repo_id] = self.uploaded[repo_id]
+        if self.upload_error is not None:
+            raise self.upload_error
         return SimpleNamespace(oid="0" * 40)
 
     def get_space_runtime(self, repo_id: str, *, token: str | None) -> Any:
         self._call("runtime", repo_id, token)
+        error = self.runtime_errors.pop(0) if self.runtime_errors else None
+        if error is not None:
+            raise error
         stages = self.runtimes.get(repo_id) or [("RUNNING", None)]
         stage, message = stages.pop(0) if len(stages) > 1 else stages[0]
         return SimpleNamespace(stage=stage, raw={"errorMessage": message} if message else {})
@@ -99,6 +112,7 @@ class FakeJobs:
         flavor: str = "cpu-basic",
         timeout: int | None = 21600,
         cron: str = "0 3 * * *",
+        errors: Mapping[str, Exception] | None = None,
     ) -> None:
         self.enabled = enabled
         self.last_result = last_result
@@ -106,18 +120,23 @@ class FakeJobs:
         self.flavor = flavor
         self.timeout = timeout
         self.cron = cron
+        self.errors = dict(errors or {})  # `suspend` or `resume` raises its error, after the call is recorded
+
+    def _change(self, call: str, *, enabled: bool) -> None:
+        self.events.append(f"job {call}")
+        if call in self.errors:
+            raise self.errors[call]
+        self.enabled = enabled
 
     def status(self) -> ScheduleStatus:
         self.events.append("job status")
         return ScheduleStatus("hf_jobs", True, self.enabled, self.cron, datetime(2026, 12, 2, 3), self.last_result)
 
     def suspend(self) -> None:
-        self.events.append("job suspend")
-        self.enabled = False
+        self._change("suspend", enabled=False)
 
     def resume(self) -> None:
-        self.events.append("job resume")
-        self.enabled = True
+        self._change("resume", enabled=True)
 
     def spec(self) -> SimpleNamespace:
         self.events.append("job spec")

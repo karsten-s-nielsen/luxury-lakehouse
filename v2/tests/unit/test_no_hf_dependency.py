@@ -20,7 +20,8 @@ _HF_URL: Final = re.compile(r"hf://|huggingface\.co")
 
 
 def _is_hf_module(name: str) -> bool:
-    return name == "huggingface_hub" or name.startswith("huggingface_hub.") or name == "lakehouse.storage.hf"
+    ours = ("lakehouse.storage.hf", "lakehouse.storage.hub")
+    return name == "huggingface_hub" or name.startswith("huggingface_hub.") or name in ours
 
 
 def hf_dependencies(source: str) -> list[str]:

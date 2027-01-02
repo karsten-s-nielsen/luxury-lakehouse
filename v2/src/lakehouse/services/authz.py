@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Final, Literal, cast
 
+from lakehouse.errors import NoAnswerError
+
 __all__ = [
     "SESSION_USER",
     "ActionRegistry",
@@ -139,7 +141,8 @@ class ActionRegistry:
     """The guarded action dispatch (spec §6.2 point 2). `dispatch` is the one invocation path; it refuses a principal
     that lacks the action's permission (deny-by-default), so no registered action is unchecked. An unknown action is
     refused. The handler is passed the authenticated `Principal`, so a write is attributed to the signed-in operator,
-    never a client-sent name. No CSRF token here — that is the HTTP form layer's job (`web.csrf`)."""
+    never a client-sent name. An action that ends with no clear answer of the Hub raises `NoAnswerError` (ADR-024).
+    No CSRF token here — that is the HTTP form layer's job (`web.csrf`)."""
 
     def __init__(self) -> None:
         self._actions: dict[str, ActionSpec] = {}
@@ -158,7 +161,15 @@ class ActionRegistry:
             raise Unauthorized(f"unknown action {action_name!r}")
         if not principal.can(spec.permission):
             raise Unauthorized(f"{spec.permission.value} required")
-        return spec.handler(principal, **kwargs)
+        try:
+            return spec.handler(principal, **kwargs)
+        except Exception as exc:
+            # late: the permission check of a page loads no Hub library
+            from lakehouse.storage.hub import no_clear_answer
+
+            if no_clear_answer(exc):
+                raise NoAnswerError(str(exc)) from exc
+            raise
 
 
 default_registry: Final = ActionRegistry()

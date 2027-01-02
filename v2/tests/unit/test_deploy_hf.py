@@ -17,18 +17,22 @@ import tarfile
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import httpx2
 import pytest
+from clikit import refused_commands
 from gitkit import VERSION, commit_v2, git, make_space_repo
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+from ledgerkit import http_error
 from pydantic import SecretStr
 from spacekit import FakeJobs, FakeSpaceApi
 
 import lakehouse.deploy.hf as hf
 from lakehouse.deploy.archive import ArchivedTree, archive_v2
-from lakehouse.deploy.hf import JOB_IMAGE_READY, HfDeployResult, deploy_space
+from lakehouse.deploy.hf import JOB_HELD, JOB_IMAGE_READY, HfDeployResult, deploy_space
 from lakehouse.deploy.hosts import HfTarget
-from lakehouse.errors import DeployError
+from lakehouse.errors import DeployError, NoAnswerError
 from lakehouse.install.stamp import BuildStamp
 
 TARGET = HfTarget(
@@ -56,6 +60,7 @@ def _deploy(
     jobs: FakeJobs | None = None,
     confirm: str | None = None,
     rollback: bool = False,
+    rev: str = "HEAD",
     events: list[str] | None = None,
 ) -> HfDeployResult:
     space = TARGET.ops_space if kind == "ops" else TARGET.job_space
@@ -68,7 +73,7 @@ def _deploy(
     return deploy_space(
         TARGET,
         kind,  # type: ignore[arg-type]
-        rev="HEAD",
+        rev=rev,
         confirm=space if confirm is None else confirm,
         token=SecretStr(TOKEN),
         rollback=rollback,
@@ -213,8 +218,10 @@ def test_hf_job_suspends_uploads_polls_after_the_upload_and_resumes(repo: Path) 
 
 def test_a_job_that_was_suspended_before_stays_suspended(repo: Path) -> None:
     jobs = FakeJobs(enabled=False)
-    assert _deploy(repo, "job", FakeSpaceApi(runtimes={TARGET.job_space: _BUILT}), jobs=jobs).ok
-    assert "job suspend" not in jobs.events and "job resume" not in jobs.events and not jobs.enabled
+    result = _deploy(repo, "job", FakeSpaceApi(runtimes={TARGET.job_space: _BUILT}), jobs=jobs)
+    assert result.ok and "job suspend" not in jobs.events and "job resume" not in jobs.events and not jobs.enabled
+    # a deploy that failed before this one can have suspended it, so the operator reads it here (ADR-024)
+    assert "stays suspended" in result.message and "resume_scheduled_job" in result.message
 
 
 @pytest.mark.parametrize(
@@ -232,7 +239,72 @@ def test_hf_job_accepts_only_the_runtime_error_of_a_built_image(
     jobs = FakeJobs()
     result = _deploy(repo, "job", FakeSpaceApi(runtimes={TARGET.job_space: stages}), jobs=jobs)
     assert not result.ok and "job resume" not in jobs.events and not jobs.enabled
-    assert "suspended" in result.message
+    assert result.message.endswith(JOB_HELD)
+
+
+_NO_ANSWER = httpx2.ReadTimeout("the read timed out")
+_TOLD = "; ".join(["restore point: the lake's catalog version 42", "suspend: the scheduled job"])
+
+
+@pytest.mark.parametrize(
+    ("api", "errors", "done"),
+    [
+        ({}, {"suspend": NoAnswerError("no answer")}, "restore point: the lake's catalog version 42. "),
+        ({"upload_error": _NO_ANSWER}, {}, f"{_TOLD}. "),
+        ({"upload_error": _NO_ANSWER, "upload_lands": True}, {}, f"{_TOLD}. "),
+        ({"runtime_errors": [_NO_ANSWER] * 4}, {}, f"{_TOLD}; upload: "),
+        ({}, {"resume": NoAnswerError("no answer")}, f"{_TOLD}; upload: "),
+    ],
+    ids=["suspend", "upload", "part_upload", "poll", "resume"],
+)
+def test_a_deploy_that_stops_names_what_is_done_and_the_next_step(
+    repo: Path, api: dict[str, Any], errors: dict[str, Exception], done: str
+) -> None:
+    """T11 (Hub client limits spec D8). Each failure after the first change on HF gives the steps that are done, the
+    command that deploys the same tree, and the state of the job. The break: a traceback, a job that stays suspended
+    with no word of it, or the advice to resume it once the image builds: after a part upload an image can build."""
+    space = FakeSpaceApi(runtimes={TARGET.job_space: _BUILT}, **api)
+    with pytest.raises(DeployError) as stopped:
+        _deploy(repo, "job", space, jobs=FakeJobs(errors=errors))
+    text = str(stopped.value)
+    assert f"Done: {done}" in text
+    assert type(stopped.value.__cause__).__name__ in text
+    assert f"lakehouse deploy hf-job --confirm {TARGET.job_space} --commit {git(repo, 'rev-parse', 'HEAD')}" in text
+    assert refused_commands(text) == []
+    assert text.endswith(JOB_HELD)
+
+
+@pytest.mark.parametrize("rev", ["HEAD", "HEAD^{tree}"])
+def test_an_ops_deploy_that_stops_names_its_build_and_no_job(repo: Path, rev: str) -> None:
+    """T11. A build that came from a tree has no commit, so the command names the tree."""
+    with pytest.raises(DeployError, match="lakehouse deploy hf-space") as stopped:
+        _deploy(repo, "ops", FakeSpaceApi(upload_error=_NO_ANSWER), rev=git(repo, "rev-parse", rev))
+    assert str(stopped.value).endswith(f"--commit {git(repo, 'rev-parse', rev)}")
+    assert "scheduled job" not in str(stopped.value)
+
+
+@pytest.mark.parametrize(
+    ("answers", "last_read"),
+    [
+        ([*[_NO_ANSWER] * 3, None, *[_NO_ANSWER] * 3], None),
+        ([_NO_ANSWER] * 4, 4),
+        ([http_error(HfHubHTTPError, 403)], 1),
+    ],
+    ids=["three_in_a_row", "four_in_a_row", "refused"],
+)
+def test_the_poll_goes_on_after_a_missing_answer(
+    repo: Path, answers: list[Exception | None], last_read: int | None
+) -> None:
+    """T11. The build takes minutes, and one lost answer says nothing of it. The fourth in a row ends the deploy, and a
+    refusal ends it at once (`last_read`). The breaks: a count that an answer does not reset, and a refusal that is
+    asked again."""
+    api = FakeSpaceApi(runtimes={TARGET.ops_space: [("BUILDING", None), ("RUNNING", None)]}, runtime_errors=answers)
+    if last_read is None:
+        assert _deploy(repo, "ops", api).ok
+    else:
+        with pytest.raises(DeployError, match="stopped"):
+            _deploy(repo, "ops", api)
+        assert [call for call, _ in api.tokens].count("runtime") == last_read
 
 
 def test_a_stale_traceback_before_the_new_build_is_not_the_answer(repo: Path) -> None:
@@ -257,21 +329,59 @@ def test_the_restore_point_is_recorded_before_the_job_upload(repo: Path) -> None
     assert events.index("restore point") < events.index(f"upload {TARGET.job_space}")
 
 
-def test_rollback_deploys_previous_and_stops_when_previous_is_empty(repo: Path) -> None:
+def _deploy_ops(repo: Path, api: FakeSpaceApi, *, rev: str = "HEAD", rollback: bool = False) -> BuildStamp:
+    """An ops deploy that ends well, and its stamp."""
+    api.runtimes[TARGET.ops_space] = [("BUILDING", None), ("RUNNING", None)]
+    assert _deploy(repo, "ops", api, rev=rev, rollback=rollback).ok
+    return api.uploaded[TARGET.ops_space]
+
+
+def _two_builds(repo: Path, api: FakeSpaceApi) -> str:
+    """The Space runs the second of two builds; the commit of the first."""
     first = git(repo, "rev-parse", "HEAD")
-    api = FakeSpaceApi(runtimes={TARGET.ops_space: [("BUILDING", None), ("RUNNING", None)]})
-    assert _deploy(repo, "ops", api).ok  # the first deploy: no earlier BUILD.json, so its previous is empty
+    _deploy_ops(repo, api)
+    commit_v2(repo, {"src/lakehouse_stub.py": b"print('second')\n"}, "second")
+    _deploy_ops(repo, api)
+    return first
+
+
+def test_a_rollback_stops_when_previous_is_empty(repo: Path) -> None:
+    api = FakeSpaceApi()
+    _deploy_ops(repo, api)  # the first deploy: no earlier BUILD.json, so its previous is empty
     with pytest.raises(DeployError, match="floor"):
         _deploy(repo, "ops", api, rollback=True)
-    commit_v2(repo, {"src/lakehouse_stub.py": b"print('second')\n"}, "second")
-    api.runtimes[TARGET.ops_space] = [("BUILDING", None), ("RUNNING", None)]
-    assert _deploy(repo, "ops", api).ok
-    second: BuildStamp = api.uploaded[TARGET.ops_space]
+
+
+def test_a_rollback_deploys_previous(repo: Path) -> None:
+    api = FakeSpaceApi()
+    first = _two_builds(repo, api)
+    second = api.uploaded[TARGET.ops_space]
     assert second.previous is not None and second.previous.commit == first
-    api.runtimes[TARGET.ops_space] = [("BUILDING", None), ("RUNNING", None)]
-    result = _deploy(repo, "ops", api, rollback=True)
-    back = api.uploaded[TARGET.ops_space]
-    assert result.ok and back.commit == first and back.previous == second.build_ref()
+    back = _deploy_ops(repo, api, rollback=True)
+    assert back.commit == first and back.previous == second.build_ref()
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_the_command_after_a_stopped_rollback_deploys_the_tree_of_the_rollback(repo: Path, landed: bool) -> None:
+    """T11. The stamp of the rollback can be on the Space and names the bad build as its `previous`. The break: the
+    advice to run the same deploy again, which with `--rollback` then puts the bad build back."""
+    api = FakeSpaceApi()
+    first = _two_builds(repo, api)
+    api.upload_error, api.upload_lands = _NO_ANSWER, landed
+    with pytest.raises(DeployError) as stopped:
+        _deploy(repo, "ops", api, rollback=True)
+    assert "--rollback" not in str(stopped.value)
+    api.upload_error = None
+    assert _deploy_ops(repo, api, rev=str(stopped.value).rpartition("--commit ")[2]).commit == first
+
+
+def test_a_second_deploy_of_the_same_tree_keeps_the_last_good_build(repo: Path) -> None:
+    """T11. The first try put its stamp on the Space and then failed. The break: a stamp that names its own tree as
+    the earlier build, so a rollback leads nowhere."""
+    api = FakeSpaceApi()
+    first = _two_builds(repo, api)
+    previous = _deploy_ops(repo, api).previous
+    assert previous is not None and previous.commit == first
 
 
 def test_a_network_failure_of_the_stamp_is_not_a_first_deploy(repo: Path) -> None:

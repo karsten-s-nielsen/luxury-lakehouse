@@ -386,8 +386,15 @@ uv run lakehouse deploy hf-job --confirm karstenskyt/jobs [--commit <commit or t
 
 The command does the steps below in order: it records the restore point, refuses while a job runs, suspends the
 scheduled job, uploads, polls only after the upload returned, accepts only the runtime error of a built image, and
-resumes the job when it was enabled before. After a failure it leaves the job suspended and says so (`doctor --hf`
-check `hf.schedule` shows it). Then it runs `lakehouse doctor --hf`.
+resumes the job when it was enabled before. Then it runs `lakehouse doctor --hf`.
+
+A deploy to either Space that stops after its first change on HF prints the cause, the steps that are done and the
+command that deploys the same tree again. Run that command. Do not add `--rollback` to it: the Space can hold the stamp
+of the stopped deploy already, and a rollback then goes to the build that you wanted to leave. After a stop or a
+failed build, the scheduled job can be suspended (`doctor --hf` check `hf.schedule` shows it). Do not resume it before a
+deploy of the job image ends well: the Space can hold a part of the tree, and an image that builds does not prove the
+opposite. A later deploy finds the job suspended, leaves it so and says so. Resume it then
+(`HfApi().resume_scheduled_job`).
 
 - Before the upload, record the catalog version of the lake: the `current_seq` that `lakehouse verify` prints (it is
   the `seq` of the lake's `catalog/CURRENT` object). It is the restore point if the release must be rolled back; see

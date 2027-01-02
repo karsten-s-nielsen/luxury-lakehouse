@@ -37,11 +37,11 @@ import uuid
 from os import environ
 from typing import Any, Final
 
-from huggingface_hub import HfApi
 from pydantic import SecretStr
 
 from lakehouse.startup import start_process
 from lakehouse.storage.hf import HfStorage
+from lakehouse.storage.hub import hub_api
 from lakehouse.storage.roots import default_bootstrap_file, resolve_roots
 
 
@@ -203,13 +203,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     token = environ.get(args.token_env)
     if not token:
         print(f"FAIL: the environment variable {args.token_env} is not set")
         return 2
 
-    api: Any = HfApi(token=token)
+    api: Any = hub_api(token)
     out = print
     out(f"Checking {args.token_env} for role '{args.role}'")
     token_meta, summary = _token_meta(api)

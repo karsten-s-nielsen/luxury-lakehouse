@@ -34,6 +34,7 @@ from pydantic import SecretStr
 
 from lakehouse.errors import ConflictError, IntegrityError, StorageLimitError
 from lakehouse.storage.base import DbtSecret, ObjectInfo, validate_key, validate_prefix
+from lakehouse.storage.hub import hub_api
 from lakehouse.storage.keys import ROOTS, Root, RootMap
 from lakehouse.storage.ledger import HubLedger, LeaseLedger, LedgerApi
 
@@ -174,12 +175,6 @@ def _default_s3_client(credentials: S3Credentials) -> S3Client:
     return cast("S3Client", client)
 
 
-def _default_api(hf_token: SecretStr) -> BucketApi:
-    from huggingface_hub import HfApi
-
-    return HfApi(token=hf_token.get_secret_value())
-
-
 class _ReadCache:
     """The bytes of the objects that one storage downloaded on the `HfApi` channel, by content hash and size.
 
@@ -246,7 +241,7 @@ class HfStorage:
                 self._s3_paths[root] = _split_s3_path(info.s3_bucket_path)
         self._roots = roots
         self._s3_key = s3_key
-        self._api = api if api is not None else _default_api(hf_token)
+        self._api = api if api is not None else hub_api(hf_token.get_secret_value())
         self._s3: S3Client | None = None
         if s3_key is not None:
             self._s3 = s3_client if s3_client is not None else _default_s3_client(s3_key)
