@@ -11,7 +11,8 @@ The stage comes from `git archive <rev> -- v2` in the Space layouts of `deploy.m
 Space with no earlier build is the HF rollback floor. The upload mirrors the stage (`delete_patterns=["**"]`). The job
 image keeps the part-tree window of `deploy.md` closed: it records the lake's restore point, refuses while a job runs,
 suspends the scheduled job, uploads, polls only after the upload returned, accepts only the runtime error of a built
-image, and resumes the job when it was enabled before; after a failure the job stays suspended and the result says so.
+image, and resumes the job when it was enabled before. A deploy that stops or a build that fails can leave the job
+suspended, and the message says so, with the steps that are done and the next command (ADR-024).
 """
 
 from __future__ import annotations
@@ -22,13 +23,14 @@ import re
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, Protocol, cast
 
-from huggingface_hub import HfApi
+import httpx2
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from pydantic import SecretStr, ValidationError
 
@@ -40,10 +42,14 @@ from lakehouse.errors import ConfigError, DeployError
 from lakehouse.install.manifest import BuildRef
 from lakehouse.install.stamp import BUILD_FILE, BuildStamp, release_digest, write_stamp
 from lakehouse.schedule.base import ScheduleStatus
+from lakehouse.storage.hub import error_text, hub_api, no_clear_answer
 
 __all__ = [
     "DEPLOY_TOKEN_ENV",
+    "HF_HOSTS",
+    "JOB_HELD",
     "JOB_IMAGE_READY",
+    "JOB_RESUME",
     "HfDeployResult",
     "JobsControl",
     "SpaceApi",
@@ -58,9 +64,19 @@ __all__ = [
 DEPLOY_TOKEN_ENV: Final = "LAKEHOUSE_HF_DEPLOY_TOKEN"  # noqa: S105 - an environment variable name, not a secret
 #: The runtime error of a built job image: its command is the scheduled run, which stops without the job's variables.
 JOB_IMAGE_READY: Final = "no lake root configured"
+#: What a deploy of the job image that did not end well says of the scheduled job (ADR-024).
+JOB_HELD: Final = "the scheduled job can be suspended: do not resume it before a deploy ends well"
+#: How to resume it.
+JOB_RESUME: Final = (
+    "resume it after a deploy of the job image that ended well: HfApi().resume_scheduled_job (deploy.md: Job image "
+    "and scheduled job)"
+)
 SpaceKind = Literal["ops", "job"]
+#: The host name of each Space in `lakehouse deploy <host>`.
+HF_HOSTS: Final[Mapping[str, SpaceKind]] = {"hf-space": "ops", "hf-job": "job"}
 POLL_S: Final = 20.0
 POLL_LIMIT_S: Final = 3600.0
+_POLL_MISSES: Final = 3  # missing answers in a row that the poll takes as "no answer yet"
 # The `v2` paths of each stage (deploy.md "Hugging Face Space", "Job image and scheduled job"), and the folder whose
 # README.md and Dockerfile go to the stage's top.
 _STAGE_PATHS: Final[Mapping[str, frozenset[str]]] = {
@@ -147,7 +163,7 @@ def deploy_token_set(env: Mapping[str, str]) -> bool:
 
 def space_api() -> SpaceApi:
     """A Hub client with no token of its own: every call passes the deploy token."""
-    client: Any = HfApi(token=False)
+    client: Any = hub_api(False)
     return client
 
 
@@ -221,11 +237,21 @@ def _poll(
 ) -> tuple[bool, str, str | None]:
     """Poll the Space after the upload until its new build answers. Until a build starts, the Space can still show the
     old build (RUNNING) or the error of a part-tree image (deploy.md), so neither counts before that; a job image's
-    `JOB_IMAGE_READY` error comes from a built image only, so it counts at once."""
+    `JOB_IMAGE_READY` error comes from a built image only, so it counts at once. A missing answer says nothing of the
+    build, so the poll goes on, unless too many come in a row."""
     seen_build = False
     stage, message = "UNKNOWN", None
+    missed = 0
     for _ in range(max(1, math.ceil(limit_s / poll_s))):
-        runtime = api.get_space_runtime(space, token=token)
+        try:
+            runtime = api.get_space_runtime(space, token=token)
+        except httpx2.HTTPError as exc:
+            missed += 1
+            if missed > _POLL_MISSES or not no_clear_answer(exc):
+                raise
+            sleep(poll_s)
+            continue
+        missed = 0
         raw_stage = getattr(runtime, "stage", None)
         stage = str(getattr(raw_stage, "value", raw_stage))
         message = _error(runtime)
@@ -247,7 +273,12 @@ def _poll(
 def _stamp(
     folder: Path, archived: ArchivedTree, current: BuildStamp | None, note: str | None, at: datetime
 ) -> BuildStamp:
-    previous = None if current is None else current.build_ref()
+    if current is None:
+        previous = None
+    elif current.tree == archived.tree:  # a second deploy of this tree, for example after one that stopped
+        previous = current.previous
+    else:
+        previous = current.build_ref()
     return BuildStamp(
         stamp_version=1,
         commit=archived.commit,
@@ -260,6 +291,23 @@ def _stamp(
         floor=previous is None,
         rollback_note=note,
     )
+
+
+@contextmanager
+def _stopped(space: str, kind: SpaceKind, archived: ArchivedTree, steps: Sequence[str]) -> Generator[None]:
+    """From the first change on HF: a failure becomes a `DeployError` with its cause, the steps that are done and the
+    next step (ADR-024). The command names the build and never `--rollback`: the stamp of a rollback that stopped can
+    be on the Space, and its `previous` is then the build that the operator wanted to leave."""
+    try:
+        yield
+    except Exception as exc:
+        host = next(name for name, of in HF_HOSTS.items() if of == kind)
+        text = (
+            f"the deploy to {space} stopped: {error_text(exc)}. Done: {'; '.join(steps) or 'nothing'}. The Space can "
+            f"hold a part of this tree. Deploy this tree again: lakehouse deploy {host} --confirm {space} "
+            f"--commit {archived.commit or archived.root_tree}"
+        )
+        raise DeployError(f"{text}; {JOB_HELD}" if kind == "job" else text) from exc
 
 
 def deploy_space(
@@ -314,31 +362,31 @@ def deploy_space(
             if status.last_result == "RUNNING":
                 raise DeployError("a job runs: deploy the job image when no job runs and none is due soon (deploy.md)")
             was_enabled = status.enabled
-            if was_enabled:
+        with _stopped(space, kind, archived, steps):
+            if jobs is not None and was_enabled:
                 jobs.suspend()
                 steps.append("suspend: the scheduled job")
-        api.upload_folder(
-            repo_id=space,
-            repo_type="space",
-            folder_path=str(stage),
-            delete_patterns=["**"],
-            commit_message=f"deploy the v2 tree {archived.tree[:12]}",
-            token=secret,
-        )
-        steps.append(f"upload: the {kind} stage of tree {archived.tree[:12]}")
-    ok, last, error = _poll(api, space, secret, kind, sleep=sleep, poll_s=poll_s, limit_s=limit_s)
-    steps.append(f"poll: {last}")
+            api.upload_folder(
+                repo_id=space,
+                repo_type="space",
+                folder_path=str(stage),
+                delete_patterns=["**"],
+                commit_message=f"deploy the v2 tree {archived.tree[:12]}",
+                token=secret,
+            )
+            steps.append(f"upload: the {kind} stage of tree {archived.tree[:12]}")
+            ok, last, error = _poll(api, space, secret, kind, sleep=sleep, poll_s=poll_s, limit_s=limit_s)
+            steps.append(f"poll: {last}")
+            if jobs is not None and was_enabled and ok:
+                jobs.resume()
+                steps.append("resume: the scheduled job")
     message = (
         f"{space} runs the tree {archived.tree[:12]}" if ok else f"{space} did not build: {last} {error or ''}".strip()
     )
-    if jobs is not None and kind == "job":
-        if ok and was_enabled:
-            jobs.resume()
-            steps.append("resume: the scheduled job")
-        elif not ok:
-            message += (
-                "; the scheduled job stays suspended: resume it once the image builds (doctor --hf check 2 shows it)"
-            )
+    if kind == "job" and not ok:
+        message += f"; {JOB_HELD}"
+    elif kind == "job" and not was_enabled:
+        message += f"; the scheduled job was suspended before and stays suspended: {JOB_RESUME}"
     return HfDeployResult(
         space, kind, archived.tree, archived.commit, stamp.previous, restore, last, ok, tuple(steps), message
     )

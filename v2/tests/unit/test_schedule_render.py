@@ -11,13 +11,17 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import httpx2
 import pytest
 from defusedxml import ElementTree
 from helperkit import HelperWorld, launchctl
+from hubwire import hub_wire
 
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.limits import OPEN_FILES_TARGET
 from lakehouse.schedule.base import (
     STOP_GRACE_SECONDS,
@@ -408,11 +412,11 @@ def test_from_env_prefers_the_jobs_token_then_falls_back(monkeypatch: pytest.Mon
 
     seen: list[str | None] = []
 
-    def fake_api(token: str | None = None) -> FakeHfApi:
+    def fake_api(token: str | None) -> FakeHfApi:
         seen.append(token)
         return FakeHfApi()
 
-    monkeypatch.setattr(hf_jobs, "HfApi", fake_api)
+    monkeypatch.setattr(hf_jobs, "hub_api", fake_api)
 
     full = {"LAKEHOUSE_HF_JOBS_TOKEN": "jobs", "HF_TOKEN": "lake", "LAKEHOUSE_HF_SCHEDULED_JOB_ID": "s"}
     hf_jobs.HfJobsSchedule.from_env(full)
@@ -443,41 +447,28 @@ def test_cron_escapes_percent() -> None:
     assert r"100\%" in line  # cron reads an unescaped % as a line break
 
 
-def test_hf_trigger_refusal_is_an_http_status_error() -> None:
-    """A trigger that HF refuses (for example under `--no-concurrency` while a run is active) reaches the services as
-    `HttpStatusError`, so the Ops page can show it (the services never import huggingface_hub)."""
-    import httpx2
-    from huggingface_hub.errors import HfHubHTTPError
-
-    from lakehouse.errors import HttpStatusError
-
-    class Busy(FakeHfApi):
-        def trigger_scheduled_job(self, **kwargs: Any) -> Any:
-            request = httpx2.Request("POST", "https://huggingface.co/api/scheduled-jobs/sched-1/trigger")
-            raise HfHubHTTPError("conflict", response=httpx2.Response(409, request=request))
-
-    with pytest.raises(HttpStatusError) as raised:
-        HfJobsSchedule(Busy(), "sched-1").trigger()  # type: ignore[arg-type]
-    assert raised.value.status == 409
-
-
-def test_hf_status_refusal_is_an_http_status_error() -> None:
-    """A refused status read (for example the job-control token lacks job access, HTTP 403) reaches the services as
-    `HttpStatusError`, so `settings.refresh` can show the schedule as unavailable and still render the config section.
-    Seen to fail: leave `status()` unwrapped and the raw `HfHubHTTPError` leaks into the UI (and blanks the page)."""
-    import httpx2
-    from huggingface_hub.errors import HfHubHTTPError
-
-    from lakehouse.errors import HttpStatusError
-
-    class Forbidden(FakeHfApi):
-        def inspect_scheduled_job(self, **kwargs: Any) -> Any:
-            request = httpx2.Request("GET", "https://huggingface.co/api/scheduled-jobs/sched-1")
-            raise HfHubHTTPError("forbidden", response=httpx2.Response(403, request=request))
-
-    with pytest.raises(HttpStatusError) as raised:
-        HfJobsSchedule(Forbidden(), "sched-1").status()  # type: ignore[arg-type]
-    assert raised.value.status == 403
+@pytest.mark.parametrize("call", ["spec", "status", "trigger", "reschedule", "suspend", "resume"])
+def test_each_call_of_the_hf_job_tells_a_refusal_from_a_missing_answer(
+    monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """T7 (Hub client limits spec D7). A refusal reaches the services as `HttpStatusError` with its status: 403 for a
+    token with no access to the job, 409 for a trigger while a run is active. No answer and a 504 are `NoAnswerError`.
+    The services never import the Hub library, so an error of the library would leave a page blank."""
+    wire = hub_wire(monkeypatch)
+    schedule = HfJobsSchedule.for_job({"HF_TOKEN": "x"}, "s1")
+    ask = partial(getattr(schedule, call), *(["@daily"] if call == "reschedule" else []))
+    told = f"scheduled job s1: {'inspect' if call == 'spec' else call}"
+    for status in (403, 409):
+        wire.statuses = [status]
+        with pytest.raises(HttpStatusError) as refused:
+            ask()
+        assert (refused.value.status, str(refused.value)) == (status, f"HTTP {status} from {told}")
+    wire.statuses = [504]
+    with pytest.raises(NoAnswerError, match=f"^{told}: HTTP 504$"):
+        ask()
+    wire.errors = [httpx2.ReadTimeout]
+    with pytest.raises(NoAnswerError, match=f"^{told}: ReadTimeout$"):
+        ask()
 
 
 # --- the wrapper command and the native log (local-install spec §5, §7; plan Task 8) --------------------------------

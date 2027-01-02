@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx2
 import pytest
 from huggingface_hub.errors import LocalEntryNotFoundError
 from lakekit import Clock, FakeLedger, LedgerStorage, lake_roots
@@ -136,8 +137,10 @@ def test_lost_race_with_a_lagging_head_read_is_still_a_skip(tmp_path: Path) -> N
     assert _lease_objects(storage) == [], "a lost race writes no lease object"
 
 
-def test_landed_commit_with_lost_reply_is_a_win(tmp_path: Path) -> None:
-    ledger = FakeLedger(script=["lost_reply"])
+@pytest.mark.parametrize("lost", [TimeoutError("lost"), httpx2.ReadTimeout("lost")])
+def test_landed_commit_with_lost_reply_is_a_win(tmp_path: Path, lost: Exception) -> None:
+    """`ReadTimeout` is how the Hub client reports it (Hub client limits spec F7), and it is no `OSError`."""
+    ledger = FakeLedger(script=["lost_reply"], lost_reply=lost)
     storage = _storage(tmp_path, ledger)
     lease = Lease.acquire(storage, holder_id="h", run_id="r1", clock=Clock(T))
     assert lease is not None and lease.generation == 1

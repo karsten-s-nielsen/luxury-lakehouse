@@ -85,13 +85,13 @@ def test_missing_control_repo_fails_at_check(tmp_path: Path) -> None:
 def test_missing_control_repo_fails_at_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`open_storage` checks the control repository before any work (Review Focus 4)."""
 
-    def fake_api(token: object) -> FakeApi:
+    def fake_api(token: str) -> FakeApi:
         return FakeApi(tmp_path, missing_repo=True)
 
     def fake_s3(key: object) -> object:
         return object()
 
-    monkeypatch.setattr(hf, "_default_api", fake_api)
+    monkeypatch.setattr(hf, "hub_api", fake_api)
     monkeypatch.setattr(hf, "_default_s3_client", fake_s3)
     env = {
         "HF_TOKEN": "hf_faketoken",

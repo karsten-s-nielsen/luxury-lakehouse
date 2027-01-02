@@ -64,11 +64,13 @@ def _drift_note(state: ScheduleState) -> str:
 
 def unavailable_view(services: Services) -> ScheduleView:
     """The schedule status could not be read (for example the job-control token lacks job access). An empty status
-    table and a safe draft, so the Settings page still renders its config section (settings.refresh). The
-    optimistic-concurrency version still loads from the lake — a lake read, not the schedule backend — so it fails
-    loudly if the lake itself is unreachable."""
-    _settings, version = services.settings.load()
-    return ScheduleView(table_columns([], SCHEDULE_HEADERS), "", False, int(version))
+    table, so the Settings page still renders its config section (settings.refresh). The draft is the saved setting, so
+    each button sends what the operator asked for. The setting and its version load from the lake, not from the
+    schedule backend, so this fails loudly if the lake itself is unreachable."""
+    saved, version = services.settings.load()
+    return ScheduleView(
+        table_columns([], SCHEDULE_HEADERS), saved.schedule.cron or "", saved.schedule.enabled, int(version)
+    )
 
 
 def schedule_view(services: Services) -> ScheduleView:

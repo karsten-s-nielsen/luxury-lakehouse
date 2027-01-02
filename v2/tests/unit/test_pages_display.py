@@ -46,6 +46,7 @@ def test_settings_display() -> None:
         maintenance=SimpleNamespace(merge_budget_seconds=300),
         raw_archive=True,
         auto_accept_recommended=False,
+        schedule=SimpleNamespace(enabled=True, cron="0 3 * * *"),
     )
     roots = SimpleNamespace(
         roots=SimpleNamespace(

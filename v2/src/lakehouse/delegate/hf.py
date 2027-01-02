@@ -6,9 +6,7 @@ gets two mounts of the staging bucket, `in/` read-only and `out/` read-write, an
 
 Rules of each call of the Hub (spec D10, D11):
 
-- Each request has explicit timeouts. The pinned client sends its requests with none, so a request hook of the
-  shared session sets them, only while a port call runs in its thread. Each other Hub call of the process is as
-  it was.
+- Each request has the time limits of `storage/hub.py` (ADR-024), also a repeat that the pinned client makes.
 - A call with no clear answer (a transport error, a 408, a 5xx or a body that is no JSON) is made again, at most
   3 times, with a growing pause. Then the port raises `PortUnavailable("no answer", <phase>)`.
 - A refusal is never repeated: a 429 is `rate limit`, a 401 or a 403 is `token`, and a refusal that names the
@@ -26,7 +24,6 @@ from __future__ import annotations
 import hmac
 import json
 import re
-import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -36,11 +33,10 @@ from typing import Any, Final, Literal
 from urllib.parse import quote
 
 import httpx2
-from huggingface_hub import HfApi, JobInfo, Volume, get_session, hf_raise_for_status
+from huggingface_hub import JobInfo, Volume, get_session, hf_raise_for_status
 from huggingface_hub.errors import BucketBatchError, HfHubHTTPError
 from huggingface_hub.utils import (
     build_hf_headers,  # pyright: ignore[reportUnknownVariableType] - a bare dict parameter
-    disable_progress_bars,
 )
 
 from lakehouse.config.model import DelegateHfConfig
@@ -62,6 +58,7 @@ from lakehouse.delegate.ports import (
 from lakehouse.hashing import SHA256_HEX
 from lakehouse.logging import get_logger
 from lakehouse.schedule.hf_jobs import JOBS_TOKEN_ENV
+from lakehouse.storage.hub import hub_api, no_clear_answer
 
 __all__ = [
     "IMAGE",
@@ -100,8 +97,6 @@ _PYTHON: Final = "/usr/local/bin/python3.12"  # the interpreter of the image
 _JOB_FILE: Final = re.compile(rf"in/({JOB_FILE})")
 #: The object that gives the folder `out/` an object: a job cannot mount a folder of a bucket that has none.
 _KEEP: Final = "out/.keep"
-#: The timeouts of each request of a port call, in seconds.
-_TIMEOUTS: Final[Mapping[str, float]] = {"connect": 10.0, "read": 60.0, "write": 60.0, "pool": 10.0}
 #: The pause before each repeat of a call, in seconds.
 _PAUSES: Final = tuple(2.0 * 2**number for number in range(API_REPEATS))
 _MAX_PAGES: Final = 1000  # a listing with more pages is a fault of the answers, not a listing
@@ -185,7 +180,7 @@ class HubClient:
 
     def __init__(self, token: str) -> None:
         self._token = token
-        self._api = HfApi(token=token)
+        self._api = hub_api(token)
 
     def run_job(
         self,
@@ -246,10 +241,8 @@ class HubClient:
         self, bucket_id: str, *, add: list[tuple[bytes, str]] | None = None, delete: list[str] | None = None
     ) -> None:
         """Write and delete objects of a bucket in one batch. The pinned client repeats the request of the batch by
-        itself. When the Hub lists failed operations, the error is the `BucketBatchError` of the client. The client
-        draws no progress bar: each redraw would be a line of the log of a run."""
-        with disable_progress_bars():
-            self._api.batch_bucket_files(bucket_id, add=[*add] if add is not None else None, delete=delete)
+        itself. When the Hub lists failed operations, the error is the `BucketBatchError` of the client."""
+        self._api.batch_bucket_files(bucket_id, add=[*add] if add is not None else None, delete=delete)
 
     def list_bucket_tree(self, bucket_id: str, folder: str | None) -> list[HubFile]:
         """Each file below a folder of a bucket, at any depth. With None: each file of the bucket."""
@@ -302,33 +295,7 @@ class HubClient:
         raise ValueError(f"the listing {path} has more than {_MAX_PAGES} pages")
 
 
-# --- one call of the Hub: its timeouts, its repeats and its cause -----------------------------------------------------
-
-_scope = threading.local()
-
-
-def _bound(request: httpx2.Request) -> None:
-    """A request hook of the shared session of the pinned client. Inside a port call of this thread, each timeout
-    that the request does not have gets its value of `_TIMEOUTS`. Outside a port call the request is unchanged."""
-    if not getattr(_scope, "on", False):
-        return
-    given: Mapping[str, float | None] = request.extensions.get("timeout") or {}
-    bounded = {key: value if given.get(key) is None else given[key] for key, value in _TIMEOUTS.items()}
-    request.extensions = {**request.extensions, "timeout": bounded}
-
-
-def _bounded[T](work: Callable[[], T]) -> T:
-    """Run a call of the Hub with the timeouts. The hook is put on the session that is live at each call: the client
-    makes a new session after a fork and after `set_client_factory`."""
-    hooks = get_session().event_hooks["request"]
-    if _bound not in hooks:
-        hooks.append(_bound)
-    before = getattr(_scope, "on", False)
-    _scope.on = True
-    try:
-        return work()
-    finally:
-        _scope.on = before
+# --- one call of the Hub: its repeats and its cause -------------------------------------------------------------------
 
 
 class _Unclear(Exception):  # noqa: N818 - a signal for the repeat rule of this module, not an error for a caller
@@ -350,7 +317,7 @@ def _failure(exc: Exception) -> tuple[int | None, str | None]:
     if not isinstance(exc, HfHubHTTPError):
         return None, None
     status = exc.response.status_code
-    if status == 408 or status >= 500:
+    if no_clear_answer(exc):
         return status, None
     if status == 429:
         return status, RATE_LIMIT
@@ -366,7 +333,7 @@ def _once[T](phase: str, work: Callable[[], T], own: frozenset[int] = frozenset(
     cause, and a call with no clear answer raises `_Unclear`. An exception that is no outage leaves the call
     unchanged."""
     try:
-        return _bounded(work)
+        return work()
     except _OUTAGES as exc:
         status, cause = _failure(exc)
         if status is not None and status in own:

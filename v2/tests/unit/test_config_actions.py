@@ -4,22 +4,36 @@ page action bypasses dispatch. Actions are gated on the caller's permission (`WR
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import pytest
+from flask import Flask, request
+from hubwire import hub_wire
 from lakekit import LakeKit
 from pagekit import fake_services
 
-from lakehouse.config.model import CompetitionClause
+from lakehouse.config.model import CompetitionClause, ScheduleConfig
+from lakehouse.schedule.hf_jobs import HfJobsSchedule
 from lakehouse.services.authz import Principal, Role, Unauthorized
 from lakehouse.services.filters import FilterDiff
+from lakehouse.services.runs import HfRunTrigger, RunService, TriggerResult
+from lakehouse.services.schedule import ScheduleService
 from lakehouse.services.settings import SettingsService
 from lakehouse.storage.roots import ResolvedRoots
 from lakehouse.ui.actions import ACTION_NAMES, ACTION_OUTCOMES, READ_ONLY_ACTIONS, build_action_registry
 from lakehouse.ui.pages import modules, review, runs, settings
+from lakehouse.web.live_actions import install_live_actions
+from lakehouse.web.sessions import ConnectionRegistry
 
 _OP = Principal("op", frozenset({Role.OPERATOR}))
 _ANON = Principal(None, frozenset({Role.ANONYMOUS}))
+#: The notice of an action that ended with no clear answer of the Hub (Hub client limits spec D7).
+NOT_KNOWN = (
+    "Hugging Face gave no clear answer, so it is not known whether the action applied. Load the page again and look "
+    "before you repeat it."
+)
 
 
 def test_module_toggle_persists(kit: LakeKit) -> None:
@@ -79,19 +93,125 @@ class _FakeRuns:
     def __init__(self) -> None:
         self.n = 0
 
-    def trigger(self) -> str:
+    def trigger(self) -> TriggerResult:
         self.n += 1
-        return "started"
+        return TriggerResult(True, None, "started")
 
 
 def test_run_now_nonblocking() -> None:
     fake = _FakeRuns()
     registry = build_action_registry(fake_services(runs=fake))
 
-    assert registry.dispatch("on_run_now", _OP) == "started"  # returns at once, never blocks
+    assert registry.dispatch("on_run_now", _OP).started  # returns at once, never blocks
     assert fake.n == 1
     with pytest.raises(Unauthorized):  # a write needs WRITE; an anonymous caller is refused
         registry.dispatch("on_run_now", _ANON)
+
+
+class _HfSettingsPage:
+    """The Settings page of a lake on Hugging Face: the real services, dispatcher and Hub client over `hubwire`. The
+    saved schedule is on, with the cron of the scheduled job (`@daily`)."""
+
+    def __init__(self, kit: LakeKit, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.wire = hub_wire(monkeypatch)
+        self.settings = SettingsService(kit.storage, ResolvedRoots(roots=kit.roots, source="env"))
+        on = kit.settings.model_copy(update={"schedule": ScheduleConfig(enabled=True, cron="@daily")})
+        self.settings.save(on, expected_version=0, operator="setup")
+        job = HfJobsSchedule.for_job({"HF_TOKEN": "x"}, "s1")
+        services = fake_services(
+            settings=self.settings,
+            schedule=ScheduleService(self.settings, job, env={}),
+            runs=RunService(kit.storage, trigger=HfRunTrigger(job), catalog=kit.reads),
+        )
+        connections = ConnectionRegistry()
+        connections.bind("login", "sid", _OP)
+        self.state: Any = SimpleNamespace(current_page="settings")
+        settings.refresh(self.state, services)
+        self._gui: Any = SimpleNamespace()
+        install_live_actions(
+            self._gui,
+            registry=build_action_registry(services),
+            connections=connections,
+            refreshers={"settings": lambda state: settings.refresh(state, services)},
+            outcomes=ACTION_OUTCOMES,
+        )
+
+    def press(self, action: str) -> str:
+        """Press a button of the page; the notice that the operator reads."""
+        with Flask(__name__).test_request_context():
+            request.sid = "sid"  # type: ignore[attr-defined]
+            self._gui.on_action(self.state, "button", {"action": action})
+        return str(self.state.ll_action_notice)
+
+    @property
+    def saved(self) -> ScheduleConfig:
+        return self.settings.load()[0].schedule
+
+
+@pytest.mark.parametrize("action", ["on_save_schedule", "on_pause_schedule", "on_resume_schedule"])
+@pytest.mark.parametrize("failure", ["no answer", "refused"])
+def test_a_schedule_that_the_hub_did_not_confirm_is_told_as_saved(
+    kit: LakeKit, monkeypatch: pytest.MonkeyPatch, action: str, failure: str
+) -> None:
+    """T10 (Hub client limits spec D7, F8). The setting is saved before the job changes. The break: "That action did not
+    apply" for a setting that is saved, or "the schedule is paused" for a job that runs tonight."""
+    page = _HfSettingsPage(kit, monkeypatch)
+    if failure == "refused":
+        page.wire.statuses = [403]
+    else:
+        page.wire.errors = [httpx2.ReadTimeout]
+    notice = page.press(action)
+    assert notice.startswith("Done: the setting is saved, but Hugging Face did not confirm it (")
+    assert ("HTTP 403" if failure == "refused" else "ReadTimeout") in notice
+    assert "press the same button again" in notice
+    assert "paused" not in notice and "resumed" not in notice
+    assert page.saved == ScheduleConfig(enabled=action != "on_pause_schedule", cron="@daily")
+
+
+@pytest.mark.parametrize("status_read", [True, False])
+def test_pause_pressed_again_after_no_answer_sends_the_same(
+    kit: LakeKit, monkeypatch: pytest.MonkeyPatch, status_read: bool
+) -> None:
+    """T10. The notice sends the operator to the same button. The break: a draft with no cron after an unreadable
+    status, so the second press saves a schedule with no cron."""
+    page = _HfSettingsPage(kit, monkeypatch)
+    page.wire.errors = [httpx2.ReadTimeout] * (1 if status_read else 2)  # the pause, and then the read of the status
+    page.press("on_pause_schedule")
+    assert bool(page.state.schedule_status_note) is not status_read
+    assert page.press("on_pause_schedule") == "Done: the schedule is paused."
+    assert page.saved == ScheduleConfig(enabled=False, cron="@daily")
+    assert page.wire.routes().count(("POST", "/api/scheduled-jobs/me/s1/suspend")) == 2
+
+
+def test_a_confirmed_pause_is_told_as_confirmed(kit: LakeKit, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The page reads the status after the action. The break: a lost answer of that read makes "not confirmed" of a
+    pause that the Hub confirmed."""
+    page = _HfSettingsPage(kit, monkeypatch)
+    page.wire.errors = [None, httpx2.ReadTimeout]
+    assert page.press("on_pause_schedule") == "Done: the schedule is paused."
+
+
+def test_run_now_says_what_the_hub_answered(kit: LakeKit, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T10 (spec F10). The former notice was a fixed text: it said "a run started" for a start that the Hub refused.
+    After a missing answer nobody knows, and a second start would be a second run."""
+    page = _HfSettingsPage(kit, monkeypatch)
+    page.wire.statuses = [409]
+    assert page.press("on_run_now") == "That action did not apply: not started: a run is already active"
+    page.wire.errors = [httpx2.ReadTimeout]
+    assert page.press("on_run_now") == NOT_KNOWN
+    assert page.press("on_run_now") == "Done: a run started; follow it on the Runs page."
+
+
+def test_a_write_with_no_answer_is_not_told_as_refused(kit: LakeKit, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T10. The lake is on the Hub too, so the save of a filter can end with no answer and still have landed."""
+    page = _HfSettingsPage(kit, monkeypatch)
+
+    def no_answer(*_args: object, **_kwargs: object) -> int:
+        raise httpx2.ReadTimeout("the read timed out")
+
+    monkeypatch.setattr(SettingsService, "set_module_filter", no_answer)
+    page.state.filter_module = "statsbomb_public"
+    assert page.press("on_save_filter") == NOT_KNOWN
 
 
 class _FakeSchedule:

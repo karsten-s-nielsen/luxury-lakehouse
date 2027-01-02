@@ -16,15 +16,17 @@ a fine-grained org token, or a lake-only setup with no restricted bucket).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+import httpx2
 from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 
-from lakehouse.errors import HttpStatusError
+from lakehouse.errors import HttpStatusError, NoAnswerError
 from lakehouse.schedule.base import ScheduleStatus, parse_cron
+from lakehouse.storage.hub import hub_api, no_clear_answer
 from lakehouse.storage.roots import HF_TOKEN_ENV
 
 __all__ = ["JOBS_TOKEN_ENV", "SCHEDULED_JOB_ID_ENV", "HfJobsSchedule", "ScheduledJobSpec", "jobs_token_set"]
@@ -59,26 +61,34 @@ class HfJobsSchedule:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> HfJobsSchedule:
-        """Build the schedule from the environment: the job-control token and the owner-created job id. This is the
-        place where the client of the scheduled job is built. The job-control token never reaches the lake data path
-        (the confinement the two-token design relies on). The token falls back to `HF_TOKEN` when
-        `LAKEHOUSE_HF_JOBS_TOKEN` is unset (the single-token case)."""
-        token = env.get(JOBS_TOKEN_ENV) or env.get(HF_TOKEN_ENV)
-        return cls(HfApi(token=token), env.get(SCHEDULED_JOB_ID_ENV, ""))
+        """The schedule of the job that the environment names (the Space)."""
+        return cls.for_job(env, env.get(SCHEDULED_JOB_ID_ENV, ""))
 
     @classmethod
     def for_job(cls, env: Mapping[str, str], scheduled_job_id: str) -> HfJobsSchedule:
-        """The seam for a job that the hosts file names (a workstation's deploy and `doctor --hf`), with the same
-        token rule as `from_env`."""
-        token = env.get(JOBS_TOKEN_ENV) or env.get(HF_TOKEN_ENV)
-        return cls(HfApi(token=token), scheduled_job_id)
+        """The schedule of a job that the hosts file names (a workstation's deploy and `doctor --hf`). This is the place
+        where the client of the scheduled job gets its token. The job-control token never reaches the lake data path
+        (the confinement the two-token design relies on). The token falls back to `HF_TOKEN` when
+        `LAKEHOUSE_HF_JOBS_TOKEN` is unset (the single-token case)."""
+        return cls(hub_api(env.get(JOBS_TOKEN_ENV) or env.get(HF_TOKEN_ENV)), scheduled_job_id)
+
+    def _ask(self, what: str, call: Callable[..., Any], **arguments: str) -> Any:
+        """One call of the Hub. A refusal is an `HttpStatusError` with the status of HF, and a missing answer is a
+        `NoAnswerError` (ADR-024). So the services and the pages need no error of the Hub library, and a page that
+        cannot read the job still shows its other parts."""
+        try:
+            return call(**arguments)
+        except HfHubHTTPError as exc:
+            status = exc.response.status_code
+            if no_clear_answer(exc):
+                raise NoAnswerError(f"scheduled job {self._id}: {what}: HTTP {status}") from exc
+            raise HttpStatusError(status, f"scheduled job {self._id}: {what}") from exc
+        except httpx2.TransportError as exc:
+            raise NoAnswerError(f"scheduled job {self._id}: {what}: {type(exc).__name__}") from exc
 
     def spec(self) -> ScheduledJobSpec:
         """The scheduled job's cron, flavour, timeout and suspended state."""
-        try:
-            info = self._api.inspect_scheduled_job(scheduled_job_id=self._id)
-        except HfHubHTTPError as exc:
-            raise HttpStatusError(exc.response.status_code, f"scheduled job {self._id}: inspect") from exc
+        info = self._ask("inspect", self._api.inspect_scheduled_job, scheduled_job_id=self._id)
         job = info.job_spec
         flavor = getattr(job, "flavor", None)
         timeout = getattr(job, "timeout", None)
@@ -92,36 +102,28 @@ class HfJobsSchedule:
     def reschedule(self, cron: str) -> None:
         """Change the schedule (a five-field cron expression or a macro such as `@daily`)."""
         spec = parse_cron(cron)
-        self._api.update_scheduled_job_schedule(scheduled_job_id=self._id, schedule=spec.text)
+        change = self._api.update_scheduled_job_schedule
+        self._ask("reschedule", change, scheduled_job_id=self._id, schedule=spec.text)
 
     def suspend(self) -> None:
-        self._api.suspend_scheduled_job(scheduled_job_id=self._id)
+        self._ask("suspend", self._api.suspend_scheduled_job, scheduled_job_id=self._id)
 
     def resume(self) -> None:
-        self._api.resume_scheduled_job(scheduled_job_id=self._id)
+        self._ask("resume", self._api.resume_scheduled_job, scheduled_job_id=self._id)
 
     def trigger(self) -> str:
-        """Start one run of the scheduled job now ("Run now"); the new job's id. A refusal (for example under
-        `--no-concurrency` while a run is active) raises `HttpStatusError` with HF's status."""
-        try:
-            job = self._api.trigger_scheduled_job(scheduled_job_id=self._id)
-        except HfHubHTTPError as exc:
-            raise HttpStatusError(exc.response.status_code, f"scheduled job {self._id}: trigger") from exc
-        return str(job.id)
+        """Start one run of the scheduled job now ("Run now"); the new job's id. HF refuses it with a 409 under
+        `--no-concurrency` while a run is active. It is never asked again: a start with no answer can have landed."""
+        return str(self._ask("trigger", self._api.trigger_scheduled_job, scheduled_job_id=self._id).id)
 
     def status(self) -> ScheduleStatus:
-        try:
-            info = self._api.inspect_scheduled_job(scheduled_job_id=self._id)
-            status = info.status
-            last = status.last_job if status is not None else None
-            result = None
-            if last is not None:
-                stage = self._api.inspect_job(job_id=last.id).status.stage
-                result = None if stage is None else str(stage)
-        except HfHubHTTPError as exc:
-            # a refused read (for example the job-control token lacks job access) reaches the services as
-            # HttpStatusError, so the Settings page shows the schedule as unavailable and still renders its config
-            raise HttpStatusError(exc.response.status_code, f"scheduled job {self._id}: status") from exc
+        info = self._ask("status", self._api.inspect_scheduled_job, scheduled_job_id=self._id)
+        status = info.status
+        last = status.last_job if status is not None else None
+        result = None
+        if last is not None:
+            stage = self._ask("status", self._api.inspect_job, job_id=last.id).status.stage
+            result = None if stage is None else str(stage)
         return ScheduleStatus(
             backend="hf_jobs",
             installed=True,

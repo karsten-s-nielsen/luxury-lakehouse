@@ -34,6 +34,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Final, TextIO, cast, get_args
 
+import httpx2
 from pydantic import ValidationError
 
 from lakehouse.card_rows import CardRowBuffer
@@ -53,7 +54,7 @@ from lakehouse.credentials import CREDENTIALS_FILE_ENV, default_credentials_path
 from lakehouse.delegate.open import open_delegation
 from lakehouse.deploy.archive import repo_root, v2_tree
 from lakehouse.deploy.build import stamp_release
-from lakehouse.deploy.hf import SpaceKind, deploy_space, deploy_token, space_api
+from lakehouse.deploy.hf import HF_HOSTS, SpaceKind, deploy_space, deploy_token, space_api
 from lakehouse.deploy.hosts import LOCAL_SSH, HfTarget, find_hf_target, load_hosts
 from lakehouse.deploy.local import DeployMode
 from lakehouse.deploy.local import deploy as deploy_to_host
@@ -110,6 +111,7 @@ from lakehouse.sources.base import ChannelAdapter
 from lakehouse.startup import start_process
 from lakehouse.storage.base import Storage
 from lakehouse.storage.encryption import ENCRYPTION_KEY_ENV, resolve_encryption_key
+from lakehouse.storage.hub import error_text, no_clear_answer
 from lakehouse.storage.keys import CanonicalKey
 from lakehouse.storage.lease import own_holder_id
 from lakehouse.storage.roots import (
@@ -575,8 +577,8 @@ def _deploy(ctx: _Context) -> int:
         return _deploy_root_setup(ctx)
     if args.commit and (args.rollback or args.reactivate):
         raise UsageError("--commit names a build to deploy: --rollback and --reactivate take none")
-    if args.host in _HF_HOSTS:
-        return _deploy_hf(ctx, _HF_HOSTS[args.host])
+    if args.host in HF_HOSTS:
+        return _deploy_hf(ctx, HF_HOSTS[args.host])
     if args.confirm:
         raise UsageError("--confirm is for hf-space and hf-job: a local deploy names its host only")
     host = load_hosts(Path(args.hosts) if args.hosts else None, env=ctx.env).host(args.host)
@@ -599,15 +601,12 @@ def _deploy(ctx: _Context) -> int:
     return 0 if report.ok else 1
 
 
-_HF_HOSTS: Final[Mapping[str, SpaceKind]] = {"hf-space": "ops", "hf-job": "job"}
-
-
 def _deploy_root_setup(ctx: _Context) -> int:
     """`deploy <host> --root-setup [--commit <rev>]` (local-install spec §7, owner decision O19): the one-time setup
     of the root helper of a macOS system-mode install, from the workstation's git, with the host's `sudo` prompt in
     this terminal. It prints the commit first."""
     args = ctx.args
-    if args.host in _HF_HOSTS:
+    if args.host in HF_HOSTS:
         raise UsageError("--root-setup sets up the root helper of a local macOS install: hf-space and hf-job have none")
     if args.rollback or args.reactivate or args.confirm:
         raise UsageError("--root-setup takes no --rollback, --reactivate or --confirm: it sets up the root helper only")
@@ -1565,12 +1564,16 @@ def main(argv: Sequence[str] | None = None, *, deps: Deps | None = None) -> int:
         return _failure(ctx, "skipped", exc, 3)
     except (ValueError, ConfigError, MissingRootError, RootMismatchError, FileNotFoundError, PermissionError) as exc:
         return _failure(ctx, "error", exc, 2)
-    except LakehouseError as exc:  # a guard stop, an integrity error, a lost lease, a stale save or catalog
+    except (LakehouseError, httpx2.HTTPError) as exc:
+        # a guard stop, an integrity error, a lost lease, a stale save or catalog, or a failed request to the Hub
         return _failure(ctx, "failed", exc, 1)
 
 
 def _failure(ctx: _Context, status: str, exc: BaseException, code: int) -> int:
-    ctx.emit({"command": ctx.args.command, "status": status, "message": str(exc)})
+    message = error_text(exc) if isinstance(exc, httpx2.HTTPError) else str(exc)
+    if no_clear_answer(exc):
+        message += ". Hugging Face gave no clear answer, so a change of this command can have happened: look first"
+    ctx.emit({"command": ctx.args.command, "status": status, "message": message})
     return code
 
 

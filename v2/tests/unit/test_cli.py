@@ -17,10 +17,13 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 from clikit import Cli, FakeBackend, FakeHelperBackend, Recorder, backend_factory, refused_commands
 from computekit import fake_bronze
+from huggingface_hub.errors import HfHubHTTPError
 from lakekit import LakeKit
+from ledgerkit import http_error
 from runkit import NOW, FakeAdapter, FakeParser, active, entry, save_settings, with_entry
 
 from lakehouse import cli
@@ -32,7 +35,7 @@ from lakehouse.catalog.working import VersionInfo
 from lakehouse.compute.registry import DEFAULT_COMPUTE_STEPS
 from lakehouse.config.model import DelegateConfig, DelegateHfConfig, load_defaults
 from lakehouse.config.store import CONFIG_KEY
-from lakehouse.errors import ConflictError, GuardStopError, LeaseMarkerError
+from lakehouse.errors import ConflictError, GuardStopError, LeaseMarkerError, NoAnswerError
 from lakehouse.ids.keys import match_key
 from lakehouse.install.manifest import InstallManifest, TaskRecord, manifest_path, read_manifest, write_manifest
 from lakehouse.limits import OpenFileLimit
@@ -955,6 +958,35 @@ def test_account_create(tmp_path: Path, env: dict[str, str]) -> None:
     hf = {**env, "LAKEHOUSE_LAKE_ROOT": "hf://buckets/ns/l", "LAKEHOUSE_RESTRICTED_ROOT": "hf://buckets/ns/r"}
     code, [line] = Cli(hf, stdin=PASSWORD + "\n")("account", "create", "ops", "--password-stdin")
     assert code == 2 and "Hugging Face" in line["message"]
+
+
+@pytest.mark.parametrize(
+    ("error", "says", "changed"),
+    [
+        (httpx2.ReadTimeout("the read timed out"), "ReadTimeout: the read timed out", True),
+        (NoAnswerError("scheduled job s1: suspend: HTTP 504"), "scheduled job s1: suspend: HTTP 504", True),
+        (
+            HfHubHTTPError("for https://cdn.example/a?Signature=x", response=http_error(HfHubHTTPError, 403).response),
+            "HfHubHTTPError: for https://cdn.example/a",
+            False,
+        ),
+    ],
+    ids=["read_timeout", "named", "403"],
+)
+def test_a_failed_request_to_the_hub_is_one_json_line(
+    env: dict[str, str], error: Exception, says: str, changed: bool
+) -> None:
+    """T12 (Hub client limits spec D7). The break: a traceback and no JSON line, which no reader of the command can
+    use. Only for a missing answer, the line says that a change can have happened. No line holds the query of a URL,
+    which can be a signature."""
+
+    def checks(_env: Mapping[str, str], _hosts: Path | None) -> Any:
+        raise error
+
+    code, [line] = Cli(env, hf_doctor_checks=checks)("doctor", "--hf")
+    assert (code, line["status"]) == (1, "failed")
+    assert line["message"].startswith(says) and "Signature" not in line["message"]
+    assert ("can have happened" in line["message"]) is changed
 
 
 def test_console_script_and_module_entry() -> None:

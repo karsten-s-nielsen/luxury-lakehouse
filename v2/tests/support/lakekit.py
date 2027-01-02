@@ -335,7 +335,8 @@ def move_now(
 class FakeLedger:
     """A scripted `LeaseLedger` (T6 spec D1) for the lease tests. `script` gives the outcome of each `claim` in turn:
     "ok"; "conflict" (another holder's commit of the same generation lands first: a parent-check failure);
-    "lost_reply" (the commit lands but its reply is lost); "rate_limit" (HTTP 429); "outage" (a connection error).
+    "lost_reply" (the commit lands, and the caller gets `lost_reply`); "rate_limit" (HTTP 429); "outage" (a connection
+    error).
     `later_heads` are entries that later `head()` calls report, in turn, after the first commit (a stalled winner's
     re-read sees a newer generation). `head_error` makes every `head()` raise. `stale_reads` makes that many `head()`
     calls after a "conflict" still report the head from before it (the Hub's `repo_info` lags a commit)."""
@@ -345,6 +346,7 @@ class FakeLedger:
     script: list[str] = field(default_factory=list[str])
     later_heads: list[LedgerEntry] = field(default_factory=list[LedgerEntry])
     head_error: BaseException | None = None
+    lost_reply: Exception = field(default_factory=lambda: TimeoutError("fake: the reply of the commit was lost"))
     stale_reads: int = 0
     on_claim: Any = None  # called inside claim, before it lands (for example: an old image writes the bucket)
     commits: list[LedgerEntry] = field(default_factory=list[LedgerEntry])
@@ -387,7 +389,7 @@ class FakeLedger:
             raise LedgerConflictError("fake: another holder committed first")
         if outcome == "lost_reply":
             self._land(entry)
-            raise TimeoutError("fake: the commit landed but its reply was lost")
+            raise self.lost_reply
         if outcome == "rate_limit":
             raise LedgerUnavailableError("fake: HTTP 429")
         if outcome == "outage":

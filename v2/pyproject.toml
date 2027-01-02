@@ -1,6 +1,6 @@
 [project]
 name = "lakehouse"
-version = "0.5.0"
+version = "0.5.1"
 description = "Lakehouse v2: ingestion of open soccer data into a DuckLake catalog with typed bronze and conformed dimensions."
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -178,7 +178,6 @@ ignored_imports = [
     "lakehouse.storage.** -> huggingface_hub",
     "lakehouse.schedule.hf_jobs -> huggingface_hub",
     "lakehouse.deploy.hf -> huggingface_hub",
-    "lakehouse.ops.doctor_hf -> huggingface_hub",
     "lakehouse.delegate.hf -> huggingface_hub",
 ]
 unmatched_ignored_imports_alerting = "none"
